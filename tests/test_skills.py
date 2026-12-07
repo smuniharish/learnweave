@@ -49,7 +49,7 @@ from learnweave.skills.models import SkillAction
 from learnweave.skills.service import _slug
 from learnweave.temporal.assessment import assess_freshness
 from learnweave.temporal.service import ReassessKnowledgeRequest, ReassessmentTrigger
-from tests.conftest import MODEL
+from tests.conftest import HAS_SKILLS_EXTRA, MODEL
 from tests.support import GOOD_STEPS, SCOPE, active_procedure, approve, current, pending_procedure
 
 if TYPE_CHECKING:
@@ -166,7 +166,8 @@ async def test_availability_depends_on_the_installed_dependency(
     make: Factory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     lw = await make(skill_gateway=None)
-    assert (await lw.skills.status(SkillCapabilityStatusRequest())).available
+    available = (await lw.skills.status(SkillCapabilityStatusRequest())).available
+    assert available is HAS_SKILLS_EXTRA
     monkeypatch.setattr(importlib.util, "find_spec", lambda name, package=None: None)
     assert not (await lw.skills.status(SkillCapabilityStatusRequest())).available
 
