@@ -1,0 +1,484 @@
+"""Pattern discovery, analysis and lifecycle."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Annotated
+
+from pydantic import AwareDatetime, Field
+
+from learnweave.core.models import (
+    CollectionMethod,
+    FrozenModel,
+    Identifier,
+    ModelProvenance,
+    Provenance,
+    Request,
+    Scope,
+    SourceKind,
+    Text,
+    fingerprint,
+    stable_id,
+)
+from learnweave.core.runtime import Action
+from learnweave.errors import InvalidRequestError, NotFoundError
+from learnweave.evidence.models import (
+    ANALYSIS_SOURCE,
+    Evidence,
+    EvidenceRelation,
+    EvidenceType,
+    Statistic,
+)
+from learnweave.experiences.models import VerificationStatus
+from learnweave.intelligence.detectors import DEFAULT_DETECTORS, DetectionContext
+from learnweave.intelligence.models import (
+    Pattern,
+    PatternDraft,
+    PatternStatus,
+    PatternType,
+    PatternVersion,
+)
+from learnweave.repositories.base import Operation, Store
+
+if TYPE_CHECKING:
+    import builtins
+    from collections.abc import Sequence
+
+    from learnweave.core.runtime import Runtime
+    from learnweave.experiences.models import ExperienceView
+    from learnweave.experiences.service import ExperienceService
+    from learnweave.integrations.assistant import ModelAssistant
+    from learnweave.intelligence.detectors import PatternDetector
+
+_TERMINAL = frozenset({PatternStatus.RETIRED, PatternStatus.SUPERSEDED})
+
+
+class DiscoverPatternsRequest(Request):
+    """Run pattern discovery over current experiences.
+
+    Attributes:
+        scope: Scope to analyse.
+        since: Only experiences that occurred at or after this time.
+        until: Only experiences that occurred before this time.
+        retire_missing: Retire patterns no longer detected. Only honoured for
+            unbounded analyses, where absence is meaningful.
+    """
+
+    scope: Scope
+    since: AwareDatetime | None = None
+    until: AwareDatetime | None = None
+    retire_missing: bool = True
+
+
+class DiscoveryResult(FrozenModel):
+    """Outcome of a discovery pass.
+
+    Attributes:
+        analysed_experiences: Experiences analysed.
+        created: Newly detected patterns.
+        updated: Patterns that received a new version.
+        unchanged: Patterns detected again without change.
+        retired: Patterns retired because they are no longer supported.
+    """
+
+    analysed_experiences: int
+    created: tuple[str, ...] = ()
+    updated: tuple[str, ...] = ()
+    unchanged: tuple[str, ...] = ()
+    retired: tuple[str, ...] = ()
+
+    @property
+    def changed(self) -> tuple[str, ...]:
+        """Return patterns that received a new version."""
+        return self.created + self.updated + self.retired
+
+
+class GetPatternRequest(Request):
+    """Fetch a pattern, optionally at a specific version."""
+
+    scope: Scope
+    pattern_id: Identifier
+    version: Annotated[int, Field(ge=1)] | None = None
+
+
+class ListPatternsRequest(Request):
+    """List patterns of a scope.
+
+    Attributes:
+        scope: Scope to list.
+        statuses: Only these statuses; empty selects all.
+        types: Only these types; empty selects all.
+        limit: Most patterns returned.
+    """
+
+    scope: Scope
+    statuses: frozenset[PatternStatus] = frozenset()
+    types: frozenset[PatternType] = frozenset()
+    limit: Annotated[int, Field(ge=1, le=10_000)] = 200
+
+
+class PatternHistoryRequest(Request):
+    """Fetch every version of a pattern."""
+
+    scope: Scope
+    pattern_id: Identifier
+
+
+class RetirePatternRequest(Request):
+    """Retire a pattern, or mark it superseded by another pattern.
+
+    Attributes:
+        scope: Scope of the pattern.
+        pattern_id: Pattern to retire.
+        reason: Justification.
+        actor: Who retires it.
+        superseded_by: Replacement pattern; marks the pattern superseded.
+    """
+
+    scope: Scope
+    pattern_id: Identifier
+    reason: Text
+    actor: Identifier
+    superseded_by: Identifier | None = None
+
+
+class ExplainPatternRequest(Request):
+    """Ask the model for a plain-language explanation of a pattern.
+
+    The explanation is returned for people and is never treated as evidence.
+    """
+
+    scope: Scope
+    pattern_id: Identifier
+
+
+class PatternExplanation(FrozenModel):
+    """Plain-language explanation of a pattern.
+
+    Attributes:
+        pattern_id: Explained pattern.
+        explanation: Explanation text.
+        caveats: Limitations a reader should consider.
+        model: Model step details; ``None`` for the deterministic explanation.
+        fallback_reason: Why the deterministic explanation was used.
+    """
+
+    pattern_id: str
+    explanation: str
+    caveats: tuple[str, ...] = ()
+    model: ModelProvenance | None = None
+    fallback_reason: str | None = None
+
+
+class PatternService:
+    """Experience Intelligence domain."""
+
+    def __init__(
+        self,
+        runtime: Runtime,
+        experiences: ExperienceService,
+        assistant: ModelAssistant | None,
+        detectors: Sequence[PatternDetector] = DEFAULT_DETECTORS,
+    ) -> None:
+        names = [detector.name for detector in detectors]
+        if len(set(names)) != len(names):
+            raise InvalidRequestError("pattern detector names must be unique")
+        self._runtime = runtime
+        self._experiences = experiences
+        self._assistant = assistant
+        self._detectors = tuple(detectors)
+
+    async def discover(self, request: DiscoverPatternsRequest) -> DiscoveryResult:
+        """Detect patterns, version changed ones and retire unsupported ones."""
+        await self._runtime.authorize(
+            request.principal, request.scope, Action.LEARN, "patterns.discover"
+        )
+        views = await self._experiences.load(
+            request.scope, since=request.since, until=request.until
+        )
+        full = request.since is None and request.until is None and request.retire_missing
+        return await self.analyse(
+            request.scope, views, retire_missing=full, actor=request.principal
+        )
+
+    async def analyse(
+        self,
+        scope: Scope,
+        views: Sequence[ExperienceView],
+        *,
+        retire_missing: bool,
+        actor: str | None,
+    ) -> DiscoveryResult:
+        """Run every detector over ``views`` and persist the resulting pattern versions."""
+        runtime = self._runtime
+        context = DetectionContext(
+            views=views,
+            config=runtime.config.detection,
+            drift_threshold=runtime.config.temporal.drift_threshold,
+        )
+        drafts: dict[str, PatternDraft] = {}
+        detected_by: dict[str, str] = {}
+        for detector in self._detectors:
+            for draft in detector.detect(context):
+                pattern_id = stable_id("pat", scope.key, detector.name, *draft.signature)
+                drafts[pattern_id] = draft
+                detected_by[pattern_id] = detector.name
+        existing = {pattern.id: pattern for pattern in await runtime.store.find(Pattern, scope)}
+        created, updated, unchanged, retired = [], [], [], []
+        operations: list[Operation] = []
+        for pattern_id, draft in sorted(drafts.items()):
+            current = existing.get(pattern_id)
+            digest = fingerprint(draft.model_dump(mode="json"))
+            if (
+                current is not None
+                and current.content_digest == digest
+                and current.status not in _TERMINAL
+            ):
+                unchanged.append(pattern_id)
+                continue
+            pattern = self._version(scope, pattern_id, draft, digest, current)
+            operations.extend(
+                self._write(pattern, current, actor, f"pattern.{pattern.status.value}")
+            )
+            (updated if current else created).append(pattern_id)
+        if retire_missing:
+            for pattern_id, current in sorted(existing.items()):
+                if pattern_id in drafts or current.status in _TERMINAL:
+                    continue
+                if current.detection.detector not in {d.name for d in self._detectors}:
+                    continue
+                pattern = current.evolve(
+                    version=current.version + 1,
+                    status=PatternStatus.RETIRED,
+                    status_reason="no longer supported by the current experiences",
+                    updated_at=runtime.clock(),
+                )
+                operations.extend(self._write(pattern, current, actor, "pattern.retired"))
+                retired.append(pattern_id)
+        await runtime.store.commit(operations)
+        return DiscoveryResult(
+            analysed_experiences=len(views),
+            created=tuple(created),
+            updated=tuple(updated),
+            unchanged=tuple(unchanged),
+            retired=tuple(retired),
+        )
+
+    def _version(
+        self,
+        scope: Scope,
+        pattern_id: str,
+        draft: PatternDraft,
+        digest: str,
+        current: Pattern | None,
+    ) -> Pattern:
+        now = self._runtime.clock()
+        status, reason = self._analyse(draft)
+        version = 1 if current is None else current.version + 1
+        evidence_id = f"{pattern_id}@v{version}:analysis"
+        return Pattern(
+            id=pattern_id,
+            scope=scope,
+            version=version,
+            status=status,
+            status_reason=reason,
+            **{key: value for key, value in dict(draft).items() if key != "signature"},
+            evidence_ids=(evidence_id,),
+            content_digest=digest,
+            detected_at=now if current is None else current.detected_at,
+            updated_at=now,
+        )
+
+    def _analyse(self, draft: PatternDraft) -> tuple[PatternStatus, str]:
+        config = self._runtime.config.detection
+        support = draft.support
+        eligible = draft.knowledge_type is not None
+        if draft.critical:
+            if eligible:
+                return (
+                    PatternStatus.ELIGIBLE_FOR_SYNTHESIS,
+                    "critical pattern; meaningful from few occurrences",
+                )
+            return PatternStatus.ACCEPTED, "critical pattern without a knowledge mapping"
+        if support.matches < config.min_support:
+            return (
+                PatternStatus.DETECTED,
+                f"needs {config.min_support} matching experiences, has {support.matches}",
+            )
+        if support.independent_sources < config.min_independent_sources:
+            return (
+                PatternStatus.ANALYZED,
+                f"needs {config.min_independent_sources} independent sources, has {support.independent_sources}",
+            )
+        if not draft.stability.stable:
+            return PatternStatus.ANALYZED, f"unstable over time (drift {draft.stability.drift:.2f})"
+        if support.model_assisted_share > 0.5:
+            return PatternStatus.ANALYZED, "most supporting outcomes were evaluated by a model"
+        if not eligible:
+            return (
+                PatternStatus.ACCEPTED,
+                "accepted as an informative pattern; not synthesized into knowledge",
+            )
+        return (
+            PatternStatus.ELIGIBLE_FOR_SYNTHESIS,
+            "meets support, independence and stability requirements",
+        )
+
+    def _write(
+        self, pattern: Pattern, current: Pattern | None, actor: str | None, action: str
+    ) -> builtins.list[Operation]:
+        runtime = self._runtime
+        operations: list[Operation] = [
+            Store.put(pattern, expected_revision=0 if current is None else _revision_of(current)),
+            Store.insert(
+                PatternVersion(
+                    id=pattern.version_id,
+                    scope=pattern.scope,
+                    pattern=pattern,
+                    recorded_at=pattern.updated_at,
+                )
+            ),
+            runtime.audit(
+                pattern.scope,
+                subject_kind=Pattern.KIND,
+                subject_id=pattern.id,
+                action=action,
+                actor=actor or "learnweave",
+                reason=pattern.status_reason,
+                details={"version": pattern.version, "status": pattern.status.value},
+            ),
+        ]
+        if pattern.status not in _TERMINAL:
+            operations.append(Store.insert(self._evidence(pattern)))
+        return operations
+
+    def _evidence(self, pattern: Pattern) -> Evidence:
+        support = pattern.support
+        baseline_successes = round((support.baseline_rate or 0.0) * support.baseline_size)
+        return Evidence(
+            id=pattern.evidence_ids[0],
+            scope=pattern.scope,
+            type=EvidenceType.STATISTICAL_ANALYSIS,
+            relation=EvidenceRelation.SUPPORTS,
+            subject_ids=(pattern.id,),
+            summary=pattern.explanation,
+            provenance=Provenance(
+                source_id=ANALYSIS_SOURCE,
+                source_kind=SourceKind.LEARNWEAVE,
+                method=CollectionMethod.DERIVATION,
+                derived_from=pattern.experience_ids[:100],
+            ),
+            source_credibility=0.85,
+            origin_sources=pattern.support.sources or (ANALYSIS_SOURCE,),
+            verification=(
+                VerificationStatus.VERIFIED
+                if support.model_assisted_share < 0.2
+                else VerificationStatus.UNVERIFIED
+            ),
+            observed_at=pattern.last_observed,
+            recorded_at=pattern.updated_at,
+            context={},
+            reproducible=pattern.stability.stable and support.matches >= 2,
+            statistic=Statistic(
+                sample_size=support.sample_size,
+                successes=min(round(support.rate * support.sample_size), support.sample_size),
+                baseline_size=support.baseline_size,
+                baseline_successes=min(baseline_successes, support.baseline_size),
+            ),
+            severity=pattern.risk,
+            experience_refs=pattern.experience_ids,
+            content_fingerprint=fingerprint([pattern.id, pattern.version]),
+        )
+
+    async def get(self, request: GetPatternRequest) -> Pattern:
+        """Return the current or a specific version of a pattern.
+
+        Raises:
+            NotFoundError: The pattern or version does not exist in the scope.
+        """
+        await self._runtime.authorize(request.principal, request.scope, Action.READ, "patterns.get")
+        if request.version is not None:
+            snapshot = await self._runtime.store.get(
+                PatternVersion, request.scope, f"{request.pattern_id}@v{request.version}"
+            )
+            if snapshot is None:
+                raise NotFoundError("pattern version not found")
+            return snapshot.pattern
+        return await self.require(request.scope, request.pattern_id)
+
+    async def require(self, scope: Scope, pattern_id: str) -> Pattern:
+        """Return the current pattern or raise `NotFoundError`."""
+        pattern = await self._runtime.store.get(Pattern, scope, pattern_id)
+        if pattern is None:
+            raise NotFoundError("pattern not found")
+        return pattern
+
+    async def list(self, request: ListPatternsRequest) -> tuple[Pattern, ...]:
+        """Return patterns matching the request."""
+        await self._runtime.authorize(
+            request.principal, request.scope, Action.READ, "patterns.list"
+        )
+        patterns = [
+            pattern
+            for pattern in await self._runtime.store.find(Pattern, request.scope)
+            if (not request.statuses or pattern.status in request.statuses)
+            and (not request.types or pattern.type in request.types)
+        ]
+        patterns.sort(key=lambda pattern: (pattern.updated_at, pattern.id), reverse=True)
+        return tuple(patterns[: request.limit])
+
+    async def history(self, request: PatternHistoryRequest) -> tuple[Pattern, ...]:
+        """Return every version of a pattern, oldest first."""
+        await self._runtime.authorize(
+            request.principal, request.scope, Action.READ, "patterns.history"
+        )
+        versions = await self._runtime.store.find(
+            PatternVersion, request.scope, field="pattern", value=request.pattern_id
+        )
+        if not versions:
+            raise NotFoundError("pattern not found")
+        return tuple(sorted((v.pattern for v in versions), key=lambda pattern: pattern.version))
+
+    async def retire(self, request: RetirePatternRequest) -> Pattern:
+        """Retire or supersede a pattern; its history is preserved.
+
+        Raises:
+            NotFoundError: The pattern or its replacement does not exist.
+            InvalidRequestError: The pattern is already retired or superseded.
+        """
+        await self._runtime.authorize(
+            request.principal, request.scope, Action.GOVERN, "patterns.retire"
+        )
+        current = await self.require(request.scope, request.pattern_id)
+        if current.status in _TERMINAL:
+            raise InvalidRequestError("the pattern is already retired or superseded")
+        if request.superseded_by is not None:
+            await self.require(request.scope, request.superseded_by)
+        status = (
+            PatternStatus.RETIRED if request.superseded_by is None else PatternStatus.SUPERSEDED
+        )
+        pattern = current.evolve(
+            version=current.version + 1,
+            status=status,
+            status_reason=request.reason,
+            updated_at=self._runtime.clock(),
+        )
+        await self._runtime.store.commit(
+            self._write(pattern, current, request.actor, f"pattern.{status.value}")
+        )
+        return pattern
+
+    async def explain(self, request: ExplainPatternRequest) -> PatternExplanation:
+        """Return a plain-language explanation of a pattern."""
+        await self._runtime.authorize(
+            request.principal, request.scope, Action.READ, "patterns.explain"
+        )
+        pattern = await self.require(request.scope, request.pattern_id)
+        from learnweave.integrations.assistant import deterministic_pattern_explanation
+
+        if self._assistant is None:
+            return deterministic_pattern_explanation(pattern, "no model provider is configured")
+        return await self._assistant.explain_pattern(pattern)
+
+
+def _revision_of(pattern: Pattern) -> int:
+    return pattern.version

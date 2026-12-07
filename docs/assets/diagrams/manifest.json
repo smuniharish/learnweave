@@ -1,0 +1,21 @@
+{
+  "mermaidVersion": "12.2.0",
+  "renderOptions": {
+    "scale": 2,
+    "background": "white"
+  },
+  "configChecksum": "368285a037f89a1d8f942f9075a7fd19bdc3a15992cdd1290df4df5a7996fdf8",
+  "sources": {
+    "architecture-overview.mmd": "b3f64c1cb1cca8aefcffa611201ee4d54a12ac6ba3ca1a161840616a3e59421b",
+    "evidence-dimensions.mmd": "2ffa707818c66b802e82c4b236afd2b9dd8d7da8250786353e26bd2c9ecca47f",
+    "examples-map.mmd": "a3d10a01fcba3d8e2f61ba595d47f353acabfb059facdb10418b3f9937d32ed4",
+    "knowledge-lifecycle.mmd": "c769210b8e116bc172f736d95ce5dae94d2bb3434f8f811338d0e675d1e42cdd",
+    "learning-flow.mmd": "aaf68107b0375e71ae6937c760e37d2f1ed620f8fa3671f5662ca5054f9cd231",
+    "model-boundary.mmd": "9a3680a08702c131baf11b9166814c9ba58428beb39145e01edc20ca7a63bb65",
+    "orchestration-run.mmd": "cfdb286e5d5399368a85502cffa3a522c9b4820eee18ce0ef286fdd0443d0fad",
+    "pattern-lifecycle.mmd": "307f39b88ff7a4475d0048847831db59a98b0d45424f7f632de2ef5480d30aa5",
+    "retrieval-qualification.mmd": "8806d33a5ab89c6f86a9ba30eeb03a911bcfa345b378f6bf109fb60f01d77a13",
+    "skill-promotion.mmd": "3ef169733ffba7426ce7e90dd098972cf4913f7e11122ca2325152265e4764ed",
+    "temporal-reassessment.mmd": "ca0abf367acdb72410f0f9bcb2c3c566b2c28504572b51c48325f551eccf0f54"
+  }
+}

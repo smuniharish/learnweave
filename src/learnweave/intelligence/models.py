@@ -1,0 +1,247 @@
+"""Pattern records."""
+
+from __future__ import annotations
+
+from enum import StrEnum
+from typing import Annotated, ClassVar, Self, override
+
+from pydantic import AwareDatetime, Field, JsonValue, model_validator
+
+from learnweave.core.models import (
+    Condition,
+    FrozenModel,
+    Label,
+    Payload,
+    RiskLevel,
+    Text,
+    Volatility,
+)
+from learnweave.knowledge.types import KnowledgeType
+from learnweave.repositories.base import IndexValues, Record, index_of
+
+Fraction = Annotated[float, Field(ge=0.0, le=1.0)]
+MAX_REFERENCES = 1_000
+"""Most source experience identifiers kept on one pattern version."""
+
+
+class PatternType(StrEnum):
+    """Kind of discovered regularity."""
+
+    FREQUENCY = "frequency"
+    TREND = "trend"
+    SEQUENCE = "sequence"
+    CORRELATION = "correlation"
+    BEHAVIORAL = "behavioral"
+    SUCCESS = "success"
+    FAILURE = "failure"
+    RECOVERY = "recovery"
+    PERFORMANCE = "performance"
+    ANOMALY = "anomaly"
+    TEMPORAL = "temporal"
+    CONSTRAINT = "constraint"
+    COMPOSITE = "composite"
+
+
+class PatternStatus(StrEnum):
+    """Furthest analysis stage a pattern version has reached."""
+
+    DETECTED = "detected"
+    """Found, but its support does not meet acceptance requirements."""
+    ANALYZED = "analyzed"
+    """Support, stability and contradictions were measured; acceptance is pending more evidence."""
+    ACCEPTED = "accepted"
+    """Accepted as a real regularity, but not suitable for knowledge synthesis."""
+    ELIGIBLE_FOR_SYNTHESIS = "eligible_for_synthesis"
+    """Accepted and suitable for synthesizing a knowledge candidate."""
+    SUPERSEDED = "superseded"
+    RETIRED = "retired"
+
+
+class SupportStatistics(FrozenModel):
+    """How much data backs a pattern.
+
+    Attributes:
+        sample_size: Experiences in the analysed population.
+        matches: Experiences consistent with the pattern.
+        rate: ``matches / sample_size``.
+        baseline_rate: Rate in the comparison population, where one exists.
+        baseline_size: Experiences in the comparison population; ``0`` when there is none.
+        lift: ``rate / baseline_rate``, where defined.
+        independent_sources: Distinct provenance sources among matches.
+        sources: Those provenance sources, at most MAX_REFERENCES.
+        model_assisted_share: Share of matches whose outcome was model-assisted.
+    """
+
+    sample_size: Annotated[int, Field(ge=1)]
+    matches: Annotated[int, Field(ge=0)]
+    rate: Fraction
+    baseline_rate: Fraction | None = None
+    baseline_size: Annotated[int, Field(ge=0)] = 0
+    lift: Annotated[float, Field(ge=0.0)] | None = None
+    independent_sources: Annotated[int, Field(ge=0)]
+    sources: tuple[str, ...] = ()
+    model_assisted_share: Fraction = 0.0
+
+
+class StabilityAssessment(FrozenModel):
+    """Whether a pattern holds steadily over time.
+
+    Attributes:
+        early_rate: Rate in the older half of the matches' time range.
+        late_rate: Rate in the newer half.
+        drift: Absolute change between the halves.
+        stable: Whether the drift is below the configured threshold.
+    """
+
+    early_rate: Fraction | None
+    late_rate: Fraction | None
+    drift: Fraction
+    stable: bool
+
+
+class Detection(FrozenModel):
+    """How a pattern was detected.
+
+    Attributes:
+        detector: Detector name.
+        method: Analysis method.
+        parameters: Parameters used.
+    """
+
+    detector: Label
+    method: Label
+    parameters: dict[str, JsonValue] = {}
+
+
+class PatternDraft(FrozenModel):
+    """A detector's proposal, before identity and lifecycle are assigned.
+
+    Attributes:
+        signature: Values that identify the same pattern across runs.
+        type: Pattern type.
+        subject: What the pattern is about.
+        claim: Proposed claim if the pattern becomes knowledge.
+        explanation: Human-readable explanation of the evidence.
+        representation: Structured representation.
+        conditions: Applicability conditions.
+        experience_ids: Supporting experiences.
+        counter_experience_ids: Experiences that contradict the pattern.
+        support: Support statistics.
+        stability: Stability over time.
+        detection: Detector details.
+        knowledge_type: Knowledge dimension suggested for synthesis, or ``None``
+            when the pattern is informative but should not become knowledge.
+        risk: Consequence of acting on it incorrectly.
+        volatility: Expected rate of change.
+        critical: Whether it is meaningful from very few occurrences.
+        causal: Whether a causal claim is justified; detectors only find associations.
+        first_observed: Oldest supporting experience.
+        last_observed: Newest supporting experience.
+    """
+
+    signature: tuple[str, ...]
+    type: PatternType
+    subject: Label
+    claim: Text
+    explanation: Text
+    representation: Payload
+    conditions: tuple[Condition, ...] = ()
+    experience_ids: tuple[str, ...]
+    counter_experience_ids: tuple[str, ...] = ()
+    support: SupportStatistics
+    stability: StabilityAssessment
+    detection: Detection
+    knowledge_type: KnowledgeType | None
+    risk: RiskLevel = RiskLevel.LOW
+    volatility: Volatility = Volatility.MODERATE
+    critical: bool = False
+    causal: bool = False
+    first_observed: AwareDatetime
+    last_observed: AwareDatetime
+
+
+class Pattern(Record):
+    """Current state of a pattern; every change also writes an immutable `PatternVersion`.
+
+    Attributes:
+        version: Current version number.
+        status: Lifecycle status.
+        status_reason: Why the status was assigned.
+        evidence_ids: Evidence records derived for this version.
+        content_digest: Fingerprint of the detected content, used to skip unchanged re-detections.
+        detected_at: When the pattern was first detected.
+        updated_at: When the current version was recorded.
+        explanation_model: Model that drafted ``explanation``, if any.
+    """
+
+    KIND: ClassVar[str] = "pattern"
+    version: Annotated[int, Field(ge=1)]
+    status: PatternStatus
+    status_reason: str
+    type: PatternType
+    subject: Label
+    claim: Text
+    explanation: Text
+    representation: Payload
+    conditions: tuple[Condition, ...]
+    experience_ids: tuple[str, ...]
+    counter_experience_ids: tuple[str, ...]
+    support: SupportStatistics
+    stability: StabilityAssessment
+    detection: Detection
+    knowledge_type: KnowledgeType | None
+    risk: RiskLevel
+    volatility: Volatility
+    critical: bool
+    causal: bool
+    first_observed: AwareDatetime
+    last_observed: AwareDatetime
+    evidence_ids: tuple[str, ...] = ()
+    content_digest: str
+    detected_at: AwareDatetime
+    updated_at: AwareDatetime
+    explanation_model: str | None = None
+
+    @model_validator(mode="after")
+    def _synthesizable(self) -> Self:
+        if self.status is PatternStatus.ELIGIBLE_FOR_SYNTHESIS and self.knowledge_type is None:
+            raise ValueError("a pattern eligible for synthesis needs a knowledge type")
+        return self
+
+    @override
+    def index_values(self) -> IndexValues:
+        return index_of(
+            status=self.status.value,
+            type=self.type.value,
+            experience=self.experience_ids + self.counter_experience_ids,
+        )
+
+    @property
+    def version_id(self) -> str:
+        """Return the identifier of the current immutable version."""
+        return f"{self.id}@v{self.version}"
+
+
+class PatternVersion(Record):
+    """Immutable snapshot of a pattern version."""
+
+    KIND: ClassVar[str] = "pattern_version"
+    pattern: Pattern
+    recorded_at: AwareDatetime
+
+    @override
+    def index_values(self) -> IndexValues:
+        return index_of(pattern=self.pattern.id)
+
+
+__all__ = [
+    "MAX_REFERENCES",
+    "Detection",
+    "Pattern",
+    "PatternDraft",
+    "PatternStatus",
+    "PatternType",
+    "PatternVersion",
+    "StabilityAssessment",
+    "SupportStatistics",
+]

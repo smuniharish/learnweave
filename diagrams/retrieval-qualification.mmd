@@ -1,0 +1,18 @@
+sequenceDiagram
+    autonumber
+    participant C as Consumer
+    participant K as LearnWeave consumption
+    participant R as RetrievalLoom
+    participant S as Authoritative store
+    C->>K: RetrieveKnowledgeRequest(scope, query, context, policy)
+    K->>K: authorize scope, reconcile index if not yet verified
+    K->>R: RetrievalRequest (tenant and namespace scoped)
+    R-->>K: ranked hits with source URI and version
+    loop every hit
+        K->>S: load current artifact
+        K->>K: identity and indexed version match?
+        K->>K: ACTIVE? in scope? temporally valid?
+        K->>K: applicable to context? meets consumer policy?
+    end
+    K-->>C: qualified knowledge, provenance, warnings, exclusions
+    Note over K,R: Relevance is not truth. A stale index never resurrects<br/>suspended, revoked, expired or superseded knowledge.

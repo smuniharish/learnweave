@@ -1,0 +1,250 @@
+"""Authoritative storage boundary.
+
+The repository stores JSON records addressed by ``(kind, scope, id)``. It
+offers exactly what the domain needs: point reads, lookups through declared
+index values, and atomic batches of idempotent inserts, revision-checked
+puts and deletes. Scope is part of every key, so a record is invisible from
+any other scope.
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal
+
+from pydantic import Field, JsonValue
+
+from learnweave.core.models import FrozenModel, Scope, fingerprint
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+    from types import TracebackType
+
+IndexValues = dict[str, tuple[str, ...]]
+
+
+class StoredRecord(FrozenModel):
+    """One record as held by a repository.
+
+    Attributes:
+        kind: Record kind, such as ``experience``.
+        scope: Scope key.
+        id: Identifier unique within kind and scope.
+        revision: Incremented by every successful put; ``1`` after creation.
+        digest: Content fingerprint used for idempotent inserts.
+        data: JSON content.
+    """
+
+    kind: str
+    scope: str
+    id: str
+    revision: Annotated[int, Field(ge=1)]
+    digest: str
+    data: dict[str, JsonValue]
+
+
+class Insert(FrozenModel):
+    """Create an immutable record; repeating it with identical data is a no-op.
+
+    Raises `ConflictError` on commit when the id exists with different data.
+    """
+
+    op: Literal["insert"] = "insert"
+    kind: str
+    scope: str
+    id: str
+    data: dict[str, JsonValue]
+    index: IndexValues = Field(default_factory=dict)
+
+
+class Put(FrozenModel):
+    """Create or replace a mutable record under optimistic concurrency control.
+
+    Attributes:
+        expected_revision: ``0`` requires that the record does not exist; a
+            positive value requires that it currently has that revision.
+    """
+
+    op: Literal["put"] = "put"
+    kind: str
+    scope: str
+    id: str
+    data: dict[str, JsonValue]
+    index: IndexValues = Field(default_factory=dict)
+    expected_revision: Annotated[int, Field(ge=0)]
+
+
+class Delete(FrozenModel):
+    """Delete a record and its index entries; deleting a missing record is a no-op."""
+
+    op: Literal["delete"] = "delete"
+    kind: str
+    scope: str
+    id: str
+
+
+Operation = Insert | Put | Delete
+
+
+def digest_of(data: dict[str, JsonValue]) -> str:
+    """Return the content fingerprint used for idempotent inserts."""
+    return fingerprint(data)
+
+
+class Repository(ABC):
+    """Durable, transactional record storage.
+
+    Implementations must apply every batch passed to `commit` atomically:
+    either all operations take effect or none does.
+    """
+
+    async def __aenter__(self) -> Repository:
+        await self.initialize()
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        await self.close()
+
+    async def initialize(self) -> None:  # noqa: B027 - optional hook
+        """Prepare the repository, applying migrations where needed."""
+
+    async def close(self) -> None:  # noqa: B027 - optional hook
+        """Release resources."""
+
+    @abstractmethod
+    async def get(self, kind: str, scope: str, record_id: str) -> StoredRecord | None:
+        """Return one record, or ``None`` if it does not exist in ``scope``."""
+
+    @abstractmethod
+    async def find(
+        self,
+        kind: str,
+        scope: str,
+        *,
+        field: str | None = None,
+        value: str | None = None,
+        limit: int | None = None,
+    ) -> list[StoredRecord]:
+        """Return records of ``kind`` in ``scope``, optionally with an index value.
+
+        Results are ordered by identifier.
+        """
+
+    @abstractmethod
+    async def commit(self, operations: Sequence[Operation]) -> None:
+        """Apply ``operations`` atomically.
+
+        Raises:
+            ConflictError: An insert reused an id for different data, or a put
+                found an unexpected revision. Nothing was written.
+        """
+
+    @abstractmethod
+    async def scopes(self, kind: str) -> list[str]:
+        """Return the scope keys holding at least one record of ``kind``."""
+
+
+class Record(FrozenModel):
+    """Base for domain records persisted through `Store`.
+
+    Subclasses declare ``KIND`` and may override `index_values`.
+    """
+
+    KIND: ClassVar[str]
+    id: str
+    scope: Scope
+
+    def index_values(self) -> IndexValues:
+        """Return the index values this record can be found by."""
+        return {}
+
+
+class Store:
+    """Typed access to a `Repository` for `Record` models."""
+
+    def __init__(self, repository: Repository) -> None:
+        self.repository = repository
+
+    @staticmethod
+    def _data(record: Record) -> dict[str, JsonValue]:
+        return record.model_dump(mode="json")
+
+    async def get[R: Record](self, model: type[R], scope: Scope, record_id: str) -> R | None:
+        """Return one record or ``None``."""
+        stored = await self.repository.get(model.KIND, scope.key, record_id)
+        return None if stored is None else model.model_validate(stored.data)
+
+    async def get_with_revision[R: Record](
+        self, model: type[R], scope: Scope, record_id: str
+    ) -> tuple[R, int] | None:
+        """Return one record with its revision, or ``None``."""
+        stored = await self.repository.get(model.KIND, scope.key, record_id)
+        if stored is None:
+            return None
+        return model.model_validate(stored.data), stored.revision
+
+    async def find[R: Record](
+        self,
+        model: type[R],
+        scope: Scope,
+        *,
+        field: str | None = None,
+        value: str | None = None,
+        limit: int | None = None,
+    ) -> list[R]:
+        """Return records of ``model`` in ``scope``, optionally by index value."""
+        stored = await self.repository.find(
+            model.KIND, scope.key, field=field, value=value, limit=limit
+        )
+        return [model.model_validate(item.data) for item in stored]
+
+    @classmethod
+    def insert(cls, record: Record) -> Insert:
+        """Return an idempotent insert of an immutable record."""
+        return Insert(
+            kind=record.KIND,
+            scope=record.scope.key,
+            id=record.id,
+            data=cls._data(record),
+            index=record.index_values(),
+        )
+
+    @classmethod
+    def put(cls, record: Record, *, expected_revision: int) -> Put:
+        """Return a revision-checked put of a mutable record."""
+        return Put(
+            kind=record.KIND,
+            scope=record.scope.key,
+            id=record.id,
+            data=cls._data(record),
+            index=record.index_values(),
+            expected_revision=expected_revision,
+        )
+
+    @staticmethod
+    def delete(model: type[Record], scope: Scope, record_id: str) -> Delete:
+        """Return a delete operation."""
+        return Delete(kind=model.KIND, scope=scope.key, id=record_id)
+
+    async def commit(self, operations: Sequence[Operation]) -> None:
+        """Apply ``operations`` atomically."""
+        if operations:
+            await self.repository.commit(operations)
+
+
+def index_of(**values: Any) -> IndexValues:
+    """Build index values, dropping ``None`` and normalizing to string tuples."""
+    result: IndexValues = {}
+    for name, value in values.items():
+        if value is None:
+            continue
+        items = value if isinstance(value, list | tuple | set | frozenset) else (value,)
+        normalized = tuple(sorted({str(item) for item in items if item is not None}))
+        if normalized:
+            result[name] = normalized
+    return result

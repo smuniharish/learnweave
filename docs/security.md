@@ -1,0 +1,78 @@
+# Security
+
+LearnWeave stores what organizations learn from their own operations. That data
+can be sensitive, and it can also be wrong or hostile. This page describes the
+threats LearnWeave is designed for and the controls it applies. To report a
+vulnerability, follow the [security policy](https://github.com/smuniharish/learnweave/blob/main/SECURITY.md).
+
+## Threat model
+
+| Threat | Control |
+| --- | --- |
+| One tenant reads or influences another tenant's knowledge | A mandatory scope on every request and record; per-scope queries, learning, evidence resolution and retrieval |
+| A caller performs operations it should not | An `AccessPolicy` consulted by every public operation, with action classes for reading, writing, governance, promotion and deletion |
+| Unverified or false content becomes trusted knowledge | Governance policies, evidence thresholds with independent-source counting, and human review by default |
+| A stale retrieval index resurfaces withdrawn knowledge | Every retrieval hit re-checked against the authoritative record |
+| Prompt injection through experience text | Untrusted content is quoted as an inert data block, model output is schema-validated, and models cannot change status or create evidence |
+| Credentials leak through logs, errors or prompts | Credential-like keys are refused in context and metadata, text is redacted before reaching a model, and errors name only the component and the error type |
+| History is rewritten to hide a decision | Immutable records and versions, plus an audit event written in the same commit |
+| A failing dependency causes inconsistent state | External calls run after commits, recorded only when confirmed, and reconciled later |
+| Resource exhaustion | Bounded request sizes, payload limits, timeouts, retries and a concurrency limit for external calls |
+
+## Controls in detail
+
+### Scope and access
+
+Scopes are part of every record's identity in storage. A request cannot read a
+record from another scope, even when it knows the identifier. Access checks run
+before any work, and a refusal does not reveal whether the target exists.
+LearnWeave does not authenticate callers: the embedding application
+establishes the principal, and the access policy decides.
+
+### Input validation
+
+All requests are validated, immutable models. Identifiers, labels and text have
+maximum lengths. Structured payloads are limited in size, and context and
+metadata are limited to 64 scalar attributes. Keys that look like credentials
+(for example `password`, `token` or `api_key`) are refused in context and
+metadata, so secrets do not end up in indexed fields or events. Experience
+payloads are stored as provided: do not put secrets in them.
+
+### Model safety
+
+- Untrusted text is redacted, stripped of control characters, length-limited
+  and serialized as JSON inside a delimited block. The system prompt instructs
+  the model to treat it as data.
+- Responses must match a strict JSON schema, and then pass local rules. For
+  example, observations drafted by a model are always recorded as inferred and
+  unverified, and model wording never changes the evidence references that the
+  deterministic synthesis attached.
+- A model cannot activate knowledge, change verification or validation status,
+  create evidence, or approve a skill. Model-worded skill proposals always
+  require human approval.
+- Rejected or failed model output falls back to the deterministic path, and the
+  fallback is reported.
+
+### Secrets
+
+The model API key is a `SecretStr`. It is sent only in the `Authorization`
+header, and never logged or included in errors. LearnWeave's own log messages
+contain identifiers and counts, not content. Integration errors never repeat
+the text of an external component's error, which may contain request data.
+
+### Retention and deletion
+
+Deleting experiences removes them together with their observations and
+outcomes, records an audit event that does not copy the deleted content, and
+sends derived patterns and knowledge back to review. See
+[Durable storage](guides/storage.md).
+
+## Operational guidance
+
+- Keep the SQLite database on encrypted storage, with file permissions limited
+  to the service account.
+- Use a real `AccessPolicy` in multi-tenant deployments.
+- Keep the default human review for high-risk knowledge, and keep
+  `require_proposal_approval=True` for skills that act on production systems.
+- Provide model credentials through a secret store or environment variables,
+  never through committed files.

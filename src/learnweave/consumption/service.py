@@ -1,0 +1,506 @@
+"""Knowledge Consumption: index synchronization and qualified retrieval through RetrievalLoom."""
+
+from __future__ import annotations
+
+import logging
+from enum import StrEnum
+from typing import TYPE_CHECKING, Annotated, ClassVar, override
+
+from pydantic import AwareDatetime, Field
+
+from learnweave.core.models import (
+    Context,
+    FrozenModel,
+    Provenance,
+    Request,
+    RiskLevel,
+    Scope,
+)
+from learnweave.core.runtime import Action
+from learnweave.errors import IntegrationError, OperationTimeoutError
+from learnweave.knowledge.applicability import assess_applicability
+from learnweave.knowledge.models import (
+    Applicability,
+    ApplicabilityAssessment,
+    FreshnessAssessment,
+    FreshnessState,
+    KnowledgeArtifact,
+)
+from learnweave.knowledge.types import KnowledgeStatus, KnowledgeType
+from learnweave.repositories.base import IndexValues, Record, Store, index_of
+from learnweave.temporal.assessment import assess_freshness
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable
+    from datetime import datetime
+
+    from learnweave.core.runtime import Runtime
+    from learnweave.integrations.retrievalloom import IndexHit, RetrievalLoomIndex
+    from learnweave.knowledge.ledger import KnowledgeLedger
+
+logger = logging.getLogger("learnweave")
+_RISK_ORDER = (RiskLevel.LOW, RiskLevel.MEDIUM, RiskLevel.HIGH, RiskLevel.CRITICAL)
+
+
+class IndexState(StrEnum):
+    """Synchronization state of one artifact in the retrieval index."""
+
+    SYNCED = "synced"
+    REMOVED = "removed"
+    FAILED = "failed"
+
+
+class IndexEntry(Record):
+    """What LearnWeave believes the retrieval index holds for one artifact.
+
+    Attributes:
+        artifact_id: Knowledge artifact.
+        indexed_version: Version in the index; ``None`` when absent.
+        desired_version: Version that should be in the index; ``None`` when
+            the artifact must be absent.
+        state: Synchronization state.
+        generation: Index instance the state was recorded against.
+        attempts: Consecutive failed attempts.
+        last_error: Type of the last failure.
+        updated_at: Last change.
+    """
+
+    KIND: ClassVar[str] = "index_entry"
+    artifact_id: str
+    indexed_version: int | None
+    desired_version: int | None
+    state: IndexState
+    generation: str | None = None
+    attempts: int = 0
+    last_error: str | None = None
+    updated_at: AwareDatetime
+
+    @override
+    def index_values(self) -> IndexValues:
+        return index_of(state=self.state.value)
+
+
+class ConsumerPolicy(FrozenModel):
+    """Requirements a consumer places on knowledge it receives.
+
+    Attributes:
+        knowledge_types: Only these types; empty accepts all.
+        min_confidence: Minimum claim confidence.
+        min_evidence_strength: Minimum evidence strength.
+        max_risk: Highest acceptable risk level.
+        require_fresh: Exclude knowledge that is stale or due for review.
+        allow_unknown_applicability: Include knowledge whose applicability
+            cannot be determined from the provided context.
+    """
+
+    knowledge_types: frozenset[KnowledgeType] = frozenset()
+    min_confidence: Annotated[float, Field(ge=0.0, le=1.0)] = 0.0
+    min_evidence_strength: Annotated[float, Field(ge=0.0, le=1.0)] = 0.0
+    max_risk: RiskLevel = RiskLevel.CRITICAL
+    require_fresh: bool = False
+    allow_unknown_applicability: bool = False
+
+
+class RetrieveKnowledgeRequest(Request):
+    """Retrieve qualified knowledge for a consumer.
+
+    Attributes:
+        scope: Scope to retrieve from.
+        query: What the consumer needs.
+        context: The consumer's situation, used to check applicability.
+        top_k: Most items returned.
+        policy: Consumer requirements.
+        at: Time the knowledge must be valid at; defaults to now.
+    """
+
+    scope: Scope
+    query: Annotated[str, Field(min_length=1, max_length=4_000)]
+    context: Context = {}
+    top_k: Annotated[int, Field(ge=1, le=200)] = 5
+    policy: ConsumerPolicy = ConsumerPolicy()
+    at: AwareDatetime | None = None
+
+
+class RetrievalReference(FrozenModel):
+    """Where RetrievalLoom found the knowledge; relevance, not truth."""
+
+    source_uri: str
+    relevance: float
+    index_version: int
+
+
+class QualifiedKnowledge(FrozenModel):
+    """Knowledge that passed every authoritative check.
+
+    Attributes:
+        artifact: Authoritative current version.
+        applicability: Applicability in the consumer context.
+        freshness: Temporal state.
+        retrieval: Retrieval reference.
+        warnings: Caveats the consumer should consider.
+    """
+
+    artifact: KnowledgeArtifact
+    applicability: ApplicabilityAssessment
+    freshness: FreshnessAssessment
+    retrieval: RetrievalReference
+    warnings: tuple[str, ...] = ()
+
+    @property
+    def provenance(self) -> Provenance:
+        """Return the provenance of the knowledge."""
+        return self.artifact.provenance
+
+
+class ExclusionReason(StrEnum):
+    """Why a retrieved reference was not returned."""
+
+    NOT_FOUND = "not_found"
+    STALE_INDEX = "stale_index"
+    NOT_ACTIVE = "not_active"
+    SCOPE_MISMATCH = "scope_mismatch"
+    NOT_APPLICABLE = "not_applicable"
+    UNKNOWN_APPLICABILITY = "unknown_applicability"
+    TEMPORALLY_INVALID = "temporally_invalid"
+    NOT_FRESH = "not_fresh"
+    CONSUMER_POLICY = "consumer_policy"
+
+
+class Exclusion(FrozenModel):
+    """A retrieved reference that failed an authoritative check."""
+
+    artifact_id: str
+    reason: ExclusionReason
+    detail: str
+
+
+class RetrievedKnowledge(FrozenModel):
+    """Result of a knowledge retrieval.
+
+    Attributes:
+        items: Qualified knowledge, most relevant first.
+        excluded: References rejected by authoritative checks.
+        warnings: Warnings about the retrieval itself.
+        retrieval_status: RetrievalLoom's result status.
+    """
+
+    items: tuple[QualifiedKnowledge, ...]
+    excluded: tuple[Exclusion, ...] = ()
+    warnings: tuple[str, ...] = ()
+    retrieval_status: str
+
+
+class ReconcileIndexRequest(Request):
+    """Bring the retrieval index in line with authoritative knowledge state."""
+
+    scope: Scope
+
+
+class ReconcileReport(FrozenModel):
+    """Result of reconciling the retrieval index.
+
+    Attributes:
+        indexed: Artifacts indexed or re-indexed.
+        removed: Artifacts removed from the index.
+        failed: Artifacts that could not be synchronized and will be retried.
+    """
+
+    indexed: tuple[str, ...] = ()
+    removed: tuple[str, ...] = ()
+    failed: tuple[str, ...] = ()
+
+
+class ConsumptionService:
+    """Knowledge Consumption domain."""
+
+    def __init__(
+        self, runtime: Runtime, ledger: KnowledgeLedger, index: RetrievalLoomIndex
+    ) -> None:
+        self._runtime = runtime
+        self._ledger = ledger
+        self._index = index
+        self._reconciled: set[str] = set()
+
+    async def on_change(
+        self, previous: KnowledgeArtifact | None, current: KnowledgeArtifact
+    ) -> None:
+        """Synchronize one changed artifact with the index."""
+        was_indexed = previous is not None and previous.status is KnowledgeStatus.ACTIVE
+        if current.status is KnowledgeStatus.ACTIVE or was_indexed:
+            await self._sync(current.scope, [current])
+
+    async def reconcile(self, request: ReconcileIndexRequest) -> ReconcileReport:
+        """Index every active artifact at its current version and remove everything else."""
+        await self._runtime.authorize(
+            request.principal, request.scope, Action.MAINTAIN, "knowledge.reconcile"
+        )
+        return await self.reconcile_scope(request.scope)
+
+    async def reconcile_scope(self, scope: Scope) -> ReconcileReport:
+        """Reconcile one scope; used by maintenance and lazily before retrieval."""
+        store = self._runtime.store
+        artifacts = {artifact.id: artifact for artifact in await self._ledger.find(scope)}
+        entries = {entry.artifact_id: entry for entry in await store.find(IndexEntry, scope)}
+        generation = self._index.generation
+        stale = [
+            artifact
+            for artifact in artifacts.values()
+            if _desired(artifact) != _indexed(entries.get(artifact.id), generation)
+            or (
+                entries.get(artifact.id) is not None
+                and entries[artifact.id].state is IndexState.FAILED
+            )
+        ]
+        orphans = [
+            entry.artifact_id
+            for entry in entries.values()
+            if entry.artifact_id not in artifacts and entry.indexed_version is not None
+        ]
+        report = await self._sync(scope, stale, orphans=orphans)
+        self._reconciled.add(scope.key)
+        return report
+
+    async def retrieve(self, request: RetrieveKnowledgeRequest) -> RetrievedKnowledge:
+        """Retrieve through RetrievalLoom and return only authoritatively qualified knowledge."""
+        runtime = self._runtime
+        await runtime.authorize(request.principal, request.scope, Action.READ, "knowledge.retrieve")
+        warnings: list[str] = []
+        if request.scope.key not in self._reconciled:
+            report = await self.reconcile_scope(request.scope)
+            if report.failed:
+                warnings.append(
+                    f"{len(report.failed)} artifacts could not be synchronized with the index"
+                )
+        config = runtime.config.retrieval
+        top_k = min(request.top_k * config.candidate_multiplier, config.max_top_k)
+        outcome = await self._index.search(
+            request.scope,
+            request.query,
+            top_k=top_k,
+            knowledge_types=request.policy.knowledge_types,
+        )
+        warnings.extend(outcome.warnings)
+        at = request.at or runtime.clock()
+        items: list[QualifiedKnowledge] = []
+        excluded: list[Exclusion] = []
+        resync: list[KnowledgeArtifact] = []
+        orphans: list[str] = []
+        for hit in outcome.hits:
+            if len(items) >= request.top_k:
+                break
+            artifact = await self._ledger.get(request.scope, hit.artifact_id)
+            if artifact is None:
+                orphans.append(hit.artifact_id)
+                excluded.append(
+                    _exclude(hit.artifact_id, ExclusionReason.NOT_FOUND, "no authoritative record")
+                )
+                continue
+            # Custom repositories may not partition by scope; never trust that they do.
+            if artifact.scope != request.scope:
+                excluded.append(
+                    _exclude(artifact.id, ExclusionReason.SCOPE_MISMATCH, "different scope")
+                )
+                continue
+            if artifact.status is not KnowledgeStatus.ACTIVE:
+                resync.append(artifact)
+                excluded.append(
+                    _exclude(
+                        artifact.id,
+                        ExclusionReason.NOT_ACTIVE,
+                        f"knowledge is {artifact.status.value}",
+                    )
+                )
+                continue
+            if hit.version != artifact.version:
+                resync.append(artifact)
+                excluded.append(
+                    _exclude(
+                        artifact.id,
+                        ExclusionReason.STALE_INDEX,
+                        f"index holds version {hit.version}, authoritative version is {artifact.version}",
+                    )
+                )
+                continue
+            qualified = self._qualify(artifact, hit, request, at, excluded)
+            if qualified is not None:
+                items.append(qualified)
+        if resync or orphans:
+            await self._sync(request.scope, resync, orphans=orphans)
+        return RetrievedKnowledge(
+            items=tuple(items),
+            excluded=tuple(excluded),
+            warnings=tuple(warnings),
+            retrieval_status=outcome.status,
+        )
+
+    def _qualify(
+        self,
+        artifact: KnowledgeArtifact,
+        hit: IndexHit,
+        request: RetrieveKnowledgeRequest,
+        at: datetime,
+        excluded: list[Exclusion],
+    ) -> QualifiedKnowledge | None:
+        policy = request.policy
+        applicability = assess_applicability(artifact.conditions, request.context)
+        if applicability.result is Applicability.NOT_APPLICABLE:
+            excluded.append(
+                _exclude(
+                    artifact.id, ExclusionReason.NOT_APPLICABLE, "; ".join(applicability.violated)
+                )
+            )
+            return None
+        if applicability.result is Applicability.UNKNOWN and not policy.allow_unknown_applicability:
+            excluded.append(
+                _exclude(
+                    artifact.id,
+                    ExclusionReason.UNKNOWN_APPLICABILITY,
+                    "context does not show whether " + "; ".join(applicability.unknown),
+                )
+            )
+            return None
+        freshness = assess_freshness(self._runtime.config.temporal, artifact, at=at)
+        if not freshness.usable:
+            excluded.append(
+                _exclude(artifact.id, ExclusionReason.TEMPORALLY_INVALID, freshness.state.value)
+            )
+            return None
+        if policy.require_fresh and (
+            freshness.state is not FreshnessState.FRESH or freshness.review_due
+        ):
+            excluded.append(_exclude(artifact.id, ExclusionReason.NOT_FRESH, freshness.state.value))
+            return None
+        failures = []
+        if policy.knowledge_types and artifact.knowledge_type not in policy.knowledge_types:
+            failures.append(f"type {artifact.knowledge_type.value} not requested")
+        if artifact.confidence.value < policy.min_confidence:
+            failures.append(
+                f"confidence {artifact.confidence.value:.2f} below {policy.min_confidence:.2f}"
+            )
+        if artifact.evidence.strength < policy.min_evidence_strength:
+            failures.append(
+                f"evidence strength {artifact.evidence.strength:.2f} below {policy.min_evidence_strength:.2f}"
+            )
+        if _RISK_ORDER.index(artifact.risk) > _RISK_ORDER.index(policy.max_risk):
+            failures.append(f"risk {artifact.risk.value} above {policy.max_risk.value}")
+        if failures:
+            excluded.append(
+                _exclude(artifact.id, ExclusionReason.CONSUMER_POLICY, "; ".join(failures))
+            )
+            return None
+        warnings = list(freshness.reasons)
+        if applicability.result is Applicability.UNKNOWN:
+            warnings.append("applicability unknown: " + "; ".join(applicability.unknown))
+        if artifact.contradicts:
+            warnings.append(
+                f"contradicted by {len(artifact.contradicts)} other knowledge artifacts"
+            )
+        if artifact.evidence.contradicting:
+            warnings.append(
+                f"{artifact.evidence.contradicting} contradicting evidence records exist"
+            )
+        return QualifiedKnowledge(
+            artifact=artifact,
+            applicability=applicability,
+            freshness=freshness,
+            retrieval=RetrievalReference(
+                source_uri=hit.source_uri, relevance=hit.score, index_version=hit.index_version
+            ),
+            warnings=tuple(warnings),
+        )
+
+    async def _sync(
+        self, scope: Scope, artifacts: list[KnowledgeArtifact], *, orphans: list[str] | None = None
+    ) -> ReconcileReport:
+        desired = {artifact.id: _desired(artifact) for artifact in artifacts}
+        desired |= dict.fromkeys(orphans or [], None)
+        add = [artifact for artifact in artifacts if desired[artifact.id] is not None]
+        drop = sorted(artifact_id for artifact_id, version in desired.items() if version is None)
+        errors: dict[str, str | None] = {}
+        if add:
+            error = await self._attempt(self._index.upsert(scope, add))
+            errors |= dict.fromkeys((artifact.id for artifact in add), error)
+        if drop:
+            error = await self._attempt(self._index.remove(scope, drop))
+            errors |= dict.fromkeys(drop, error)
+        store = self._runtime.store
+        now = self._runtime.clock()
+        operations = []
+        for artifact_id, error in errors.items():
+            found = await store.get_with_revision(IndexEntry, scope, artifact_id)
+            entry, revision = found if found is not None else (None, 0)
+            version = desired[artifact_id]
+            if error is None:
+                new = IndexEntry(
+                    id=artifact_id,
+                    scope=scope,
+                    artifact_id=artifact_id,
+                    indexed_version=version,
+                    desired_version=version,
+                    state=IndexState.SYNCED if version is not None else IndexState.REMOVED,
+                    generation=self._index.generation,
+                    updated_at=now,
+                )
+            else:
+                new = IndexEntry(
+                    id=artifact_id,
+                    scope=scope,
+                    artifact_id=artifact_id,
+                    indexed_version=None if entry is None else entry.indexed_version,
+                    desired_version=version,
+                    state=IndexState.FAILED,
+                    generation=None if entry is None else entry.generation,
+                    attempts=(0 if entry is None else entry.attempts) + 1,
+                    last_error=error,
+                    updated_at=now,
+                )
+            operations.append(Store.put(new, expected_revision=revision))
+        await store.commit(operations)
+        return ReconcileReport(
+            indexed=tuple(
+                aid for aid, error in errors.items() if error is None and desired[aid] is not None
+            ),
+            removed=tuple(
+                aid for aid, error in errors.items() if error is None and desired[aid] is None
+            ),
+            failed=tuple(aid for aid, error in errors.items() if error is not None),
+        )
+
+    async def _attempt(self, call: Awaitable[None]) -> str | None:
+        try:
+            await call
+        except (IntegrationError, OperationTimeoutError) as failure:
+            logger.warning(
+                "retrieval index synchronization failed", extra={"error": type(failure).__name__}
+            )
+            return type(failure).__name__
+        return None
+
+
+def _desired(artifact: KnowledgeArtifact) -> int | None:
+    return artifact.version if artifact.status is KnowledgeStatus.ACTIVE else None
+
+
+def _indexed(entry: IndexEntry | None, generation: str) -> int | None:
+    if entry is None or entry.generation != generation:
+        return None
+    return entry.indexed_version
+
+
+def _exclude(artifact_id: str, reason: ExclusionReason, detail: str) -> Exclusion:
+    return Exclusion(artifact_id=artifact_id, reason=reason, detail=detail)
+
+
+__all__ = [
+    "ConsumerPolicy",
+    "ConsumptionService",
+    "Exclusion",
+    "ExclusionReason",
+    "IndexEntry",
+    "IndexState",
+    "QualifiedKnowledge",
+    "ReconcileIndexRequest",
+    "ReconcileReport",
+    "RetrieveKnowledgeRequest",
+    "RetrievedKnowledge",
+]

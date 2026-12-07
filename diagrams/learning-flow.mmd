@@ -1,0 +1,12 @@
+flowchart LR
+    e["Experiences<br/>observations, outcomes"] --> p["Patterns<br/>deterministic detectors"]
+    p --> c["Knowledge candidates<br/>claim, scope, sources"]
+    ev["Independent evidence"] --> a
+    c --> a["Assessment<br/>strength, confidence,<br/>contradictions"]
+    a --> g{"Governance<br/>policy and review"}
+    g -- "approved" --> k["Active knowledge<br/>versioned, temporal"]
+    g -- "returned or rejected" --> h["History kept"]
+    k --> i["RetrievalLoom index<br/>(derived, not authoritative)"]
+    k --> s["Skill opportunity<br/>if eligible"]
+    k -. "evidence, change,<br/>time, usage" .-> r["Reassessment"]
+    r --> k

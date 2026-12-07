@@ -1,0 +1,21 @@
+flowchart LR
+    subgraph learn["Learning from experience"]
+        q["quickstart"]
+        tr["tool_reliability"]
+        up["user_preference"]
+        sa["sensor_anomaly"]
+    end
+    subgraph trust["Evidence and governance"]
+        sp["supplier_performance"]
+        si["safety_incident"]
+        cs["customer_support<br/>(model boundary)"]
+    end
+    subgraph time["Temporal intelligence"]
+        dr["database_recovery<br/>(change trigger)"]
+        pb["process_bottleneck<br/>(review due, stale)"]
+    end
+    subgraph run["Operations and skills"]
+        dp["deployment_procedure<br/>(SQLite, idempotent runs)"]
+        h5["http_503_recovery<br/>(AGSkillManager)"]
+    end
+    learn --> trust --> time --> run

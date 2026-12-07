@@ -1,0 +1,573 @@
+"""Knowledge governance: review, lifecycle, supersession, policy and audit."""
+
+from __future__ import annotations
+
+from datetime import timedelta
+from typing import TYPE_CHECKING, Any
+
+import pytest
+from pydantic import ValidationError
+
+from learnweave import ConflictError, GovernanceError, LearnWeaveConfig
+from learnweave.config import GovernanceConfig, GovernancePolicy
+from learnweave.core import AllowAllPolicy, RiskLevel, SourceKind, Volatility
+from learnweave.core.resilience import ExternalCaller
+from learnweave.core.runtime import Runtime
+from learnweave.evidence import (
+    Evidence,
+    EvidenceInput,
+    EvidenceRelation,
+    EvidenceType,
+    RecordEvidenceRequest,
+    Statistic,
+)
+from learnweave.evidence.models import ANALYSIS_SOURCE
+from learnweave.experiences import VerificationStatus
+from learnweave.governance import (
+    AuditTrailRequest,
+    ChangeLifecycleRequest,
+    LifecycleAction,
+    ReviewDecision,
+    ReviewKnowledgeRequest,
+    ReviewQueueRequest,
+    ReviewSummaryRequest,
+    SupersedeKnowledgeRequest,
+)
+from learnweave.governance.policy import Assessor
+from learnweave.knowledge import KnowledgeStatus, KnowledgeType
+from learnweave.learning import ProposeKnowledgeRequest
+from learnweave.repositories.base import Store
+from learnweave.repositories.memory import InMemoryRepository
+from tests.support import (
+    SCOPE,
+    active_procedure,
+    approve,
+    current,
+    pending_procedure,
+    provenance,
+)
+
+if TYPE_CHECKING:
+    from datetime import datetime
+
+    from learnweave import LearnWeave
+    from learnweave.knowledge import KnowledgeArtifact
+    from tests.conftest import Factory
+    from tests.support import Clock, ScriptedProvider
+
+AUTO = LearnWeaveConfig(
+    governance=GovernanceConfig(
+        policies=(GovernancePolicy(name="auto", require_human_review=False, auto_activate=True),)
+    )
+)
+"""Policy that activates knowledge meeting the evidence requirements without review."""
+
+
+def support(
+    at: datetime,
+    *,
+    subject: str = "ticket-1",
+    sources: tuple[str, ...] = ("lab-a", "lab-b", "lab-c"),
+    successes: int = 39,
+    summary: str = "Rotating the key 7 days early avoided every outage in the drill",
+    **fields: Any,
+) -> EvidenceInput:
+    """Verified evidence from several independent origins, observed an hour before ``at``."""
+    return EvidenceInput.model_validate(
+        {
+            "type": EvidenceType.EXPERIMENT,
+            "subject_ids": (subject,),
+            "summary": summary,
+            "provenance": provenance("drill-suite", SourceKind.AUTOMATION),
+            "source_credibility": 0.9,
+            "origin_sources": sources,
+            "verification": VerificationStatus.VERIFIED,
+            "observed_at": at - timedelta(hours=1),
+            "statistic": Statistic(sample_size=40, successes=successes),
+        }
+        | fields
+    )
+
+
+def contradiction(
+    at: datetime, subject: str, severity: RiskLevel = RiskLevel.HIGH, summary: str = "outage"
+) -> RecordEvidenceRequest:
+    return RecordEvidenceRequest(
+        scope=SCOPE,
+        evidence=(
+            EvidenceInput(
+                type=EvidenceType.OBSERVATION,
+                relation=EvidenceRelation.CONTRADICTS,
+                subject_ids=(subject,),
+                summary=f"Following the knowledge caused an {summary}",
+                provenance=provenance("pager", SourceKind.EXTERNAL_SYSTEM),
+                observed_at=at,
+                severity=severity,
+            ),
+        ),
+    )
+
+
+async def propose(
+    lw: LearnWeave,
+    at: datetime,
+    *,
+    claim: str = "Rotate API keys seven days before they expire",
+    evidence: tuple[EvidenceInput, ...] | None = None,
+    **fields: Any,
+) -> KnowledgeArtifact:
+    """Propose human-authored knowledge backed by strong evidence."""
+    return await lw.learning.propose(
+        ProposeKnowledgeRequest(
+            scope=SCOPE,
+            claim=claim,
+            knowledge_type=fields.pop("knowledge_type", KnowledgeType.PROCEDURAL),
+            subject="api-keys",
+            explanation="Repeated drills show early rotation prevents outages",
+            evidence=evidence or (support(at),),
+            provenance=provenance("sre-lead", SourceKind.HUMAN),
+            **fields,
+        )
+    )
+
+
+def review(
+    artifact: KnowledgeArtifact, decision: ReviewDecision, **fields: Any
+) -> ReviewKnowledgeRequest:
+    return ReviewKnowledgeRequest.model_validate(
+        {
+            "scope": artifact.scope,
+            "artifact_id": artifact.id,
+            "expected_version": artifact.version,
+            "decision": decision,
+            "reviewer": "sre-lead",
+            "reason": f"{decision.value} after review",
+        }
+        | fields
+    )
+
+
+def change(
+    artifact: KnowledgeArtifact, action: LifecycleAction, **fields: Any
+) -> ChangeLifecycleRequest:
+    return ChangeLifecycleRequest(
+        scope=artifact.scope,
+        artifact_id=artifact.id,
+        action=action,
+        actor="governor",
+        reason=f"{action.value} requested",
+        **fields,
+    )
+
+
+async def actions(lw: LearnWeave, artifact_id: str) -> list[str]:
+    trail = await lw.governance.audit_trail(AuditTrailRequest(scope=SCOPE, subject_id=artifact_id))
+    return [event.action for event in trail]
+
+
+async def test_review_queue_is_oldest_first_and_bounded(lw: LearnWeave, clock: Clock) -> None:
+    procedure = await pending_procedure(lw)
+    clock.advance(hours=1)
+    proposal = await propose(lw, clock())
+
+    queue = await lw.governance.review_queue(ReviewQueueRequest(scope=SCOPE))
+    first = await lw.governance.review_queue(ReviewQueueRequest(scope=SCOPE, limit=1))
+
+    assert [a.id for a in queue] == [procedure.id, proposal.id]
+    assert [a.id for a in first] == [procedure.id]
+
+
+async def test_approval_validates_schedules_and_activates(lw: LearnWeave, clock: Clock) -> None:
+    pending = await pending_procedure(lw)
+    clock.advance(hours=2)
+
+    active = await lw.governance.review(review(pending, ReviewDecision.APPROVE))
+
+    assert active.status is KnowledgeStatus.ACTIVE
+    assert active.version == pending.version + 2
+    assert active.temporal.last_validated_at == clock()
+    assert active.temporal.review_after == clock() + timedelta(days=30)
+    assert active.evidence.assessed_at == clock()
+    trail = await actions(lw, active.id)
+    assert {"knowledge.approved", "knowledge.activated"} <= set(trail)
+    trail_head = await lw.governance.audit_trail(
+        AuditTrailRequest(scope=SCOPE, subject_id=active.id, limit=2)
+    )
+    assert [e.action for e in trail_head] == trail[:2]
+
+
+async def test_approval_without_activation_then_explicit_activation(lw: LearnWeave) -> None:
+    pending = await pending_procedure(lw)
+
+    validated = await lw.governance.review(review(pending, ReviewDecision.APPROVE, activate=False))
+    assert validated.status is KnowledgeStatus.VALIDATED
+
+    active = await lw.governance.change(
+        change(validated, LifecycleAction.ACTIVATE, expected_version=validated.version)
+    )
+    assert active.status is KnowledgeStatus.ACTIVE
+    assert "knowledge.active" in await actions(lw, active.id)
+
+
+@pytest.mark.parametrize(
+    ("decision", "status", "action"),
+    [
+        (ReviewDecision.REJECT, KnowledgeStatus.REJECTED, "knowledge.rejected"),
+        (ReviewDecision.RETURN, KnowledgeStatus.ASSESSED, "knowledge.returned"),
+    ],
+)
+async def test_reject_and_return(
+    lw: LearnWeave, decision: ReviewDecision, status: KnowledgeStatus, action: str
+) -> None:
+    pending = await pending_procedure(lw)
+
+    decided = await lw.governance.review(review(pending, decision, reviewer="auditor"))
+
+    assert decided.status is status
+    assert decided.status_reason == f"{decision.value} after review"
+    assert decided.changed_by == "auditor"
+    assert action in await actions(lw, pending.id)
+
+
+async def test_decisions_on_a_changed_version_conflict(lw: LearnWeave, clock: Clock) -> None:
+    active = await active_procedure(lw, clock, evidence=False)
+    stale_version = active.version - 1
+
+    with pytest.raises(ConflictError, match="reload before deciding"):
+        await lw.governance.review(
+            review(active, ReviewDecision.APPROVE, expected_version=stale_version)
+        )
+    with pytest.raises(ConflictError):
+        await lw.governance.change(
+            change(active, LifecycleAction.SUSPEND, expected_version=stale_version)
+        )
+    assert (await current(lw, active.id)).version == active.version
+
+
+async def test_only_pending_knowledge_can_be_reviewed(lw: LearnWeave, clock: Clock) -> None:
+    active = await active_procedure(lw, clock, evidence=False)
+    with pytest.raises(GovernanceError, match="not pending review"):
+        await lw.governance.review(review(active, ReviewDecision.REJECT))
+
+
+def test_a_model_cannot_review() -> None:
+    with pytest.raises(ValidationError, match="cannot review"):
+        ReviewKnowledgeRequest(
+            scope=SCOPE,
+            artifact_id="kn-1",
+            expected_version=1,
+            decision=ReviewDecision.APPROVE,
+            reviewer="gpt",
+            reviewer_kind=SourceKind.MODEL,
+            reason="looks right",
+        )
+
+
+async def test_approval_rechecks_evidence(lw: LearnWeave, clock: Clock) -> None:
+    pending = await pending_procedure(lw)
+    clock.advance(days=3650)
+
+    with pytest.raises(GovernanceError, match="no longer meets policy: evidence strength"):
+        await lw.governance.review(review(pending, ReviewDecision.APPROVE))
+    assert (await current(lw, pending.id)).status is KnowledgeStatus.PENDING_REVIEW
+
+
+async def test_suspend_reactivate_and_retire(lw: LearnWeave, clock: Clock) -> None:
+    active = await active_procedure(lw, clock, evidence=False)
+
+    clock.advance(days=1)
+    suspended = await lw.governance.change(change(active, LifecycleAction.SUSPEND))
+    assert suspended.status is KnowledgeStatus.SUSPENDED
+    clock.advance(days=1)
+    reactivated = await lw.governance.change(change(suspended, LifecycleAction.REACTIVATE))
+    assert reactivated.status is KnowledgeStatus.ACTIVE
+    assert reactivated.temporal.last_validated_at == clock()
+    assert reactivated.evidence.assessed_at == clock()
+    clock.advance(days=1)
+    retired = await lw.governance.change(change(reactivated, LifecycleAction.RETIRE))
+    assert retired.status is KnowledgeStatus.RETIRED
+
+    assert (await actions(lw, active.id))[-3:] == [
+        "knowledge.suspended",
+        "knowledge.active",
+        "knowledge.retired",
+    ]
+
+
+async def test_revoke_suspended_knowledge(lw: LearnWeave, clock: Clock) -> None:
+    active = await active_procedure(lw, clock, evidence=False)
+    suspended = await lw.governance.change(change(active, LifecycleAction.SUSPEND))
+
+    revoked = await lw.governance.change(change(suspended, LifecycleAction.REVOKE))
+
+    assert revoked.status is KnowledgeStatus.REVOKED
+    assert revoked.changed_by == "governor"
+
+
+@pytest.mark.parametrize("action", list(LifecycleAction))
+async def test_lifecycle_actions_are_refused_from_pending_review(
+    lw: LearnWeave, action: LifecycleAction
+) -> None:
+    pending = await pending_procedure(lw)
+    with pytest.raises(GovernanceError, match=f"cannot {action.value} knowledge that is pending"):
+        await lw.governance.change(change(pending, action))
+
+
+async def test_illegal_transitions_from_active_and_terminal_states(
+    lw: LearnWeave, clock: Clock
+) -> None:
+    active = await active_procedure(lw, clock, evidence=False)
+    for action in (LifecycleAction.ACTIVATE, LifecycleAction.REACTIVATE):
+        with pytest.raises(GovernanceError, match="that is active"):
+            await lw.governance.change(change(active, action))
+
+    revoked = await lw.governance.change(change(active, LifecycleAction.REVOKE))
+    for action in LifecycleAction:
+        with pytest.raises(GovernanceError, match="that is revoked"):
+            await lw.governance.change(change(revoked, action))
+
+
+async def test_reactivation_requires_evidence_that_still_meets_policy(
+    lw: LearnWeave, clock: Clock
+) -> None:
+    active = await active_procedure(lw, clock, evidence=False)
+    suspended = await lw.governance.change(change(active, LifecycleAction.SUSPEND))
+    clock.advance(days=3650)
+
+    with pytest.raises(GovernanceError, match="cannot reactivate: evidence strength") as error:
+        await lw.governance.change(change(suspended, LifecycleAction.REACTIVATE))
+    assert "critical" not in str(error.value)
+
+
+async def test_critical_contradiction_suspends_and_blocks_reactivation(
+    lw: LearnWeave, clock: Clock
+) -> None:
+    active = await active_procedure(lw, clock)
+
+    result = await lw.evidence.record(contradiction(clock(), active.id))
+    assert result.reassessed == (active.id,)
+    suspended = await current(lw, active.id)
+    assert suspended.status is KnowledgeStatus.SUSPENDED
+    assert suspended.evidence.critical_contradictions == 1
+
+    with pytest.raises(GovernanceError, match="critical contradicting evidence"):
+        await lw.governance.change(change(suspended, LifecycleAction.REACTIVATE))
+
+
+async def test_supersession_links_both_artifacts(lw: LearnWeave, clock: Clock) -> None:
+    old = await active_procedure(lw, clock, evidence=False)
+    replacement = await approve(lw, await propose(lw, clock()))
+    clock.advance(hours=1)
+
+    superseded = await lw.governance.supersede(
+        SupersedeKnowledgeRequest(
+            scope=SCOPE,
+            artifact_id=old.id,
+            replacement_id=replacement.id,
+            actor="governor",
+            reason="new runbook",
+        )
+    )
+
+    assert superseded.status is KnowledgeStatus.SUPERSEDED
+    assert superseded.superseded_by == replacement.id
+    successor = await current(lw, replacement.id)
+    assert successor.supersedes == old.id
+    assert successor.status is KnowledgeStatus.ACTIVE
+    assert (await actions(lw, old.id))[-1] == "knowledge.superseded"
+    assert (await actions(lw, replacement.id))[-1] == "knowledge.supersedes"
+
+
+async def test_supersession_requires_usable_replacement_and_supersedable_knowledge(
+    lw: LearnWeave, clock: Clock
+) -> None:
+    pending = await pending_procedure(lw)
+    proposal = await propose(lw, clock())
+
+    def request(artifact: KnowledgeArtifact, replacement: KnowledgeArtifact) -> Any:
+        return SupersedeKnowledgeRequest(
+            scope=SCOPE,
+            artifact_id=artifact.id,
+            replacement_id=replacement.id,
+            actor="governor",
+            reason="replace",
+        )
+
+    with pytest.raises(GovernanceError, match="replacement must be validated or active"):
+        await lw.governance.supersede(request(pending, proposal))
+    replacement = await approve(lw, proposal)
+    with pytest.raises(GovernanceError, match="pending_review cannot be superseded"):
+        await lw.governance.supersede(request(pending, replacement))
+    with pytest.raises(ValidationError, match="cannot supersede itself"):
+        request(pending, pending)
+
+
+def test_policy_selection_by_type_namespace_and_risk() -> None:
+    declarative = GovernancePolicy(
+        name="facts", knowledge_types=frozenset({KnowledgeType.DECLARATIVE})
+    )
+    payments = GovernancePolicy(name="payments", namespaces=frozenset({"payments"}))
+    critical = GovernancePolicy(name="critical", min_risk=RiskLevel.CRITICAL)
+    config = GovernanceConfig(policies=(declarative, payments, critical))
+
+    assert config.policy_for(KnowledgeType.DECLARATIVE, "ops", RiskLevel.LOW) is declarative
+    assert config.policy_for(KnowledgeType.TOOL, "payments", RiskLevel.LOW) is payments
+    assert config.policy_for(KnowledgeType.TOOL, "ops", RiskLevel.CRITICAL) is critical
+    assert config.policy_for(KnowledgeType.TOOL, "ops", RiskLevel.HIGH) is critical
+
+
+async def test_policy_routes_proposals_by_type_risk_and_volatility(
+    make: Factory, clock: Clock
+) -> None:
+    lw = await make(
+        LearnWeaveConfig(
+            governance=GovernanceConfig(
+                policies=(
+                    GovernancePolicy(
+                        name="facts",
+                        knowledge_types=frozenset({KnowledgeType.DECLARATIVE}),
+                        require_human_review=False,
+                        auto_activate=True,
+                    ),
+                    GovernancePolicy(
+                        name="strict", min_risk=RiskLevel.HIGH, min_independent_sources=5
+                    ),
+                    GovernancePolicy(name="lenient", require_human_review=False),
+                )
+            )
+        )
+    )
+    now = clock()
+    fact = await propose(
+        lw, now, claim="Keys expire after 90 days", knowledge_type=KnowledgeType.DECLARATIVE
+    )
+    risky = await propose(lw, now, claim="Rotate root keys", risk=RiskLevel.HIGH)
+    routine = await propose(lw, now, claim="Rotate test keys")
+    unconvincing = await propose(
+        lw,
+        now,
+        claim="Rotate keys weekly",
+        evidence=(support(now, successes=10, summary="weekly"),),
+    )
+    old = now - timedelta(days=200)
+    volatile = await propose(
+        lw, now, claim="Use region A", volatility=Volatility.VOLATILE, evidence=(support(old),)
+    )
+    stable = await propose(
+        lw, now, claim="Use region B", volatility=Volatility.STABLE, evidence=(support(old),)
+    )
+
+    assert (fact.status, fact.policy) == (KnowledgeStatus.ACTIVE, "facts")
+    assert fact.temporal.last_validated_at == now
+    assert (risky.status, risky.policy) == (KnowledgeStatus.ASSESSED, "strict")
+    assert risky.status_reason == "3 independent sources; policy requires 5"
+    assert (routine.status, routine.policy) == (KnowledgeStatus.VALIDATED, "lenient")
+    assert unconvincing.status is KnowledgeStatus.ASSESSED
+    assert unconvincing.status_reason.startswith("confidence")
+    assert volatile.status is KnowledgeStatus.ASSESSED
+    assert volatile.status_reason.startswith("evidence strength")
+    assert stable.status is KnowledgeStatus.VALIDATED
+
+
+async def test_assessor_counts_only_the_pattern_analysis_it_was_built_from(clock: Clock) -> None:
+    repository = InMemoryRepository()
+    await repository.initialize()
+    config = LearnWeaveConfig()
+    runtime = Runtime(
+        config=config,
+        store=Store(repository),
+        clock=clock,
+        caller=ExternalCaller(config.limits),
+        access_policy=AllowAllPolicy(),
+        event_sink=None,
+    )
+    now = clock()
+    analysis = provenance(ANALYSIS_SOURCE, SourceKind.LEARNWEAVE)
+    records = [
+        Evidence.from_input(evidence_id, SCOPE, item, now)
+        for evidence_id, item in [
+            ("pat-1@v1:analysis", support(now, subject="pat-1", summary="v1", provenance=analysis)),
+            ("pat-1@v2:analysis", support(now, subject="pat-1", summary="v2", provenance=analysis)),
+            ("human", support(now, subject="pat-1", summary="drill")),
+            ("ticket", support(now, subject="ticket-9", summary="ticket")),
+            ("about-kn", support(now, subject="kn-1", summary="direct")),
+        ]
+    ]
+    await runtime.store.commit([Store.insert(record) for record in records])
+    assessor = Assessor(runtime)
+
+    found = await assessor.evidence(
+        SCOPE,
+        artifact_id="kn-other",
+        pattern_refs=("pat-1@v2",),
+        evidence_ids=("pat-1@v2:analysis", "ticket", "missing"),
+    )
+    assert [e.id for e in found] == ["human", "pat-1@v2:analysis", "ticket"]
+
+    with_artifact = await assessor.evidence(
+        SCOPE, artifact_id="kn-1", pattern_refs=("pat-1@v2",), evidence_ids=()
+    )
+    assert [e.id for e in with_artifact] == ["about-kn", "human"]
+
+    check = assessor.check(
+        found,
+        knowledge_type=KnowledgeType.PROCEDURAL,
+        scope=SCOPE,
+        risk=RiskLevel.LOW,
+        volatility=Volatility.MODERATE,
+    )
+    assert check.met
+    assert not check.critical_contradiction
+    assert check.policy.name == "default"
+    await repository.close()
+
+
+async def test_review_summary_without_a_model(lw: LearnWeave) -> None:
+    pending = await pending_procedure(lw)
+    summary = await lw.governance.review_summary(
+        ReviewSummaryRequest(scope=SCOPE, artifact_id=pending.id)
+    )
+    assert summary.fallback_reason == "no model provider is configured"
+    assert summary.model is None
+    assert summary.policy_failures == ()
+    assert (await current(lw, pending.id)).version == pending.version
+
+
+async def test_review_summary_with_a_model(
+    assisted: LearnWeave, provider: ScriptedProvider
+) -> None:
+    pending = await pending_procedure(assisted)
+    provider.script("review_summary", {"summary": "Reliable retry procedure.", "concerns": []})
+
+    summary = await assisted.governance.review_summary(
+        ReviewSummaryRequest(scope=SCOPE, artifact_id=pending.id)
+    )
+
+    assert summary.summary == "Reliable retry procedure."
+    assert summary.model is not None
+    assert (await current(assisted, pending.id)).status is KnowledgeStatus.PENDING_REVIEW
+
+
+async def test_reviewers_can_declare_dependencies_when_approving(
+    lw: LearnWeave, clock: Clock
+) -> None:
+    pending = await propose(lw, clock(), dependencies={"tool_version": "1.0"})
+    assert pending.status is KnowledgeStatus.PENDING_REVIEW
+
+    with pytest.raises(ValidationError, match="only be declared when approving"):
+        review(pending, ReviewDecision.REJECT, dependencies={"api": "v2"})
+
+    approved = await lw.governance.review(
+        review(pending, ReviewDecision.APPROVE, dependencies={"api": "v2"})
+    )
+    assert approved.dependencies == {"api": "v2"}
+
+
+async def test_approval_keeps_declared_dependencies_by_default(
+    lw: LearnWeave, clock: Clock
+) -> None:
+    pending = await propose(lw, clock(), dependencies={"tool_version": "1.0"})
+
+    approved = await lw.governance.review(review(pending, ReviewDecision.APPROVE))
+
+    assert approved.dependencies == {"tool_version": "1.0"}

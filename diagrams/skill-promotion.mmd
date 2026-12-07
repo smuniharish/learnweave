@@ -1,0 +1,17 @@
+sequenceDiagram
+    autonumber
+    participant G as Governor
+    participant L as LearnWeave skills
+    participant A as AGSkillManager
+    L->>L: eligibility: validated, evidence, repeatability,<br/>pre/postconditions, safety, reuse
+    L->>L: opportunity opened (no external call)
+    G->>L: ProposeSkillRequest(artifact, expected version)
+    L-->>G: SkillPromotionProposal (idempotency key)
+    G->>L: DecideProposalRequest(approve)
+    G->>L: PromoteSkillRequest
+    L->>A: find by proposal, else register
+    A-->>L: skill id, version, PENDING_APPROVAL
+    L->>A: approve (idempotency key)
+    A-->>L: ACTIVE
+    L->>L: record link: SYNCED
+    Note over L,A: Knowledge later suspended or revoked:<br/>link flagged or skill removed, recorded only after A confirms.<br/>Failures stay PENDING and are retried by reconciliation.

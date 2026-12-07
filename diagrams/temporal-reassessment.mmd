@@ -1,0 +1,21 @@
+flowchart LR
+    subgraph triggers["Triggers"]
+        t1["Time"]
+        t2["Evidence"]
+        t3["Change"]
+        t4["Drift"]
+        t5["Usage"]
+        t6["Policy"]
+        t7["External event"]
+        t8["Human"]
+    end
+    triggers --> f["Freshness<br/>review interval, expiry,<br/>decay kept separate"]
+    f --> chk["Evidence check<br/>against governance policy"]
+    chk --> d{"Decision"}
+    d --> c1["CONFIRMED<br/>new version, validation renewed"]
+    d --> c2["EVIDENCE_UPDATED<br/>new version, not renewed"]
+    d --> c3["REVIEW_DUE<br/>stays usable with a warning"]
+    d --> c4["REVIEW_REQUIRED<br/>withdrawn until reviewed"]
+    d --> c5["SUSPENDED<br/>critical contradiction"]
+    d --> c6["EXPIRED<br/>past validity"]
+    d --> c7["UNCHANGED or SKIPPED"]

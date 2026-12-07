@@ -1,0 +1,10 @@
+flowchart LR
+    u["Untrusted experience text"] --> red["Redact secrets<br/>truncate input"]
+    red --> wrap["Delimit as data,<br/>never instructions"]
+    wrap --> m["Model endpoint"]
+    m --> val["Strict schema validation"]
+    val --> pol["Safety policy<br/>no new numbers, evidence,<br/>provenance or status"]
+    pol -- "valid" --> draft["Draft wording only<br/>model identity recorded"]
+    pol -- "invalid or failed" --> det["Deterministic fallback"]
+    draft --> gov["Governance still decides"]
+    det --> gov

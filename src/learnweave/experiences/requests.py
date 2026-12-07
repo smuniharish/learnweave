@@ -1,0 +1,246 @@
+"""Requests and results of the experience domain."""
+
+from __future__ import annotations
+
+from enum import StrEnum
+from typing import Annotated, Self
+
+from pydantic import AwareDatetime, Field, model_validator
+
+from learnweave.core.models import (
+    FrozenModel,
+    Identifier,
+    Provenance,
+    Request,
+    Scope,
+    SourceKind,
+    Text,
+)
+from learnweave.experiences.models import (
+    ExperienceInput,
+    ExperienceType,
+    ObservationInput,
+    OutcomeInput,
+    VerificationStatus,
+)
+
+Batch = Annotated[tuple[ExperienceInput, ...], Field(min_length=1, max_length=10_000)]
+
+
+class IngestExperiencesRequest(Request):
+    """Ingest one or more experiences into a scope.
+
+    Attributes:
+        scope: Target scope; mandatory.
+        experiences: Experiences to ingest.
+    """
+
+    scope: Scope
+    experiences: Batch
+
+
+class IngestStatus(StrEnum):
+    """Result of ingesting one experience."""
+
+    CREATED = "created"
+    DUPLICATE = "duplicate"
+    CONFLICT = "conflict"
+
+
+class IngestedExperience(FrozenModel):
+    """Result for one submitted experience.
+
+    Attributes:
+        position: Index in the request.
+        experience_id: Identifier assigned to the experience.
+        status: Whether it was created, already present, or conflicted with
+            a different experience under the same external id.
+    """
+
+    position: int
+    experience_id: str
+    status: IngestStatus
+
+
+class IngestExperiencesResult(FrozenModel):
+    """Result of an ingestion request."""
+
+    items: tuple[IngestedExperience, ...]
+
+    @property
+    def created(self) -> int:
+        """Return how many experiences were newly created."""
+        return sum(item.status is IngestStatus.CREATED for item in self.items)
+
+
+class CorrectExperienceRequest(Request):
+    """Record a correction of an experience without altering the original.
+
+    Attributes:
+        scope: Scope of the experience.
+        experience_id: Experience being corrected.
+        replacement: Corrected experience content.
+        reason: Why the correction is made.
+    """
+
+    scope: Scope
+    experience_id: Identifier
+    replacement: ExperienceInput
+    reason: Text
+
+
+class GetExperienceRequest(Request):
+    """Fetch one experience with its observations and canonical outcome."""
+
+    scope: Scope
+    experience_id: Identifier
+
+
+class ListExperiencesRequest(Request):
+    """List current experiences, newest first.
+
+    Attributes:
+        scope: Scope to list.
+        types: Only these types; empty selects all.
+        category: Only experiences with this category.
+        since: Only experiences that occurred at or after this time.
+        until: Only experiences that occurred before this time.
+        include_corrected: Include experiences replaced by corrections.
+        limit: Most experiences returned.
+    """
+
+    scope: Scope
+    types: frozenset[ExperienceType] = frozenset()
+    category: str | None = None
+    since: AwareDatetime | None = None
+    until: AwareDatetime | None = None
+    include_corrected: bool = False
+    limit: Annotated[int, Field(ge=1, le=10_000)] = 100
+
+
+class RecordObservationRequest(Request):
+    """Add an observation to an existing experience."""
+
+    scope: Scope
+    experience_id: Identifier
+    observation: ObservationInput
+
+
+class VerifyObservationRequest(Request):
+    """Change the verification state of an observation.
+
+    The change is recorded as a new observation superseding the old one.
+    Models cannot verify observations.
+
+    Attributes:
+        scope: Scope of the observation.
+        observation_id: Observation to update.
+        verification: New state.
+        verifier: Who checked it; must not be a model.
+        reason: Justification.
+    """
+
+    scope: Scope
+    observation_id: Identifier
+    verification: VerificationStatus
+    verifier: Provenance
+    reason: Text
+
+    @model_validator(mode="after")
+    def _verifier_is_not_a_model(self) -> Self:
+        if self.verifier.source_kind is SourceKind.MODEL:
+            raise ValueError("a model cannot change verification status")
+        return self
+
+
+class RecordOutcomeRequest(Request):
+    """Record the outcome of an experience.
+
+    Each experience has one canonical outcome. Replacing it requires
+    ``supersedes`` and a reason, and preserves the previous outcome.
+
+    Attributes:
+        scope: Scope of the experience.
+        experience_id: Experience the outcome belongs to.
+        outcome: The outcome.
+        supersedes: Outcome being corrected.
+        reason: Why the outcome is corrected.
+    """
+
+    scope: Scope
+    experience_id: Identifier
+    outcome: OutcomeInput
+    supersedes: Identifier | None = None
+    reason: Text | None = None
+
+    @model_validator(mode="after")
+    def _correction_has_reason(self) -> Self:
+        if self.supersedes is not None and self.reason is None:
+            raise ValueError("an outcome correction requires a reason")
+        return self
+
+
+class InterpretExperienceRequest(Request):
+    """Interpret unstructured text into an experience draft.
+
+    The draft is returned for inspection and is not ingested. Extracted
+    observations are always unverified and marked as inferred.
+
+    Attributes:
+        scope: Target scope.
+        text: Untrusted unstructured description.
+        provenance: Source of the text.
+        occurred_at: When it happened.
+    """
+
+    scope: Scope
+    text: Annotated[str, Field(min_length=1, max_length=100_000)]
+    provenance: Provenance
+    occurred_at: AwareDatetime
+
+
+class ExperienceInterpretation(FrozenModel):
+    """Draft produced from unstructured text.
+
+    Attributes:
+        draft: Proposed experience, ready for review and ingestion.
+        model_assisted: Whether a model produced the draft.
+        fallback_reason: Why deterministic interpretation was used instead.
+    """
+
+    draft: ExperienceInput
+    model_assisted: bool
+    fallback_reason: str | None = None
+
+
+class DeleteExperiencesRequest(Request):
+    """Delete experiences for retention or privacy reasons.
+
+    Observations and outcomes are deleted with them. Knowledge derived from
+    them is flagged for reassessment, never silently kept as-is.
+
+    Attributes:
+        scope: Scope of the experiences.
+        experience_ids: Experiences to delete.
+        reason: Justification recorded in the audit trail.
+    """
+
+    scope: Scope
+    experience_ids: Annotated[frozenset[Identifier], Field(min_length=1, max_length=10_000)]
+    reason: Text
+
+
+class DeletionImpact(FrozenModel):
+    """Result of a deletion and its effect on derived knowledge.
+
+    Attributes:
+        deleted: Experiences deleted.
+        not_found: Requested experiences that did not exist.
+        affected_patterns: Patterns derived from deleted experiences.
+        affected_artifacts: Knowledge flagged for reassessment.
+    """
+
+    deleted: tuple[str, ...]
+    not_found: tuple[str, ...]
+    affected_patterns: tuple[str, ...]
+    affected_artifacts: tuple[str, ...]

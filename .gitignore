@@ -221,3 +221,13 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# LearnWeave: local databases, secrets and runtime data never enter git
+.env.*
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+.learnweave/
+
+models/

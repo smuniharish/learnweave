@@ -1,0 +1,38 @@
+flowchart LR
+    caller["Your application,<br/>agent or workflow"] --> facade["LearnWeave facade<br/>one validated request<br/>per operation"]
+    subgraph lw["LearnWeave (modular monolith)"]
+        direction LR
+        facade
+        subgraph pipeline["Learning pipeline"]
+            direction TB
+            exp["Experience Management"]
+            intel["Experience Intelligence"]
+            learn["Learning and Synthesis"]
+            evid["Evidence and Assessment"]
+            gov["Knowledge Governance"]
+        end
+        subgraph upkeep["Use and upkeep"]
+            direction TB
+            cons["Knowledge Consumption"]
+            temp["Temporal Intelligence"]
+            skills["Skill Management"]
+            orch["Learning Orchestration"]
+            eval["Learning Evaluation"]
+        end
+        subgraph foundations["Shared foundations"]
+            direction TB
+            models["Models, validation, policies"]
+            scope["Scope, access, redaction"]
+            prov["Provenance and audit"]
+            repo["Repository contract"]
+            resil["Bounded external calls"]
+        end
+        facade --> pipeline
+        facade --> upkeep
+        pipeline --> foundations
+        upkeep --> foundations
+    end
+    repo --> store[("Authoritative store<br/>SQLite or in-memory")]
+    cons -- "index, search" --> rl["RetrievalLoom<br/>retrieval and ranking"]
+    skills -- "register, approve, remove" --> agsm["AGSkillManager<br/>skill lifecycle"]
+    learn -. "drafts only" .-> llm["Model endpoint<br/>(optional)"]

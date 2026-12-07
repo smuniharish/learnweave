@@ -1,0 +1,171 @@
+# Documentation site, built with Zensical: `uv run zensical build --strict`.
+# Preview locally with `uv run zensical serve`.
+
+[project]
+site_name = "LearnWeave"
+site_description = "A framework-agnostic experience-learning system that transforms execution experience, feedback and validated evidence into reusable, context-aware knowledge and capabilities."
+site_url = "https://learnweave.readthedocs.io/en/latest/"
+site_author = "S MUNI HARISH"
+repo_name = "smuniharish/learnweave"
+repo_url = "https://github.com/smuniharish/learnweave"
+edit_uri = "edit/main/docs/"
+copyright = "Copyright &copy; S MUNI HARISH. Released under the Apache License 2.0."
+extra_css = ["stylesheets/extra.css"]
+
+nav = [
+  { "Home" = "index.md" },
+  { "Getting started" = [
+    "getting-started/index.md",
+    { "Installation" = "getting-started/installation.md" },
+    { "Quickstart" = "getting-started/quickstart.md" },
+    { "Configuration" = "getting-started/configuration.md" },
+  ] },
+  { "Concepts" = [
+    "concepts/index.md",
+    { "Experiences" = "concepts/experiences.md" },
+    { "Patterns" = "concepts/patterns.md" },
+    { "Knowledge" = "concepts/knowledge.md" },
+    { "Evidence" = "concepts/evidence.md" },
+    { "Governance" = "concepts/governance.md" },
+    { "Temporal intelligence" = "concepts/temporal.md" },
+    { "Consumption and retrieval" = "concepts/consumption.md" },
+    { "Skills" = "concepts/skills.md" },
+    { "Learning runs" = "concepts/orchestration.md" },
+    { "Model assistance" = "concepts/model-assistance.md" },
+  ] },
+  { "Guides" = [
+    "guides/index.md",
+    { "Durable storage" = "guides/storage.md" },
+    { "Connect a model endpoint" = "guides/model-endpoint.md" },
+    { "Disable or extend skills" = "guides/skills.md" },
+    { "Access control and events" = "guides/access-and-events.md" },
+    { "Troubleshooting" = "guides/troubleshooting.md" },
+  ] },
+  { "Examples" = "examples/index.md" },
+  { "Architecture" = [
+    "architecture/index.md",
+    { "Boundaries" = "architecture/boundaries.md" },
+    { "Design decisions" = "architecture/decisions.md" },
+  ] },
+  { "Security" = "security.md" },
+  { "API reference" = [
+    "api/index.md",
+    { "Facade" = "api/facade.md" },
+    { "Configuration" = "api/config.md" },
+    { "Experiences" = "api/experiences.md" },
+    { "Patterns" = "api/intelligence.md" },
+    { "Knowledge and learning" = "api/knowledge.md" },
+    { "Evidence" = "api/evidence.md" },
+    { "Governance" = "api/governance.md" },
+    { "Temporal" = "api/temporal.md" },
+    { "Consumption" = "api/consumption.md" },
+    { "Evaluation" = "api/evaluation.md" },
+    { "Skills" = "api/skills.md" },
+    { "Orchestration" = "api/orchestration.md" },
+    { "Core and storage" = "api/core.md" },
+    { "Integrations" = "api/integrations.md" },
+    { "Errors" = "api/errors.md" },
+  ] },
+  { "Project" = [
+    { "Changelog" = "changelog.md" },
+    { "Contributing" = "development/contributing.md" },
+    { "Testing" = "development/testing.md" },
+    { "Manual release" = "development/release.md" },
+  ] },
+]
+
+# `zensical build --strict` fails on any of these.
+[project.validation]
+invalid_links = true
+invalid_link_anchors = true
+unresolved_references = true
+unresolved_footnotes = true
+unused_definitions = true
+unused_footnotes = true
+shadowed_definitions = true
+shadowed_footnotes = true
+
+[project.theme]
+font = false
+logo = "assets/logo.svg"
+favicon = "assets/logo.svg"
+icon.repo = "fontawesome/brands/github"
+features = [
+  "content.action.edit",
+  "content.code.annotate",
+  "content.code.copy",
+  "content.tabs.link",
+  "navigation.footer",
+  "navigation.indexes",
+  "navigation.instant",
+  "navigation.sections",
+  "navigation.tabs",
+  "navigation.top",
+  "navigation.tracking",
+  "search.highlight",
+  "search.share",
+  "search.suggest",
+  "toc.follow",
+]
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: light)"
+scheme = "default"
+primary = "teal"
+accent = "teal"
+toggle.icon = "material/weather-night"
+toggle.name = "Switch to dark mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: dark)"
+scheme = "slate"
+primary = "teal"
+accent = "teal"
+toggle.icon = "material/weather-sunny"
+toggle.name = "Switch to light mode"
+
+[[project.extra.social]]
+icon = "fontawesome/brands/github"
+link = "https://github.com/smuniharish/learnweave"
+name = "LearnWeave on GitHub"
+
+# Click an image to open it full size, with zoom.
+[project.plugins.glightbox]
+
+[project.plugins.mkdocstrings.handlers.python]
+paths = ["src"]
+
+[project.plugins.mkdocstrings.handlers.python.options]
+docstring_style = "google"
+extensions = [{ griffe_pydantic = { schema = false } }]
+show_source = false
+show_root_heading = true
+show_root_full_path = false
+show_symbol_type_heading = true
+merge_init_into_class = true
+separate_signature = true
+show_signature_annotations = true
+signature_crossrefs = true
+members_order = "source"
+heading_level = 3
+
+[project.markdown_extensions]
+abbr = {}
+admonition = {}
+attr_list = {}
+def_list = {}
+footnotes = {}
+md_in_html = {}
+tables = {}
+toc.permalink = true
+pymdownx.betterem = {}
+pymdownx.details = {}
+pymdownx.emoji.emoji_index = "zensical.extensions.emoji.twemoji"
+pymdownx.emoji.emoji_generator = "zensical.extensions.emoji.to_svg"
+pymdownx.highlight.anchor_linenums = true
+pymdownx.inlinehilite = {}
+pymdownx.keys = {}
+pymdownx.snippets.base_path = ["."]
+pymdownx.snippets.check_paths = true
+pymdownx.superfences = {}
+pymdownx.tabbed.alternate_style = true

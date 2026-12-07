@@ -1,0 +1,12 @@
+stateDiagram-v2
+    [*] --> DETECTED
+    DETECTED --> ANALYZED: stability and contradictions measured
+    ANALYZED --> ACCEPTED: support meets the type's policy
+    ACCEPTED --> ELIGIBLE_FOR_SYNTHESIS: no blocking contradiction
+    ELIGIBLE_FOR_SYNTHESIS --> ANALYZED: drift or lost support
+    ANALYZED --> SUPERSEDED: a new version replaces it
+    ELIGIBLE_FOR_SYNTHESIS --> SUPERSEDED
+    ANALYZED --> RETIRED: no longer observed
+    ELIGIBLE_FOR_SYNTHESIS --> RETIRED
+    SUPERSEDED --> [*]
+    RETIRED --> [*]

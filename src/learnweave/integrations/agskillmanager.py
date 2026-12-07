@@ -1,0 +1,264 @@
+"""AGSkillManager adapter: the official implementation of `SkillGateway`.
+
+This module imports AGSkillManager and is itself only imported when skill
+management is enabled. LearnWeave never reaches into AGSkillManager internals;
+it uses the public ``skill_manager`` package surface only.
+"""
+
+from __future__ import annotations
+
+import shutil
+import tempfile
+from pathlib import Path
+from typing import TYPE_CHECKING, override
+
+from skill_manager import (
+    ApproveSkillRequest,
+    FilesystemSkillSource,
+    FilesystemSkillSourceConfig,
+    GenerateSkillRequest,
+    RejectSkillRequest,
+    RemoveSkillRequest,
+    Skill,
+    SkillApprovalError,
+    SkillCapability,
+    SkillConflictError,
+    SkillCreationDisabledError,
+    SkillGenerationError,
+    SkillGenerationRequest,
+    SkillGenerator,
+    SkillLifecycleError,
+    SkillManager,
+    SkillManagerConfig,
+    SkillManagerSetup,
+    SkillMetadata,
+    SkillNotFoundError,
+    SkillOrigin,
+    SkillProvenance,
+    SkillQuery,
+    SkillRejectionError,
+    SkillValidationError,
+)
+
+from learnweave.errors import SkillIntegrationError
+from learnweave.skills.gateway import SkillGateway, SkillState
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
+    from learnweave.core.resilience import ExternalCaller
+    from learnweave.skills.models import SkillPromotionProposal
+
+COMPONENT = "agskillmanager"
+PROPOSAL_KEY = "learnweave_proposal_id"
+_MAX_INSTRUCTIONS = 100
+_PERMANENT = (
+    SkillApprovalError,
+    SkillConflictError,
+    SkillCreationDisabledError,
+    SkillGenerationError,
+    SkillLifecycleError,
+    SkillNotFoundError,
+    SkillRejectionError,
+    SkillValidationError,
+)
+
+
+def skill_content(proposal: SkillPromotionProposal) -> Skill:
+    """Return the AGSkillManager skill content for a proposal."""
+    instructions = [
+        *(f"Precondition: {item}" for item in proposal.preconditions),
+        *proposal.steps,
+        *(f"Postcondition: {item}" for item in proposal.postconditions),
+        *(f"Constraint: {item}" for item in proposal.safety_constraints),
+    ]
+    applies = "; ".join(condition.describe() for condition in proposal.conditions)
+    if applies:
+        instructions.insert(0, f"Applies only when: {applies}")
+    return Skill(
+        metadata=SkillMetadata(
+            name=proposal.name,
+            version=f"{proposal.artifact_version}.0.0",
+            description=proposal.description[:1_000],
+            tags=("learnweave", proposal.risk.value),
+        ),
+        instructions=tuple(instructions[:_MAX_INSTRUCTIONS]),
+        capabilities=tuple(SkillCapability(name=name) for name in proposal.required_capabilities),
+        provenance=SkillProvenance(
+            origin=SkillOrigin.SYSTEM,
+            source="learnweave",
+            generation_context={
+                PROPOSAL_KEY: proposal.id,
+                "learnweave_artifact": f"{proposal.artifact_id}@v{proposal.artifact_version}",
+            },
+        ),
+    )
+
+
+class _ProposalGenerator(SkillGenerator):
+    """Deterministic generator that renders one approved LearnWeave proposal."""
+
+    def __init__(self, proposal: SkillPromotionProposal) -> None:
+        self._proposal = proposal
+
+    @property
+    def name(self) -> str:
+        return "learnweave"
+
+    async def generate(self, request: SkillGenerationRequest) -> Skill:  # noqa: ARG002 - content is fixed
+        return skill_content(self._proposal)
+
+
+def _state(skill: Skill) -> SkillState:
+    return SkillState(
+        skill_id=skill.skill_id,
+        version=skill.metadata.version,
+        lifecycle=skill.lifecycle.state.value,
+        publication=f"agskillmanager://skills/{skill.skill_id}?revision={skill.revision}",
+        validation="valid",
+    )
+
+
+class AGSkillManagerGateway(SkillGateway):
+    """`SkillGateway` backed by AGSkillManager.
+
+    Args:
+        caller: Bounded, retrying external-call runner.
+        manager: A configured AGSkillManager. When omitted, LearnWeave creates
+            and owns one that stores skills in ``directory``.
+        directory: Skill storage directory for an owned manager; ``None``
+            uses a private temporary directory removed on close.
+    """
+
+    def __init__(
+        self,
+        caller: ExternalCaller,
+        manager: SkillManager | None = None,
+        directory: Path | None = None,
+    ) -> None:
+        self._caller = caller
+        self._manager = manager
+        self._owned = manager is None
+        self._directory = directory
+        self._temporary: Path | None = None
+
+    def _require(self) -> SkillManager:
+        if self._manager is None:
+            raise SkillIntegrationError(COMPONENT, "skill manager is not started", retryable=False)
+        return self._manager
+
+    @override
+    async def start(self) -> None:
+        if not self._owned or self._manager is not None:
+            return
+        root = self._directory
+        if root is None:
+            root = self._temporary = Path(tempfile.mkdtemp(prefix="learnweave-skills-"))
+        root.mkdir(parents=True, exist_ok=True)
+        setup = SkillManagerSetup(
+            config=SkillManagerConfig(allow_agent_skill_creation=True, require_human_approval=True),
+            sources=(FilesystemSkillSource(FilesystemSkillSourceConfig(root=root)),),
+        )
+        manager = SkillManager(setup)
+        await self._call("open", manager.__aenter__)
+        self._manager = manager
+
+    @override
+    async def close(self) -> None:
+        manager, self._manager = self._manager, None
+        if self._owned and manager is not None:
+            await self._call("close", manager.aclose)
+        if self._temporary is not None:
+            shutil.rmtree(self._temporary, ignore_errors=True)
+            self._temporary = None
+
+    @override
+    async def find(self, proposal_id: str) -> SkillState | None:
+        manager = self._require()
+        skills = await self._call("list", lambda: manager.list_skills(SkillQuery()))
+        for skill in skills:
+            if skill.provenance.generation_context.get(PROPOSAL_KEY) == proposal_id:
+                return _state(skill)
+        return None
+
+    @override
+    async def register(self, proposal: SkillPromotionProposal) -> SkillState:
+        manager = self._require()
+        request = _build(
+            "generate",
+            lambda: GenerateSkillRequest(
+                generator=_ProposalGenerator(proposal), input={"proposal_id": proposal.id}
+            ),
+        )
+        return _state(await self._call("generate", lambda: manager.generate_skill(request)))
+
+    @override
+    async def approve(
+        self, skill_id: str, *, reviewer: str, reason: str, idempotency_key: str
+    ) -> SkillState:
+        manager = self._require()
+        request = _build(
+            "approve",
+            lambda: ApproveSkillRequest(
+                skill_id=skill_id,
+                reviewer=reviewer,
+                reason=reason[:1_000],
+                idempotency_key=idempotency_key,
+            ),
+        )
+        return _state(await self._call("approve", lambda: manager.approve_skill(request)))
+
+    @override
+    async def reject(
+        self, skill_id: str, *, reviewer: str, reason: str, idempotency_key: str
+    ) -> SkillState:
+        manager = self._require()
+        request = _build(
+            "reject",
+            lambda: RejectSkillRequest(
+                skill_id=skill_id,
+                reviewer=reviewer,
+                feedback=reason[:1_000],
+                idempotency_key=idempotency_key,
+            ),
+        )
+        return _state(await self._call("reject", lambda: manager.reject_skill(request)))
+
+    @override
+    async def remove(self, skill_id: str) -> None:
+        manager = self._require()
+        request = _build("remove", lambda: RemoveSkillRequest(skill_id=skill_id))
+
+        async def attempt() -> None:
+            try:
+                await manager.remove_skill(request)
+            except SkillNotFoundError:
+                return
+
+        await self._call("remove", attempt)
+
+    async def _call[T](self, operation: str, factory: Callable[[], Awaitable[T]]) -> T:
+        async def attempt() -> T:
+            try:
+                return await factory()
+            except _PERMANENT as error:
+                raise SkillIntegrationError(
+                    COMPONENT, f"{operation} failed ({type(error).__name__})", retryable=False
+                ) from None
+
+        return await self._caller.call(COMPONENT, attempt, error_type=SkillIntegrationError)
+
+
+def _build[T](operation: str, factory: Callable[[], T]) -> T:
+    """Build an AGSkillManager request; invalid input is a permanent, sanitized failure."""
+    try:
+        return factory()
+    except ValueError as error:
+        raise SkillIntegrationError(
+            COMPONENT, f"{operation} failed ({type(error).__name__})", retryable=False
+        ) from None
+
+
+__all__ = [
+    "AGSkillManagerGateway",
+]

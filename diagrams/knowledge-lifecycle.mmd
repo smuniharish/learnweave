@@ -1,0 +1,23 @@
+stateDiagram-v2
+    [*] --> CANDIDATE
+    CANDIDATE --> ASSESSED: evidence assessed
+    CANDIDATE --> REJECTED
+    ASSESSED --> PENDING_REVIEW: policy requires review
+    ASSESSED --> VALIDATED: policy met, no review required
+    ASSESSED --> REJECTED
+    PENDING_REVIEW --> VALIDATED: reviewer approves
+    PENDING_REVIEW --> ASSESSED: reviewer returns
+    PENDING_REVIEW --> REJECTED: reviewer rejects
+    VALIDATED --> ACTIVE: activation
+    ACTIVE --> PENDING_REVIEW: reassessment requires review
+    ACTIVE --> SUSPENDED: critical contradiction or governor
+    SUSPENDED --> ACTIVE: governor reactivates
+    ACTIVE --> SUPERSEDED: replaced by a newer artifact
+    ACTIVE --> RETIRED: expired or retired
+    ACTIVE --> REVOKED: shown to be wrong
+    SUSPENDED --> REVOKED
+    SUSPENDED --> RETIRED
+    REJECTED --> [*]
+    RETIRED --> [*]
+    REVOKED --> [*]
+    SUPERSEDED --> [*]

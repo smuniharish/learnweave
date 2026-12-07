@@ -1,0 +1,466 @@
+"""Knowledge consumption: index synchronization and authoritative qualification."""
+
+from __future__ import annotations
+
+from datetime import timedelta
+from typing import TYPE_CHECKING, Any
+
+import pytest
+from retrievalloom import EngineSetup, RetrievalEngine
+
+from learnweave import LearnWeaveConfig
+from learnweave.config import OperationLimits, RetryPolicy, StorageConfig
+from learnweave.consumption import (
+    ConsumerPolicy,
+    ExclusionReason,
+    ReconcileIndexRequest,
+    RetrieveKnowledgeRequest,
+)
+from learnweave.consumption.service import IndexEntry, IndexState
+from learnweave.core import Condition, Provenance, RiskLevel, SourceKind
+from learnweave.evidence import (
+    EvidenceInput,
+    EvidenceRelation,
+    EvidenceType,
+    RecordEvidenceRequest,
+    Statistic,
+)
+from learnweave.experiences import VerificationStatus
+from learnweave.governance import (
+    ChangeLifecycleRequest,
+    LifecycleAction,
+    SupersedeKnowledgeRequest,
+)
+from learnweave.knowledge import Applicability, FreshnessState, KnowledgeStatus, KnowledgeType
+from learnweave.learning import ProposeKnowledgeRequest
+from learnweave.repositories import InMemoryRepository
+from learnweave.repositories.base import Store
+from tests.support import OTHER_SCOPE, SCOPE, approve, current
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
+    from learnweave import LearnWeave, Scope
+    from learnweave.consumption import RetrievedKnowledge
+    from learnweave.knowledge import KnowledgeArtifact
+    from tests.conftest import Factory
+    from tests.support import Clock
+
+FAST = LearnWeaveConfig(limits=OperationLimits(retry=RetryPolicy(max_attempts=1)))
+CLAIM = "Warm the deployment cache before rolling out the payments service"
+QUERY = "warm deployment cache payments"
+
+
+@pytest.fixture
+async def engine() -> AsyncIterator[RetrievalEngine]:
+    """A caller-owned RetrievalLoom engine."""
+    engine = RetrievalEngine(EngineSetup())
+    await engine.initialize()
+    yield engine
+    await engine.close()
+
+
+def break_engine(monkeypatch: pytest.MonkeyPatch, engine: RetrievalEngine, operation: str) -> None:
+    """Make one engine operation fail with a foreign error."""
+
+    async def fail(request: object) -> None:
+        raise RuntimeError("index unavailable")
+
+    monkeypatch.setattr(engine, operation, fail)
+
+
+async def propose_active(
+    lw: LearnWeave,
+    clock: Clock,
+    claim: str = CLAIM,
+    *,
+    scope: Scope = SCOPE,
+    **fields: Any,
+) -> KnowledgeArtifact:
+    """Propose evidence-backed knowledge and approve it into the active state."""
+    evidence = tuple(
+        EvidenceInput(
+            type=EvidenceType.EXPERIMENT,
+            subject_ids=("deploys",),
+            summary=f"{claim}: trial {index}",
+            provenance=Provenance(source_id=f"suite-{index}", source_kind=SourceKind.AUTOMATION),
+            source_credibility=0.9,
+            verification=VerificationStatus.VERIFIED,
+            observed_at=clock(),
+            reproducible=True,
+            statistic=Statistic(sample_size=40, successes=39),
+        )
+        for index in range(3)
+    )
+    fields.setdefault("knowledge_type", KnowledgeType.PROCEDURAL)
+    proposed = await lw.learning.propose(
+        ProposeKnowledgeRequest(
+            scope=scope,
+            claim=claim,
+            subject="deploys",
+            explanation="repeated controlled trials",
+            evidence=evidence,
+            provenance=Provenance(source_id="alice", source_kind=SourceKind.HUMAN),
+            **fields,
+        )
+    )
+    active = await approve(lw, proposed)
+    assert active.status is KnowledgeStatus.ACTIVE
+    return active
+
+
+async def retrieve(lw: LearnWeave, query: str = QUERY, **fields: Any) -> RetrievedKnowledge:
+    fields.setdefault("scope", SCOPE)
+    return await lw.knowledge.retrieve(RetrieveKnowledgeRequest(query=query, **fields))
+
+
+def reasons(result: RetrievedKnowledge) -> dict[str, ExclusionReason]:
+    return {item.artifact_id: item.reason for item in result.excluded}
+
+
+async def test_active_knowledge_is_qualified_with_provenance(lw: LearnWeave, clock: Clock) -> None:
+    active = await propose_active(
+        lw,
+        clock,
+        conditions=(Condition(attribute="env", value="prod"),),
+        representation={"steps": ["warm cache", "deploy"]},
+    )
+
+    found = await retrieve(lw, context={"env": "prod"})
+
+    (item,) = found.items
+    assert item.artifact == active
+    assert item.provenance == active.provenance
+    assert item.applicability.result is Applicability.APPLICABLE
+    assert item.freshness.state is FreshnessState.FRESH
+    assert item.retrieval.source_uri.endswith(f"{active.id}?version={active.version}")
+    assert item.warnings == ()
+    assert found.excluded == ()
+    assert found.retrieval_status == "complete"
+
+
+async def test_reconcile_of_synchronized_index_changes_nothing(
+    lw: LearnWeave, clock: Clock
+) -> None:
+    await propose_active(lw, clock)
+    report = await lw.knowledge.reconcile_index(ReconcileIndexRequest(scope=SCOPE))
+    assert (report.indexed, report.removed, report.failed) == ((), (), ())
+
+
+async def test_index_holding_an_old_version_is_excluded_and_resynchronized(
+    lw: LearnWeave, clock: Clock
+) -> None:
+    active = await propose_active(lw, clock)
+    await retrieve(lw)
+    await lw._index.upsert(SCOPE, [active.evolve(version=active.version - 1)])
+
+    stale = await retrieve(lw)
+    assert stale.items == ()
+    assert reasons(stale) == {active.id: ExclusionReason.STALE_INDEX}
+
+    repaired = await retrieve(lw)
+    assert [item.artifact.version for item in repaired.items] == [active.version]
+
+
+@pytest.mark.parametrize("action", [LifecycleAction.REVOKE, LifecycleAction.SUSPEND])
+async def test_withdrawn_knowledge_left_in_the_index_is_never_resurrected(
+    make: Factory,
+    engine: RetrievalEngine,
+    clock: Clock,
+    monkeypatch: pytest.MonkeyPatch,
+    action: LifecycleAction,
+) -> None:
+    lw = await make(FAST, retrieval_engine=engine)
+    active = await propose_active(lw, clock)
+    await retrieve(lw)
+    with monkeypatch.context() as patch:
+        break_engine(patch, engine, "delete")
+        await lw.governance.change(
+            ChangeLifecycleRequest(
+                scope=SCOPE, artifact_id=active.id, action=action, actor="sre", reason="unsafe"
+            )
+        )
+
+    first = await retrieve(lw)
+    assert first.items == ()
+    assert reasons(first) == {active.id: ExclusionReason.NOT_ACTIVE}
+
+    second = await retrieve(lw)
+    assert second.items == ()
+    assert second.excluded == ()
+
+
+async def test_superseded_knowledge_in_the_index_is_excluded(
+    make: Factory, engine: RetrievalEngine, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lw = await make(FAST, retrieval_engine=engine)
+    old = await propose_active(lw, clock)
+    replacement = await propose_active(lw, clock, "Prewarm caches in canary first")
+    await retrieve(lw)
+    with monkeypatch.context() as patch:
+        break_engine(patch, engine, "delete")
+        await lw.governance.supersede(
+            SupersedeKnowledgeRequest(
+                scope=SCOPE,
+                artifact_id=old.id,
+                replacement_id=replacement.id,
+                actor="sre",
+                reason="canary first",
+            )
+        )
+
+    found = await retrieve(lw)
+    assert reasons(found) == {old.id: ExclusionReason.NOT_ACTIVE}
+    assert "superseded" in found.excluded[0].detail
+
+
+async def test_expired_knowledge_is_temporally_invalid(lw: LearnWeave, clock: Clock) -> None:
+    active = await propose_active(lw, clock, expires_at=clock() + timedelta(days=1))
+    assert (await retrieve(lw)).items != ()
+
+    found = await retrieve(lw, at=clock() + timedelta(days=2))
+    assert found.items == ()
+    assert reasons(found) == {active.id: ExclusionReason.TEMPORALLY_INVALID}
+    assert found.excluded[0].detail == FreshnessState.EXPIRED.value
+
+
+async def test_orphaned_index_document_is_excluded_and_removed(
+    lw: LearnWeave, clock: Clock
+) -> None:
+    active = await propose_active(lw, clock)
+    await retrieve(lw)
+    await lw._index.upsert(SCOPE, [active.evolve(id="kn_ghost")])
+
+    found = await retrieve(lw)
+    assert [item.artifact.id for item in found.items] == [active.id]
+    assert reasons(found) == {"kn_ghost": ExclusionReason.NOT_FOUND}
+
+    again = await retrieve(lw)
+    assert again.excluded == ()
+
+
+async def test_reconcile_removes_index_entries_without_knowledge(
+    make: Factory, clock: Clock
+) -> None:
+    repository = InMemoryRepository()
+    lw = await make(repository=repository)
+    active = await propose_active(lw, clock)
+    await lw._index.upsert(SCOPE, [active.evolve(id="kn_ghost")])
+    ghost = IndexEntry(
+        id="kn_ghost",
+        scope=SCOPE,
+        artifact_id="kn_ghost",
+        indexed_version=1,
+        desired_version=1,
+        state=IndexState.SYNCED,
+        updated_at=clock(),
+    )
+    await Store(repository).commit([Store.put(ghost, expected_revision=0)])
+
+    report = await lw.knowledge.reconcile_index(ReconcileIndexRequest(scope=SCOPE))
+
+    assert (report.indexed, report.removed) == ((), ("kn_ghost",))
+    found = await retrieve(lw)
+    assert found.excluded == ()
+
+
+async def test_failed_synchronization_is_retried_by_reconcile(
+    make: Factory, engine: RetrievalEngine, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lw = await make(FAST, retrieval_engine=engine)
+    await retrieve(lw)
+    with monkeypatch.context() as patch:
+        break_engine(patch, engine, "ingest")
+        active = await propose_active(lw, clock)
+        assert (await retrieve(lw)).items == ()
+        report = await lw.knowledge.reconcile_index(ReconcileIndexRequest(scope=SCOPE))
+        assert report.failed == (active.id,)
+
+    report = await lw.knowledge.reconcile_index(ReconcileIndexRequest(scope=SCOPE))
+    assert report.indexed == (active.id,)
+    assert [item.artifact.id for item in (await retrieve(lw)).items] == [active.id]
+
+
+async def test_first_retrieval_warns_when_synchronization_fails(
+    make: Factory, engine: RetrievalEngine, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lw = await make(FAST, retrieval_engine=engine)
+    break_engine(monkeypatch, engine, "ingest")
+    await propose_active(lw, clock)
+
+    found = await retrieve(lw)
+
+    assert found.items == ()
+    assert "1 artifacts could not be synchronized with the index" in found.warnings
+
+
+async def test_failed_removal_of_never_indexed_knowledge_is_retried(
+    make: Factory, engine: RetrievalEngine, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lw = await make(FAST, retrieval_engine=engine)
+    await retrieve(lw)
+    with monkeypatch.context() as patch:
+        break_engine(patch, engine, "ingest")
+        break_engine(patch, engine, "delete")
+        active = await propose_active(lw, clock)
+        await lw.governance.change(
+            ChangeLifecycleRequest(
+                scope=SCOPE,
+                artifact_id=active.id,
+                action=LifecycleAction.REVOKE,
+                actor="sre",
+                reason="wrong",
+            )
+        )
+
+    report = await lw.knowledge.reconcile_index(ReconcileIndexRequest(scope=SCOPE))
+    assert report.removed == (active.id,)
+    report = await lw.knowledge.reconcile_index(ReconcileIndexRequest(scope=SCOPE))
+    assert report.removed == ()
+
+
+async def test_restart_reverifies_the_index_and_keeps_caller_engine_open(
+    make: Factory, engine: RetrievalEngine, clock: Clock, tmp_path: Any
+) -> None:
+    config = LearnWeaveConfig(storage=StorageConfig(path=tmp_path / "learnweave.db"))
+    first = await make(config, retrieval_engine=engine)
+    active = await propose_active(first, clock)
+    await first.close()
+
+    second = await make(config, retrieval_engine=engine)
+    report = await second.knowledge.reconcile_index(ReconcileIndexRequest(scope=SCOPE))
+    assert report.indexed == (active.id,)
+    assert [item.artifact.id for item in (await retrieve(second)).items] == [active.id]
+
+
+async def test_other_tenants_knowledge_is_never_returned(lw: LearnWeave, clock: Clock) -> None:
+    mine = await propose_active(lw, clock)
+    theirs = await propose_active(lw, clock, scope=OTHER_SCOPE)
+    assert mine.id != theirs.id
+
+    found = await retrieve(lw)
+    assert [item.artifact.id for item in found.items] == [mine.id]
+    other = await retrieve(lw, scope=OTHER_SCOPE)
+    assert [item.artifact.id for item in other.items] == [theirs.id]
+
+
+async def test_applicability_decides_inclusion(lw: LearnWeave, clock: Clock) -> None:
+    active = await propose_active(lw, clock, conditions=(Condition(attribute="env", value="prod"),))
+
+    wrong = await retrieve(lw, context={"env": "dev"})
+    assert reasons(wrong) == {active.id: ExclusionReason.NOT_APPLICABLE}
+    assert wrong.excluded[0].detail == "env == prod"
+
+    unknown = await retrieve(lw)
+    assert reasons(unknown) == {active.id: ExclusionReason.UNKNOWN_APPLICABILITY}
+
+    allowed = await retrieve(lw, policy=ConsumerPolicy(allow_unknown_applicability=True))
+    (item,) = allowed.items
+    assert item.warnings == ("applicability unknown: env == prod",)
+
+
+async def test_consumer_policy_thresholds_exclude_knowledge(lw: LearnWeave, clock: Clock) -> None:
+    active = await propose_active(lw, clock)
+    policy = ConsumerPolicy(min_confidence=0.99, min_evidence_strength=0.99, max_risk=RiskLevel.LOW)
+
+    found = await retrieve(lw, policy=policy)
+
+    assert reasons(found) == {active.id: ExclusionReason.CONSUMER_POLICY}
+    detail = found.excluded[0].detail
+    assert "confidence" in detail
+    assert "evidence strength" in detail
+    assert "risk medium above low" in detail
+
+
+async def test_type_filter_does_not_trust_index_metadata(lw: LearnWeave, clock: Clock) -> None:
+    active = await propose_active(lw, clock)
+    await retrieve(lw)
+    await lw._index.upsert(SCOPE, [active.evolve(knowledge_type=KnowledgeType.DECLARATIVE)])
+    policy = ConsumerPolicy(knowledge_types=frozenset({KnowledgeType.DECLARATIVE}))
+
+    found = await retrieve(lw, policy=policy)
+
+    assert reasons(found) == {active.id: ExclusionReason.CONSUMER_POLICY}
+    assert found.excluded[0].detail == "type procedural not requested"
+
+
+async def test_types_requested_from_the_index(lw: LearnWeave, clock: Clock) -> None:
+    active = await propose_active(lw, clock)
+    wanted = ConsumerPolicy(knowledge_types=frozenset({KnowledgeType.PROCEDURAL}))
+    other = ConsumerPolicy(knowledge_types=frozenset({KnowledgeType.FAILURE}))
+
+    assert [item.artifact.id for item in (await retrieve(lw, policy=wanted)).items] == [active.id]
+    assert (await retrieve(lw, policy=other)).items == ()
+
+
+async def test_knowledge_due_for_review_is_returned_with_a_warning_unless_fresh_is_required(
+    lw: LearnWeave, clock: Clock
+) -> None:
+    active = await propose_active(lw, clock)
+    clock.advance(days=40)
+
+    found = await retrieve(lw)
+    (item,) = found.items
+    assert item.freshness.state is FreshnessState.REVIEW_DUE
+    assert item.warnings == ("scheduled review is due",)
+
+    strict = await retrieve(lw, policy=ConsumerPolicy(require_fresh=True))
+    assert reasons(strict) == {active.id: ExclusionReason.NOT_FRESH}
+
+
+async def test_top_k_limits_qualified_items(lw: LearnWeave, clock: Clock) -> None:
+    await propose_active(lw, clock)
+    await propose_active(lw, clock, "Warm the deployment cache for the payments gateway")
+
+    assert len((await retrieve(lw)).items) == 2
+    assert len((await retrieve(lw, top_k=1)).items) == 1
+
+
+async def test_contradictions_are_reported_as_warnings(lw: LearnWeave, clock: Clock) -> None:
+    active = await propose_active(lw, clock)
+    await lw.evidence.record(
+        RecordEvidenceRequest(
+            scope=SCOPE,
+            evidence=(
+                EvidenceInput(
+                    type=EvidenceType.OBSERVATION,
+                    relation=EvidenceRelation.CONTRADICTS,
+                    subject_ids=(active.id,),
+                    summary="one rollout failed despite a warm cache",
+                    provenance=Provenance(source_id="oncall", source_kind=SourceKind.HUMAN),
+                    observed_at=clock(),
+                ),
+            ),
+        )
+    )
+    updated = await current(lw, active.id)
+    assert updated.status is KnowledgeStatus.ACTIVE
+    ledger = lw.knowledge._consumption._ledger
+    await ledger.write(
+        updated.evolve(contradicts=("kn_other",)), updated, action="test.contradiction", actor="t"
+    )
+
+    (item,) = (await retrieve(lw)).items
+
+    assert item.warnings == (
+        "contradicted by 1 other knowledge artifacts",
+        "1 contradicting evidence records exist",
+    )
+
+
+async def test_records_from_another_scope_are_never_returned(
+    lw: LearnWeave, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    active = await propose_active(lw, clock)
+    ledger = lw.knowledge._consumption._ledger
+    foreign = active.evolve(scope=OTHER_SCOPE)
+
+    async def leaky_get(scope: object, artifact_id: str) -> object:
+        return foreign
+
+    monkeypatch.setattr(ledger, "get", leaky_get)
+
+    found = await retrieve(lw)
+
+    assert found.items == ()
+    assert reasons(found) == {active.id: ExclusionReason.SCOPE_MISMATCH}

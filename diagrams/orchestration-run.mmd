@@ -1,0 +1,13 @@
+flowchart LR
+    start["RunLearningRequest<br/>scope, kind, idempotency key"] --> lock["Per-scope lock<br/>run timeout"]
+    lock --> s1["discover patterns"]
+    s1 --> s2["reassess patterns"]
+    s2 --> s3["synthesize knowledge"]
+    s3 --> s4["reconcile index"]
+    s3 --> s5["skill opportunities<br/>and auto-promotion"]
+    s4 --> done{"Run status"}
+    s5 --> done
+    done --> ok["COMPLETED"]
+    done --> partial["PARTIAL<br/>failed stage, dependants skipped"]
+    done --> failed["FAILED"]
+    done --> cancelled["CANCELLED<br/>recorded, then re-raised"]

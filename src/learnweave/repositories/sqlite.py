@@ -1,0 +1,244 @@
+"""Durable SQLite repository built on the standard library."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, override
+
+from learnweave.errors import ClosedError, ConflictError, StorageError
+from learnweave.repositories.base import Delete, Insert, Repository, StoredRecord, digest_of
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+    from pathlib import Path
+
+    from learnweave.repositories.base import Operation
+
+_MIGRATIONS: tuple[tuple[int, str], ...] = (
+    (
+        1,
+        """
+        CREATE TABLE records (
+            kind TEXT NOT NULL,
+            scope TEXT NOT NULL,
+            id TEXT NOT NULL,
+            revision INTEGER NOT NULL,
+            digest TEXT NOT NULL,
+            data TEXT NOT NULL,
+            PRIMARY KEY (kind, scope, id)
+        );
+        CREATE TABLE record_index (
+            kind TEXT NOT NULL,
+            scope TEXT NOT NULL,
+            field TEXT NOT NULL,
+            value TEXT NOT NULL,
+            id TEXT NOT NULL,
+            PRIMARY KEY (kind, scope, field, value, id),
+            FOREIGN KEY (kind, scope, id) REFERENCES records (kind, scope, id) ON DELETE CASCADE
+        );
+        CREATE INDEX record_index_by_record ON record_index (kind, scope, id);
+        """,
+    ),
+)
+SCHEMA_VERSION = _MIGRATIONS[-1][0]
+"""Schema version this release writes."""
+
+
+class _ConflictError(Exception):
+    pass
+
+
+class SQLiteRepository(Repository):
+    """Repository persisted in one SQLite database file.
+
+    Uses write-ahead logging, foreign keys and ``BEGIN IMMEDIATE``
+    transactions; every `commit` batch is one transaction. Calls run in a
+    worker thread and are serialized, which keeps the event loop responsive.
+    Schema changes are applied by numbered migrations recorded in
+    ``schema_migrations``.
+
+    Args:
+        path: Database file; parent directories are created.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._connection: sqlite3.Connection | None = None
+        self._lock = asyncio.Lock()
+
+    @override
+    async def initialize(self) -> None:
+        if self._connection is not None:
+            return
+        await asyncio.to_thread(self._open)
+
+    def _open(self) -> None:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(self._path, check_same_thread=False, isolation_level=None)
+        try:
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("PRAGMA foreign_keys=ON")
+            connection.execute("PRAGMA busy_timeout=5000")
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS schema_migrations "
+                "(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)"
+            )
+            applied = {
+                row[0] for row in connection.execute("SELECT version FROM schema_migrations")
+            }
+            if applied and max(applied) > SCHEMA_VERSION:
+                raise StorageError("the database was written by a newer LearnWeave release")
+            for version, script in _MIGRATIONS:
+                if version in applied:
+                    continue
+                connection.execute("BEGIN IMMEDIATE")
+                for statement in filter(str.strip, script.split(";")):
+                    connection.execute(statement)
+                connection.execute(
+                    "INSERT INTO schema_migrations VALUES (?, ?)",
+                    (version, datetime.now(UTC).isoformat()),
+                )
+                connection.execute("COMMIT")
+        except BaseException:
+            connection.close()
+            raise
+        self._connection = connection
+
+    @override
+    async def close(self) -> None:
+        connection, self._connection = self._connection, None
+        if connection is not None:
+            async with self._lock:
+                await asyncio.to_thread(connection.close)
+
+    async def _run[T](self, work: Callable[[sqlite3.Connection], T]) -> T:
+        connection = self._connection
+        if connection is None:
+            raise ClosedError("the SQLite repository is not initialized")
+        async with self._lock:
+            try:
+                return await asyncio.to_thread(work, connection)
+            except sqlite3.Error as error:
+                raise StorageError(f"SQLite operation failed ({type(error).__name__})") from error
+
+    @override
+    async def get(self, kind: str, scope: str, record_id: str) -> StoredRecord | None:
+        def work(connection: sqlite3.Connection) -> StoredRecord | None:
+            row = connection.execute(
+                "SELECT kind, scope, id, revision, digest, data FROM records "
+                "WHERE kind = ? AND scope = ? AND id = ?",
+                (kind, scope, record_id),
+            ).fetchone()
+            return None if row is None else _row(row)
+
+        return await self._run(work)
+
+    @override
+    async def find(
+        self,
+        kind: str,
+        scope: str,
+        *,
+        field: str | None = None,
+        value: str | None = None,
+        limit: int | None = None,
+    ) -> list[StoredRecord]:
+        if field is None:
+            sql = (
+                "SELECT kind, scope, id, revision, digest, data FROM records "
+                "WHERE kind = ? AND scope = ? ORDER BY id"
+            )
+            params: tuple[object, ...] = (kind, scope)
+        else:
+            sql = (
+                "SELECT r.kind, r.scope, r.id, r.revision, r.digest, r.data FROM records r "
+                "JOIN record_index i ON i.kind = r.kind AND i.scope = r.scope AND i.id = r.id "
+                "WHERE r.kind = ? AND r.scope = ? AND i.field = ? AND i.value = ? ORDER BY r.id"
+            )
+            params = (kind, scope, field, value)
+        if limit is not None:
+            sql += " LIMIT ?"
+            params = (*params, limit)
+
+        def work(connection: sqlite3.Connection) -> list[StoredRecord]:
+            return [_row(row) for row in connection.execute(sql, params)]
+
+        return await self._run(work)
+
+    @override
+    async def scopes(self, kind: str) -> list[str]:
+        def work(connection: sqlite3.Connection) -> list[str]:
+            rows = connection.execute(
+                "SELECT DISTINCT scope FROM records WHERE kind = ? ORDER BY scope", (kind,)
+            )
+            return [row[0] for row in rows]
+
+        return await self._run(work)
+
+    @override
+    async def commit(self, operations: Sequence[Operation]) -> None:
+        def work(connection: sqlite3.Connection) -> None:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                for operation in operations:
+                    _apply(connection, operation)
+            except BaseException:
+                connection.execute("ROLLBACK")
+                raise
+            connection.execute("COMMIT")
+
+        try:
+            await self._run(work)
+        except _ConflictError as conflict:
+            raise ConflictError(str(conflict)) from None
+
+
+def _row(row: tuple[str, str, str, int, str, str]) -> StoredRecord:
+    return StoredRecord(
+        kind=row[0],
+        scope=row[1],
+        id=row[2],
+        revision=row[3],
+        digest=row[4],
+        data=json.loads(row[5]),
+    )
+
+
+def _apply(connection: sqlite3.Connection, operation: Operation) -> None:
+    key = (operation.kind, operation.scope, operation.id)
+    if isinstance(operation, Delete):
+        connection.execute("DELETE FROM records WHERE kind = ? AND scope = ? AND id = ?", key)
+        return
+    digest = digest_of(operation.data)
+    current = connection.execute(
+        "SELECT revision, digest FROM records WHERE kind = ? AND scope = ? AND id = ?", key
+    ).fetchone()
+    if isinstance(operation, Insert):
+        if current is not None:
+            if current[1] != digest:
+                raise _ConflictError(f"{operation.kind} {operation.id} already exists")
+            return
+        revision = 1
+    else:
+        found = 0 if current is None else current[0]
+        if found != operation.expected_revision:
+            raise _ConflictError(f"{operation.kind} {operation.id} changed concurrently")
+        revision = found + 1
+    connection.execute(
+        "INSERT INTO records (kind, scope, id, revision, digest, data) VALUES (?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT (kind, scope, id) DO UPDATE SET "
+        "revision = excluded.revision, digest = excluded.digest, data = excluded.data",
+        (*key, revision, digest, json.dumps(operation.data, separators=(",", ":"))),
+    )
+    connection.execute("DELETE FROM record_index WHERE kind = ? AND scope = ? AND id = ?", key)
+    connection.executemany(
+        "INSERT INTO record_index (kind, scope, field, value, id) VALUES (?, ?, ?, ?, ?)",
+        [
+            (operation.kind, operation.scope, field, value, operation.id)
+            for field, values in operation.index.items()
+            for value in values
+        ],
+    )

@@ -1,0 +1,63 @@
+"""Experience Intelligence: pattern discovery and the pattern lifecycle."""
+
+from learnweave.intelligence.detectors import (
+    AnomalyDetector,
+    CriticalEventDetector,
+    DetectionContext,
+    OutcomeAssociationDetector,
+    PatternDetector,
+    PerformanceDetector,
+    PreferenceDetector,
+    ProcedureDetector,
+    TemporalDetector,
+    TrendDetector,
+)
+from learnweave.intelligence.models import (
+    Detection,
+    Pattern,
+    PatternDraft,
+    PatternStatus,
+    PatternType,
+    PatternVersion,
+    StabilityAssessment,
+    SupportStatistics,
+)
+from learnweave.intelligence.service import (
+    DiscoverPatternsRequest,
+    DiscoveryResult,
+    ExplainPatternRequest,
+    GetPatternRequest,
+    ListPatternsRequest,
+    PatternExplanation,
+    PatternHistoryRequest,
+    RetirePatternRequest,
+)
+
+__all__ = [
+    "AnomalyDetector",
+    "CriticalEventDetector",
+    "Detection",
+    "DetectionContext",
+    "DiscoverPatternsRequest",
+    "DiscoveryResult",
+    "ExplainPatternRequest",
+    "GetPatternRequest",
+    "ListPatternsRequest",
+    "OutcomeAssociationDetector",
+    "Pattern",
+    "PatternDetector",
+    "PatternDraft",
+    "PatternExplanation",
+    "PatternHistoryRequest",
+    "PatternStatus",
+    "PatternType",
+    "PatternVersion",
+    "PerformanceDetector",
+    "PreferenceDetector",
+    "ProcedureDetector",
+    "RetirePatternRequest",
+    "StabilityAssessment",
+    "SupportStatistics",
+    "TemporalDetector",
+    "TrendDetector",
+]

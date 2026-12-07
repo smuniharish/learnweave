@@ -1,0 +1,90 @@
+"""In-memory repository for tests, examples and short-lived processes."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import TYPE_CHECKING, override
+
+from learnweave.errors import ConflictError
+from learnweave.repositories.base import Delete, Insert, Repository, StoredRecord, digest_of
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from learnweave.repositories.base import IndexValues, Operation
+
+_Key = tuple[str, str, str]
+
+
+class InMemoryRepository(Repository):
+    """Process-local repository with the same semantics as the SQLite repository.
+
+    State is lost when the process ends.
+    """
+
+    def __init__(self) -> None:
+        self._records: dict[_Key, StoredRecord] = {}
+        self._index: dict[_Key, IndexValues] = {}
+        self._lock = asyncio.Lock()
+
+    @override
+    async def get(self, kind: str, scope: str, record_id: str) -> StoredRecord | None:
+        return self._records.get((kind, scope, record_id))
+
+    @override
+    async def find(
+        self,
+        kind: str,
+        scope: str,
+        *,
+        field: str | None = None,
+        value: str | None = None,
+        limit: int | None = None,
+    ) -> list[StoredRecord]:
+        matches = [
+            record
+            for key, record in self._records.items()
+            if key[0] == kind
+            and key[1] == scope
+            and (field is None or value in self._index[key].get(field, ()))
+        ]
+        matches.sort(key=lambda record: record.id)
+        return matches if limit is None else matches[:limit]
+
+    @override
+    async def scopes(self, kind: str) -> list[str]:
+        return sorted({key[1] for key in self._records if key[0] == kind})
+
+    @override
+    async def commit(self, operations: Sequence[Operation]) -> None:
+        async with self._lock:
+            records, index = dict(self._records), dict(self._index)
+            for operation in operations:
+                key = (operation.kind, operation.scope, operation.id)
+                current = records.get(key)
+                if isinstance(operation, Delete):
+                    records.pop(key, None)
+                    index.pop(key, None)
+                    continue
+                digest = digest_of(operation.data)
+                if isinstance(operation, Insert):
+                    if current is not None:
+                        if current.digest != digest:
+                            raise ConflictError(f"{operation.kind} {operation.id} already exists")
+                        continue
+                    revision = 1
+                else:
+                    found = 0 if current is None else current.revision
+                    if found != operation.expected_revision:
+                        raise ConflictError(f"{operation.kind} {operation.id} changed concurrently")
+                    revision = found + 1
+                records[key] = StoredRecord(
+                    kind=operation.kind,
+                    scope=operation.scope,
+                    id=operation.id,
+                    revision=revision,
+                    digest=digest,
+                    data=operation.data,
+                )
+                index[key] = operation.index
+            self._records, self._index = records, index

@@ -1,0 +1,698 @@
+"""Experience management: ingestion, corrections, observations, outcomes and deletion."""
+
+from __future__ import annotations
+
+from datetime import timedelta
+from typing import TYPE_CHECKING, Any
+
+import pytest
+from pydantic import ValidationError
+
+from learnweave import LearnWeaveConfig
+from learnweave.config import OperationLimits
+from learnweave.core import SourceKind
+from learnweave.core.runtime import AuditEvent
+from learnweave.errors import InvalidRequestError, NotFoundError
+from learnweave.experiences import (
+    CorrectExperienceRequest,
+    DeleteExperiencesRequest,
+    EvaluationMethod,
+    ExperienceInput,
+    ExperienceType,
+    GetExperienceRequest,
+    IngestExperiencesRequest,
+    IngestStatus,
+    InterpretExperienceRequest,
+    ListExperiencesRequest,
+    Metric,
+    Observation,
+    ObservationBasis,
+    ObservationCategory,
+    ObservationInput,
+    Outcome,
+    OutcomeInput,
+    OutcomeStatus,
+    RecordObservationRequest,
+    RecordOutcomeRequest,
+    VerificationStatus,
+    VerifyObservationRequest,
+)
+from learnweave.repositories import InMemoryRepository
+from learnweave.repositories.base import Store
+from tests.support import (
+    GOOD_STEPS,
+    OTHER_SCOPE,
+    SCOPE,
+    START,
+    pending_procedure,
+    provenance,
+    recovery,
+)
+
+if TYPE_CHECKING:
+    from learnweave import LearnWeave
+    from learnweave.experiences import ExperienceView
+    from tests.conftest import Factory
+    from tests.support import Clock, ScriptedProvider
+
+HUMAN = provenance("reviewer", SourceKind.HUMAN)
+
+
+def plain(description: str = "deployed service", **changes: object) -> ExperienceInput:
+    return ExperienceInput.model_validate(
+        {
+            "type": ExperienceType.EXECUTION,
+            "description": description,
+            "occurred_at": START,
+            "provenance": provenance(),
+            **changes,
+        }
+    )
+
+
+async def ingest_one(lw: LearnWeave, item: ExperienceInput, scope: object = SCOPE) -> str:
+    result = await lw.experiences.ingest(
+        IngestExperiencesRequest.model_validate({"scope": scope, "experiences": (item,)})
+    )
+    (created,) = result.items
+    assert created.status is IngestStatus.CREATED
+    return created.experience_id
+
+
+async def view(lw: LearnWeave, experience_id: str) -> ExperienceView:
+    return await lw.experiences.get(GetExperienceRequest(scope=SCOPE, experience_id=experience_id))
+
+
+async def audits(store: Store, subject_id: str) -> list[AuditEvent]:
+    return await store.find(AuditEvent, SCOPE, field="subject", value=subject_id)
+
+
+@pytest.fixture
+async def stored(make: Factory) -> tuple[LearnWeave, Store]:
+    repository = InMemoryRepository()
+    return await make(repository=repository), Store(repository)
+
+
+# --- input validation ---------------------------------------------------------------------
+
+
+def test_machine_observations_cannot_start_verified() -> None:
+    model = provenance("llm", SourceKind.MODEL)
+    with pytest.raises(ValidationError, match="cannot start verified"):
+        ObservationInput(
+            category=ObservationCategory.INFERENCE,
+            basis=ObservationBasis.INFERRED,
+            description="probably a timeout",
+            verification=VerificationStatus.VERIFIED,
+        )
+    with pytest.raises(ValidationError, match="cannot start verified"):
+        ObservationInput(
+            category=ObservationCategory.FACTUAL,
+            description="latency was high",
+            verification=VerificationStatus.VERIFIED,
+            provenance=model,
+        )
+    assert (
+        ObservationInput(
+            category=ObservationCategory.FACTUAL, description="seen", provenance=model
+        ).verification
+        is VerificationStatus.UNVERIFIED
+    )
+    assert (
+        ObservationInput(
+            category=ObservationCategory.FACTUAL,
+            description="seen",
+            verification=VerificationStatus.VERIFIED,
+            provenance=HUMAN,
+        ).provenance
+        == HUMAN
+    )
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"categories": frozenset({"Not-Lower"})},
+        {"description": ""},
+        {"occurred_at": START.replace(tzinfo=None)},
+        {"external_id": "bad id"},
+        {"steps": ("  ",)},
+        {"metadata": {"secret": "x"}},
+        {
+            "outcome": {
+                "status": "success",
+                "evaluator": "e",
+                "metrics": [{"name": "x", "value": float("nan")}],
+            }
+        },
+    ],
+)
+def test_experience_input_is_validated(changes: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        plain(**changes)
+
+
+def test_request_validation() -> None:
+    with pytest.raises(ValidationError, match="a model cannot change verification status"):
+        VerifyObservationRequest(
+            scope=SCOPE,
+            observation_id="obs_1",
+            verification=VerificationStatus.VERIFIED,
+            verifier=provenance("llm", SourceKind.MODEL),
+            reason="looks right",
+        )
+    with pytest.raises(ValidationError, match="requires a reason"):
+        RecordOutcomeRequest(
+            scope=SCOPE,
+            experience_id="exp_1",
+            outcome=OutcomeInput(status=OutcomeStatus.SUCCESS, evaluator="e"),
+            supersedes="out_1",
+        )
+    with pytest.raises(ValidationError):
+        IngestExperiencesRequest(scope=SCOPE, experiences=())
+    with pytest.raises(ValidationError):
+        DeleteExperiencesRequest(scope=SCOPE, experience_ids=frozenset(), reason="gdpr")
+
+
+# --- ingestion ----------------------------------------------------------------------------
+
+
+async def test_ingest_is_idempotent_and_detects_conflicts(lw: LearnWeave) -> None:
+    first = await lw.experiences.ingest(
+        IngestExperiencesRequest(scope=SCOPE, experiences=(recovery(1), plain(), plain()))
+    )
+    assert [item.status for item in first.items] == [
+        IngestStatus.CREATED,
+        IngestStatus.CREATED,
+        IngestStatus.DUPLICATE,
+    ]
+    assert first.items[1].experience_id == first.items[2].experience_id
+    assert first.created == 2
+
+    conflicting = recovery(1).evolve(description="A different story under the same run id")
+    again = await lw.experiences.ingest(
+        IngestExperiencesRequest(scope=SCOPE, experiences=(recovery(1), conflicting, plain()))
+    )
+    assert [(i.position, i.status) for i in again.items] == [
+        (0, IngestStatus.DUPLICATE),
+        (1, IngestStatus.CONFLICT),
+        (2, IngestStatus.DUPLICATE),
+    ]
+    assert {i.experience_id for i in again.items} == {i.experience_id for i in first.items}
+    assert again.created == 0
+    stored = await view(lw, first.items[0].experience_id)
+    assert stored.experience.description == recovery(1).description
+
+
+async def test_conflict_within_one_batch_keeps_the_first(lw: LearnWeave) -> None:
+    conflicting = recovery(1).evolve(steps=("something else",))
+    result = await lw.experiences.ingest(
+        IngestExperiencesRequest(scope=SCOPE, experiences=(recovery(1), conflicting))
+    )
+    assert [i.status for i in result.items] == [IngestStatus.CREATED, IngestStatus.CONFLICT]
+    assert (await view(lw, result.items[0].experience_id)).experience.steps == recovery(1).steps
+
+
+async def test_ingest_enforces_batch_limit(make: Factory) -> None:
+    lw = await make(LearnWeaveConfig(limits=OperationLimits(max_batch_size=1)))
+    with pytest.raises(InvalidRequestError, match="max_batch_size"):
+        await lw.experiences.ingest(
+            IngestExperiencesRequest(scope=SCOPE, experiences=(recovery(1), recovery(2)))
+        )
+    assert await lw.experiences.list(ListExperiencesRequest(scope=SCOPE)) == ()
+
+
+async def test_ingest_records_observations_and_outcome(lw: LearnWeave, clock: Clock) -> None:
+    sensor = provenance("probe-7", SourceKind.SENSOR)
+    item = plain(
+        categories=frozenset({"performance"}),
+        payload={"region": "eu", "attempts": [1, 2]},
+        context={"service": "payments-api", "error_code": 503},
+        actor_ref="agent-1",
+        execution_ref="trace-9",
+        metadata={"ticket": "OPS-1", "note": None},
+        observations=(
+            ObservationInput(category=ObservationCategory.ERROR, description="503 returned"),
+            ObservationInput(
+                category=ObservationCategory.MEASUREMENT,
+                description="latency",
+                values={"ms": 812},
+                provenance=sensor,
+            ),
+        ),
+        outcome=OutcomeInput(
+            status=OutcomeStatus.PARTIAL,
+            evaluator="http-monitor",
+            method=EvaluationMethod.METRIC_BASED,
+            metrics=(Metric(name="latency", value=812.0, unit="ms"),),
+            summary="slow but served",
+        ),
+    )
+    experience_id = await ingest_one(lw, item)
+    current = await view(lw, experience_id)
+    experience = current.experience
+    assert experience.recorded_at == clock()
+    assert experience.observation_refs == (f"{experience_id}:obs:0", f"{experience_id}:obs:1")
+    assert experience.outcome_ref == f"{experience_id}:out:0"
+    assert [o.provenance for o in current.observations] == [item.provenance, sensor]
+    assert all(o.experience_id == experience_id for o in current.observations)
+    assert current.outcome is not None
+    assert current.outcome.status is OutcomeStatus.PARTIAL
+    assert current.outcome.provenance == item.provenance
+    assert current.is_current
+    with pytest.raises(ValidationError):
+        experience.description = "rewritten"  # type: ignore[misc]
+
+
+async def test_scopes_are_isolated(lw: LearnWeave) -> None:
+    mine = await ingest_one(lw, recovery(1))
+    theirs = await ingest_one(lw, recovery(1), OTHER_SCOPE)
+    assert mine != theirs
+    with pytest.raises(NotFoundError):
+        await lw.experiences.get(GetExperienceRequest(scope=OTHER_SCOPE, experience_id=mine))
+    listed = await lw.experiences.list(ListExperiencesRequest(scope=OTHER_SCOPE))
+    assert [v.experience.id for v in listed] == [theirs]
+
+
+# --- corrections --------------------------------------------------------------------------
+
+
+async def test_corrections_preserve_the_original(
+    stored: tuple[LearnWeave, Store], clock: Clock
+) -> None:
+    lw, store = stored
+    original_id = await ingest_one(lw, recovery(1))
+    clock.advance(hours=1)
+    replacement = recovery(1).evolve(steps=("wait for 5 seconds", "retry"))
+    corrected = await lw.experiences.correct(
+        CorrectExperienceRequest(
+            scope=SCOPE, experience_id=original_id, replacement=replacement, reason="wrong wait"
+        )
+    )
+    assert corrected.experience.corrects == original_id
+    assert corrected.experience.correction_reason == "wrong wait"
+    assert corrected.experience.steps == ("wait for 5 seconds", "retry")
+    assert corrected.outcome is not None
+    assert corrected.is_current
+
+    original = await view(lw, original_id)
+    assert original.experience == (await view(lw, original_id)).experience
+    assert original.experience.steps == recovery(1).steps
+    assert original.corrected_by == corrected.experience.id
+    assert not original.is_current
+
+    listed = await lw.experiences.list(ListExperiencesRequest(scope=SCOPE))
+    assert [v.experience.id for v in listed] == [corrected.experience.id]
+    everything = await lw.experiences.list(
+        ListExperiencesRequest(scope=SCOPE, include_corrected=True)
+    )
+    assert {v.experience.id for v in everything} == {original_id, corrected.experience.id}
+
+    (audit,) = await audits(store, original_id)
+    assert (audit.action, audit.actor, audit.reason) == (
+        "experience.corrected",
+        "agent-1",
+        "wrong wait",
+    )
+    assert audit.details == {"correction_id": corrected.experience.id}
+
+    with pytest.raises(InvalidRequestError, match="already corrected"):
+        await lw.experiences.correct(
+            CorrectExperienceRequest(
+                scope=SCOPE, experience_id=original_id, replacement=replacement, reason="again"
+            )
+        )
+    newer = await lw.experiences.correct(
+        CorrectExperienceRequest(
+            scope=SCOPE,
+            experience_id=corrected.experience.id,
+            replacement=replacement.evolve(steps=("retry",)),
+            reason="simplified",
+            principal="sre-lead",
+        )
+    )
+    (audit,) = await audits(store, corrected.experience.id)
+    assert audit.actor == "sre-lead"
+    assert newer.experience.corrects == corrected.experience.id
+
+
+async def test_correcting_a_missing_experience_fails(lw: LearnWeave) -> None:
+    with pytest.raises(NotFoundError):
+        await lw.experiences.correct(
+            CorrectExperienceRequest(
+                scope=SCOPE, experience_id="exp_missing", replacement=plain(), reason="typo"
+            )
+        )
+
+
+# --- observations -------------------------------------------------------------------------
+
+
+async def test_observations_are_verified_by_supersession(
+    stored: tuple[LearnWeave, Store], clock: Clock
+) -> None:
+    lw, store = stored
+    experience_id = await ingest_one(lw, plain())
+    inferred = await lw.experiences.record_observation(
+        RecordObservationRequest(
+            scope=SCOPE,
+            experience_id=experience_id,
+            observation=ObservationInput(
+                category=ObservationCategory.INFERENCE,
+                basis=ObservationBasis.INFERRED,
+                description="the cache was cold",
+            ),
+        )
+    )
+    assert inferred.provenance == plain().provenance
+    assert inferred.verification is VerificationStatus.UNVERIFIED
+
+    clock.advance(minutes=5)
+    verified = await lw.experiences.verify_observation(
+        VerifyObservationRequest(
+            scope=SCOPE,
+            observation_id=inferred.id,
+            verification=VerificationStatus.VERIFIED,
+            verifier=HUMAN,
+            reason="confirmed in cache metrics",
+        )
+    )
+    assert verified.id != inferred.id
+    assert (verified.supersedes, verified.basis) == (inferred.id, ObservationBasis.DERIVED)
+    assert (verified.recorded_at, verified.reason) == (clock(), "confirmed in cache metrics")
+    assert [o.id for o in (await view(lw, experience_id)).observations] == [verified.id]
+    assert await store.get(Observation, SCOPE, inferred.id) == inferred
+    (audit,) = await audits(store, inferred.id)
+    assert (audit.action, audit.actor) == ("observation.verified", "reviewer")
+    assert audit.details == {"replacement_id": verified.id, "verifier_kind": "human"}
+
+    with pytest.raises(InvalidRequestError, match="already superseded"):
+        await lw.experiences.verify_observation(
+            VerifyObservationRequest(
+                scope=SCOPE,
+                observation_id=inferred.id,
+                verification=VerificationStatus.DISPUTED,
+                verifier=HUMAN,
+                reason="second thoughts",
+            )
+        )
+    disputed = await lw.experiences.verify_observation(
+        VerifyObservationRequest(
+            scope=SCOPE,
+            observation_id=verified.id,
+            verification=VerificationStatus.DISPUTED,
+            verifier=HUMAN,
+            reason="metrics were wrong",
+        )
+    )
+    assert (disputed.basis, disputed.verification) == (
+        ObservationBasis.DERIVED,
+        VerificationStatus.DISPUTED,
+    )
+
+
+async def test_inferred_observation_rejection_keeps_basis(lw: LearnWeave) -> None:
+    experience_id = await ingest_one(
+        lw,
+        plain(
+            observations=(
+                ObservationInput(
+                    category=ObservationCategory.INFERENCE,
+                    basis=ObservationBasis.INFERRED,
+                    description="guess",
+                ),
+            )
+        ),
+    )
+    rejected = await lw.experiences.verify_observation(
+        VerifyObservationRequest(
+            scope=SCOPE,
+            observation_id=f"{experience_id}:obs:0",
+            verification=VerificationStatus.REJECTED,
+            verifier=HUMAN,
+            reason="not true",
+        )
+    )
+    assert rejected.basis is ObservationBasis.INFERRED
+
+
+async def test_observations_require_existing_records(lw: LearnWeave) -> None:
+    with pytest.raises(NotFoundError, match="experience not found"):
+        await lw.experiences.record_observation(
+            RecordObservationRequest(
+                scope=SCOPE,
+                experience_id="exp_missing",
+                observation=ObservationInput(category=ObservationCategory.FACTUAL, description="x"),
+            )
+        )
+    with pytest.raises(NotFoundError, match="observation not found"):
+        await lw.experiences.verify_observation(
+            VerifyObservationRequest(
+                scope=SCOPE,
+                observation_id="obs_missing",
+                verification=VerificationStatus.VERIFIED,
+                verifier=HUMAN,
+                reason="checked",
+            )
+        )
+
+
+# --- outcomes -----------------------------------------------------------------------------
+
+
+async def test_outcomes_have_one_canonical_version(
+    stored: tuple[LearnWeave, Store], clock: Clock
+) -> None:
+    lw, store = stored
+    experience_id = await ingest_one(lw, plain())
+    success = OutcomeInput(status=OutcomeStatus.SUCCESS, evaluator="ci")
+    with pytest.raises(InvalidRequestError, match="no outcome to supersede"):
+        await lw.experiences.record_outcome(
+            RecordOutcomeRequest(
+                scope=SCOPE,
+                experience_id=experience_id,
+                outcome=success,
+                supersedes="out_ghost",
+                reason="fix",
+            )
+        )
+    first = await lw.experiences.record_outcome(
+        RecordOutcomeRequest(scope=SCOPE, experience_id=experience_id, outcome=success)
+    )
+    assert first.provenance == plain().provenance
+    assert await audits(store, first.id) == []
+
+    failure = OutcomeInput(status=OutcomeStatus.FAILURE, evaluator="qa-team")
+    with pytest.raises(InvalidRequestError, match="must supersede the canonical outcome"):
+        await lw.experiences.record_outcome(
+            RecordOutcomeRequest(scope=SCOPE, experience_id=experience_id, outcome=failure)
+        )
+    clock.advance(minutes=1)
+    second = await lw.experiences.record_outcome(
+        RecordOutcomeRequest(
+            scope=SCOPE,
+            experience_id=experience_id,
+            outcome=failure,
+            supersedes=first.id,
+            reason="the deploy was rolled back",
+        )
+    )
+    assert (second.supersedes, second.reason) == (first.id, "the deploy was rolled back")
+    canonical = (await view(lw, experience_id)).outcome
+    assert canonical == second
+    assert await store.get(Outcome, SCOPE, first.id) == first
+    (audit,) = await audits(store, first.id)
+    assert (audit.action, audit.actor) == ("outcome.corrected", "qa-team")
+
+    third = await lw.experiences.record_outcome(
+        RecordOutcomeRequest(
+            scope=SCOPE,
+            experience_id=experience_id,
+            outcome=success,
+            supersedes=second.id,
+            reason="rollback was unrelated",
+            principal="sre-lead",
+        )
+    )
+    (audit,) = await audits(store, second.id)
+    assert audit.actor == "sre-lead"
+    assert (await view(lw, experience_id)).outcome == third
+    with pytest.raises(InvalidRequestError):
+        await lw.experiences.record_outcome(
+            RecordOutcomeRequest(
+                scope=SCOPE,
+                experience_id=experience_id,
+                outcome=success,
+                supersedes=first.id,
+                reason="stale",
+            )
+        )
+
+
+async def test_outcome_requires_existing_experience(lw: LearnWeave) -> None:
+    with pytest.raises(NotFoundError):
+        await lw.experiences.record_outcome(
+            RecordOutcomeRequest(
+                scope=SCOPE,
+                experience_id="exp_missing",
+                outcome=OutcomeInput(status=OutcomeStatus.SUCCESS, evaluator="ci"),
+            )
+        )
+
+
+# --- listing and loading ------------------------------------------------------------------
+
+
+async def test_list_filters_and_orders_newest_first(lw: LearnWeave) -> None:
+    items = (
+        recovery(1),
+        recovery(2),
+        recovery(3),
+        plain(
+            "feedback given",
+            type=ExperienceType.FEEDBACK,
+            occurred_at=START + timedelta(hours=10),
+            observations=(
+                ObservationInput(category=ObservationCategory.FEEDBACK, description="ok"),
+            ),
+        ),
+    )
+    result = await lw.experiences.ingest(IngestExperiencesRequest(scope=SCOPE, experiences=items))
+    ids = [item.experience_id for item in result.items]
+
+    async def listed(**filters: object) -> list[str]:
+        request = ListExperiencesRequest.model_validate({"scope": SCOPE, **filters})
+        return [v.experience.id for v in await lw.experiences.list(request)]
+
+    assert await listed() == [ids[3], ids[2], ids[1], ids[0]]
+    (feedback,) = await lw.experiences.list(
+        ListExperiencesRequest(scope=SCOPE, types=frozenset({ExperienceType.FEEDBACK}))
+    )
+    assert [o.description for o in feedback.observations] == ["ok"]
+    assert feedback.outcome is None
+    assert await listed(types={ExperienceType.RECOVERY}) == [ids[2], ids[1], ids[0]]
+    assert await listed(category="recovery", limit=2) == [ids[2], ids[1]]
+    assert await listed(category="absent") == []
+    assert await listed(since=START + timedelta(hours=2)) == [ids[3], ids[2], ids[1]]
+    assert await listed(until=START + timedelta(hours=2)) == [ids[0]]
+    assert await listed(
+        since=START + timedelta(hours=2), until=START + timedelta(hours=3), types={"recovery"}
+    ) == [ids[1]]
+
+
+async def test_load_returns_oldest_first_within_window_and_run_limit(make: Factory) -> None:
+    lw = await make(LearnWeaveConfig(limits=OperationLimits(max_records_per_run=2)))
+    result = await lw.experiences.ingest(
+        IngestExperiencesRequest(scope=SCOPE, experiences=tuple(recovery(i) for i in range(4)))
+    )
+    ids = [item.experience_id for item in result.items]
+    views = await lw.experiences._experiences.load(SCOPE)
+    assert [v.experience.id for v in views] == ids[2:]
+    window = await lw.experiences._experiences.load(
+        SCOPE, since=START + timedelta(hours=1), until=START + timedelta(hours=2)
+    )
+    assert [v.experience.id for v in window] == [ids[1]]
+    assert all(v.outcome is not None for v in views)
+    assert await lw.experiences._experiences.load(OTHER_SCOPE) == []
+
+
+# --- interpretation -----------------------------------------------------------------------
+
+
+async def test_interpret_without_model_is_deterministic(lw: LearnWeave) -> None:
+    result = await lw.experiences.interpret(
+        InterpretExperienceRequest(
+            scope=SCOPE,
+            text="Deploy failed; used password=hunter2 to log in",
+            provenance=HUMAN,
+            occurred_at=START,
+        )
+    )
+    assert not result.model_assisted
+    assert result.fallback_reason == "no model provider is configured"
+    assert "hunter2" not in result.draft.description
+    assert result.draft.provenance == HUMAN
+    assert await lw.experiences.list(ListExperiencesRequest(scope=SCOPE)) == ()
+
+
+async def test_interpret_delegates_to_the_model_assistant(
+    assisted: LearnWeave, provider: ScriptedProvider
+) -> None:
+    result = await assisted.experiences.interpret(
+        InterpretExperienceRequest(
+            scope=SCOPE, text="The deploy failed twice", provenance=HUMAN, occurred_at=START
+        )
+    )
+    assert [request.task for request in provider.requests] == ["interpret_experience"]
+    assert not result.model_assisted
+    assert result.fallback_reason is not None
+    assert result.draft.type is ExperienceType.OBSERVATION
+
+
+# --- deletion -----------------------------------------------------------------------------
+
+
+async def test_delete_removes_dependents_and_reports_missing(
+    stored: tuple[LearnWeave, Store],
+) -> None:
+    lw, store = stored
+    keep = await ingest_one(lw, plain("kept"))
+    doomed = await ingest_one(
+        lw,
+        plain(
+            "doomed",
+            observations=(ObservationInput(category=ObservationCategory.FACTUAL, description="x"),),
+            outcome=OutcomeInput(status=OutcomeStatus.SUCCESS, evaluator="ci"),
+        ),
+    )
+    await lw.experiences.record_observation(
+        RecordObservationRequest(
+            scope=SCOPE,
+            experience_id=doomed,
+            observation=ObservationInput(category=ObservationCategory.FACTUAL, description="y"),
+        )
+    )
+    impact = await lw.experiences.delete(
+        DeleteExperiencesRequest(
+            scope=SCOPE, experience_ids=frozenset({doomed, "exp_missing"}), reason="gdpr request"
+        )
+    )
+    assert (impact.deleted, impact.not_found) == ((doomed,), ("exp_missing",))
+    assert (impact.affected_patterns, impact.affected_artifacts) == ((), ())
+    with pytest.raises(NotFoundError):
+        await view(lw, doomed)
+    assert await store.find(Observation, SCOPE) == []
+    assert await store.find(Outcome, SCOPE) == []
+    assert (await view(lw, keep)).experience.description == "kept"
+    (audit,) = await audits(store, doomed)
+    assert (audit.action, audit.actor, audit.reason) == (
+        "experience.deleted",
+        "learnweave",
+        "gdpr request",
+    )
+    assert "doomed" not in str(audit.model_dump())
+
+    nothing = await lw.experiences.delete(
+        DeleteExperiencesRequest(
+            scope=SCOPE, experience_ids=frozenset({doomed}), reason="again", principal="dpo"
+        )
+    )
+    assert (nothing.deleted, nothing.not_found) == ((), (doomed,))
+    assert len(await audits(store, doomed)) == 1
+
+
+async def test_delete_flags_derived_knowledge(stored: tuple[LearnWeave, Store]) -> None:
+    lw, store = stored
+    artifact = await pending_procedure(lw)
+    views = await lw.experiences.list(ListExperiencesRequest(scope=SCOPE))
+    targets = frozenset(v.experience.id for v in views if v.experience.steps == GOOD_STEPS)
+    impact = await lw.experiences.delete(
+        DeleteExperiencesRequest(
+            scope=SCOPE, experience_ids=targets, reason="retention", principal="dpo"
+        )
+    )
+    assert set(impact.deleted) == targets
+    assert impact.affected_patterns
+    assert artifact.id in impact.affected_artifacts
+    actors = {audit.actor for target in targets for audit in await audits(store, target)}
+    assert actors == {"dpo"}
