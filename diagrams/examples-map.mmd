@@ -4,18 +4,28 @@ flowchart LR
         tr["tool_reliability"]
         up["user_preference"]
         sa["sensor_anomaly"]
+        df["defect_resolution<br/>(correction)"]
+        li["learning_intervention<br/>(effectiveness)"]
     end
     subgraph trust["Evidence and governance"]
         sp["supplier_performance"]
         si["safety_incident"]
         cs["customer_support<br/>(model boundary)"]
+        fi["fraud_investigation<br/>(high risk)"]
+        ch["clinical_handoff<br/>(scope)"]
+        ir["incident_response<br/>(contradiction)"]
+        dv["design_validation<br/>(experiments)"]
     end
     subgraph time["Temporal intelligence"]
         dr["database_recovery<br/>(change trigger)"]
         pb["process_bottleneck<br/>(review due, stale)"]
+        dd["delivery_disruption<br/>(aged evidence)"]
     end
-    subgraph run["Operations and skills"]
+    subgraph run["Consumption, operations and skills"]
         dp["deployment_procedure<br/>(SQLite, idempotent runs)"]
         h5["http_503_recovery<br/>(AGSkillManager)"]
+        dn["dense_retrieval<br/>(RetrievalLoom + bge-m3)"]
+        lm["local_model_pipeline<br/>(+ reranker and NLI)"]
     end
     learn --> trust --> time --> run
+    dn -.-> lm

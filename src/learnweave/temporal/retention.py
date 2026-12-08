@@ -1,0 +1,117 @@
+"""Deletion impact: keep patterns and knowledge consistent when experiences are deleted."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+from learnweave.intelligence.models import Pattern
+from learnweave.temporal.service import ReassessmentTrigger
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Sequence
+
+    from learnweave.core.models import Scope
+    from learnweave.core.runtime import Runtime
+    from learnweave.experiences.models import ExperienceView
+    from learnweave.intelligence.service import PatternWriter
+    from learnweave.knowledge.ledger import KnowledgeLedger
+    from learnweave.repositories.base import Operation
+    from learnweave.temporal.service import TemporalService
+
+RETENTION_ACTOR = "learnweave-retention"
+
+
+@dataclass(frozen=True, slots=True)
+class DeletionPlan:
+    """Pattern changes to commit with a deletion, and the knowledge to reassess after it.
+
+    Attributes:
+        operations: Pattern versions, retirements and audits, committed atomically
+            with the deletion itself.
+        patterns: Patterns that referenced a deleted experience, by experience.
+        revised: Patterns recomputed from the surviving experiences.
+        retired: Patterns the surviving experiences no longer support.
+        artifacts: Knowledge derived from the deleted experiences or affected patterns.
+    """
+
+    operations: list[Operation] = field(default_factory=list)
+    patterns: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    revised: tuple[str, ...] = ()
+    retired: tuple[str, ...] = ()
+    artifacts: tuple[str, ...] = ()
+
+
+class RetentionService:
+    """Plans the pattern consequences of a deletion and reassesses affected knowledge."""
+
+    def __init__(
+        self,
+        runtime: Runtime,
+        ledger: KnowledgeLedger,
+        temporal: TemporalService,
+        writer: PatternWriter,
+    ) -> None:
+        self._runtime = runtime
+        self._ledger = ledger
+        self._temporal = temporal
+        self._writer = writer
+
+    async def plan(
+        self,
+        scope: Scope,
+        deleted: frozenset[str],
+        survivors: Sequence[ExperienceView],
+        *,
+        actor: str,
+        reason: str,
+    ) -> DeletionPlan:
+        """Return the pattern operations and knowledge affected by deleting ``deleted``.
+
+        ``survivors`` are the experiences that remain after the deletion; deleted
+        experiences never contribute to recomputed support.
+        """
+        store = self._runtime.store
+        by_experience: dict[str, tuple[str, ...]] = {}
+        artifacts: set[str] = set()
+        for experience_id in sorted(deleted):
+            patterns = await store.find(Pattern, scope, field="experience", value=experience_id)
+            by_experience[experience_id] = tuple(sorted(pattern.id for pattern in patterns))
+            for pattern in patterns:
+                artifacts.update(
+                    artifact.id
+                    for artifact in await self._ledger.find(
+                        scope, field="pattern", value=pattern.id
+                    )
+                )
+            artifacts.update(
+                artifact.id
+                for artifact in await self._ledger.find(
+                    scope, field="experience", value=experience_id
+                )
+            )
+        affected = {pattern for ids in by_experience.values() for pattern in ids}
+        operations, revised, retired = await self._writer.reevaluate(
+            scope, affected, survivors, actor=actor, reason=reason
+        )
+        return DeletionPlan(
+            operations=operations,
+            patterns=by_experience,
+            revised=revised,
+            retired=retired,
+            artifacts=tuple(sorted(artifacts)),
+        )
+
+    async def reassess(self, scope: Scope, artifact_ids: Iterable[str], reason: str) -> None:
+        """Withdraw affected knowledge for review; evidence from deleted experiences no longer counts."""
+        artifacts = [
+            await self._ledger.require(scope, artifact_id)
+            for artifact_id in sorted(set(artifact_ids))
+        ]
+        await self._temporal.run(
+            artifacts,
+            ReassessmentTrigger.POLICY,
+            f"source experiences were deleted: {reason}",
+            actor=RETENTION_ACTOR,
+            require_review=True,
+        )

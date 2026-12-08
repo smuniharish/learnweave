@@ -82,7 +82,18 @@ outstanding actions, applies missed withdrawals, and verifies that linked skills
 still exist.
 
 LearnWeave never claims a skill was removed, approved or published unless
-AGSkillManager confirmed it.
+AGSkillManager confirmed it. Retrying a registration whose reply was lost
+first looks the skill up in AGSkillManager, so a retry never registers the
+same proposal twice.
+
+## Supported versions
+
+LearnWeave supports AGSkillManager 3.x, installed with the `skills` extra.
+Skills are enabled whenever AGSkillManager is installed. If the installed
+version has a different major version, enabling skills fails at startup with
+`OptionalDependencyError` naming the installed version, rather than failing
+later in the middle of a promotion. LearnWeave never falls back to a skill
+implementation of its own.
 
 ## Turning skills off
 

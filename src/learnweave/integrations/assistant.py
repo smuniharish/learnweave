@@ -20,7 +20,9 @@ from learnweave.core.models import (
     ContextValue,
     FrozenModel,
     ModelProvenance,
+    ModelValidation,
     SourceKind,
+    utc_now,
 )
 from learnweave.core.security import redact_text, untrusted_block
 from learnweave.errors import IntegrationError, OperationTimeoutError
@@ -37,10 +39,14 @@ from learnweave.experiences.models import (
 )
 from learnweave.experiences.requests import ExperienceInterpretation
 from learnweave.governance.service import ReviewSummary
+from learnweave.integrations.claims import claim_discrepancies
 from learnweave.integrations.llm import COMPONENT, ModelRequest
 from learnweave.intelligence.service import PatternExplanation
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from datetime import datetime
+
     from learnweave.config import ModelConfig
     from learnweave.core.resilience import ExternalCaller
     from learnweave.experiences.requests import InterpretExperienceRequest
@@ -58,9 +64,6 @@ _SYSTEM = (
     "verification or approval, and never state that an association is causal. "
     "Answer with exactly one JSON object that conforms to this JSON Schema:\n"
 )
-_NUMBER = re.compile(r"\d+(?:\.\d+)?%?")
-# List markers such as "1) " are formatting, not facts; rewording may drop them.
-_LIST_MARKER = re.compile(r"(?<![^\s:;,])\d{1,2}\)(?=\s)")
 _SHORT = Annotated[str, StringConstraints(min_length=1, max_length=500, strip_whitespace=True)]
 _LONG = Annotated[str, StringConstraints(min_length=1, max_length=4_000, strip_whitespace=True)]
 
@@ -120,11 +123,13 @@ class DraftedClaim(FrozenModel):
         model: Model step that drafted it; ``None`` when the detector's
             deterministic wording is used.
         fallback_reason: Why deterministic wording was used.
+        rejected: Model step whose wording failed fact preservation, if any.
     """
 
     claim: str
     model: ModelProvenance | None = None
     fallback_reason: str | None = None
+    rejected: ModelProvenance | None = None
 
 
 class SkillWording(FrozenModel):
@@ -241,14 +246,20 @@ class ModelAssistant:
         provider: Model provider.
         config: Model limits.
         caller: Bounded, retrying external-call runner.
+        clock: Time source for provenance; defaults to the system clock.
     """
 
     def __init__(
-        self, provider: ModelProvider, config: ModelConfig, caller: ExternalCaller
+        self,
+        provider: ModelProvider,
+        config: ModelConfig,
+        caller: ExternalCaller,
+        clock: Callable[[], datetime] = utc_now,
     ) -> None:
         self._provider = provider
         self._config = config
         self._caller = caller
+        self._clock = clock
 
     async def close(self) -> None:
         """Close the provider."""
@@ -277,7 +288,9 @@ class ModelAssistant:
                 description=output.description,
                 occurred_at=request.occurred_at,
                 context=output.context,
-                provenance=request.provenance.evolve(method=CollectionMethod.MODEL_EXTRACTION),
+                provenance=request.provenance.evolve(
+                    method=CollectionMethod.MODEL_EXTRACTION, model=model
+                ),
                 steps=tuple(output.steps),
                 observations=tuple(
                     ObservationInput(
@@ -301,8 +314,10 @@ class ModelAssistant:
                 ),
             )
         except ValidationError:
-            return deterministic_interpretation(request, "model output failed validation")
-        return ExperienceInterpretation(draft=draft, model_assisted=True)
+            reason = "model output failed validation"
+            fallback = deterministic_interpretation(request, reason)
+            return fallback.evolve(rejected=_rejected(model, reason))
+        return ExperienceInterpretation(draft=draft, model_assisted=True, model=model)
 
     async def explain_pattern(self, pattern: Pattern) -> PatternExplanation:
         """Explain a pattern in plain language; deterministic caveats are always kept."""
@@ -326,7 +341,10 @@ class ModelAssistant:
         )
 
     async def draft_claim(self, pattern: Pattern) -> DraftedClaim:
-        """Reword a pattern's claim; wording that drops or changes a number is rejected."""
+        """Reword a pattern's claim; wording that does not preserve its facts is rejected.
+
+        See `learnweave.integrations.claims` for what is compared.
+        """
         answer = await self._ask(
             "draft_claim",
             _ClaimOutput,
@@ -338,12 +356,21 @@ class ModelAssistant:
         if isinstance(answer, str):
             return DraftedClaim(claim=pattern.claim, fallback_reason=answer)
         output, model = answer
-        if not _numbers(pattern.claim) <= _numbers(output.claim):
+        problems = claim_discrepancies(
+            pattern.claim,
+            output.claim,
+            mentioned=[
+                text for condition in pattern.conditions for text in _mentions(condition.value)
+            ],
+        )
+        if problems:
+            reason = "model wording rejected: " + "; ".join(problems)
             logger.warning(
-                "model wording rejected; using the detected claim", extra={"task": "draft_claim"}
+                "model wording rejected; using the detected claim",
+                extra={"task": "draft_claim", "problems": problems},
             )
             return DraftedClaim(
-                claim=pattern.claim, fallback_reason="model wording changed the numbers"
+                claim=pattern.claim, fallback_reason=reason, rejected=_rejected(model, reason)
             )
         return DraftedClaim(claim=output.claim, model=model)
 
@@ -434,12 +461,21 @@ class ModelAssistant:
             template_version=TEMPLATE_VERSION,
             output_schema=request.schema_name,
             input_refs=input_refs,
+            requested_model=self._config.model,
+            integration=self._provider.integration,
+            generated_at=self._clock(),
         )
         return output, provenance
 
 
-def _numbers(text: str) -> set[str]:
-    return set(_NUMBER.findall(_LIST_MARKER.sub("", text)))
+def _rejected(model: ModelProvenance, reason: str) -> ModelProvenance:
+    return model.evolve(validation=ModelValidation.REJECTED, validation_detail=reason[:2000])
+
+
+def _mentions(value: object) -> tuple[str, ...]:
+    if isinstance(value, tuple):
+        return tuple(text for item in value for text in _mentions(item))
+    return () if value is None or isinstance(value, bool) else (str(value),)
 
 
 def _evaluator(model: str) -> str:

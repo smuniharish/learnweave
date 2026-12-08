@@ -8,6 +8,7 @@ from learnweave.core.models import Scope, fingerprint, new_id, stable_id
 from learnweave.core.runtime import Action
 from learnweave.errors import InvalidRequestError, NotFoundError
 from learnweave.experiences.models import (
+    DeletedExperience,
     Experience,
     ExperienceInput,
     ExperienceView,
@@ -38,16 +39,12 @@ from learnweave.repositories.base import Operation, Store
 
 if TYPE_CHECKING:
     import builtins
-    from collections.abc import Awaitable, Callable
     from datetime import datetime
 
     from learnweave.core.models import Provenance
     from learnweave.core.runtime import Runtime
     from learnweave.integrations.assistant import ModelAssistant
-
-type ImpactAnalyzer = Callable[
-    [Scope, frozenset[str], str], Awaitable[tuple[tuple[str, ...], tuple[str, ...]]]
-]
+    from learnweave.temporal.retention import RetentionService
 
 
 class ExperienceService:
@@ -57,7 +54,7 @@ class ExperienceService:
         self,
         runtime: Runtime,
         assistant: ModelAssistant | None,
-        impact: ImpactAnalyzer,
+        impact: RetentionService,
     ) -> None:
         self._runtime = runtime
         self._store = runtime.store
@@ -252,7 +249,9 @@ class ExperienceService:
             "experience.corrected", request.scope, original.id, correction_id=experience_id
         )
         return await self.get(
-            GetExperienceRequest(scope=request.scope, experience_id=experience_id)
+            GetExperienceRequest(
+                scope=request.scope, experience_id=experience_id, principal=request.principal
+            )
         )
 
     async def record_observation(self, request: RecordObservationRequest) -> Observation:
@@ -473,53 +472,103 @@ class ExperienceService:
     async def delete(self, request: DeleteExperiencesRequest) -> DeletionImpact:
         """Delete experiences with their observations and outcomes.
 
-        Knowledge derived from them is flagged for reassessment and an audit
-        event records the deletion without copying deleted content.
+        In one transaction the experiences are deleted, a content-free
+        tombstone records each deletion, and every pattern that referenced a
+        deleted experience is recomputed from the surviving experiences or
+        retired. Knowledge derived from them is then withdrawn for review.
+        Repeating the request is safe: it completes a reassessment that an
+        earlier failure interrupted and otherwise changes nothing.
         """
-        await self._runtime.authorize(
-            request.principal, request.scope, Action.DELETE, "experiences.delete"
-        )
+        runtime = self._runtime
+        scope = request.scope
+        await runtime.authorize(request.principal, scope, Action.DELETE, "experiences.delete")
+        actor = request.principal or "learnweave"
         deleted: list[str] = []
         missing: list[str] = []
+        already: list[str] = []
+        pending: list[tuple[DeletedExperience, int]] = []
+        revisions: dict[str, int] = {}
         operations: list[Operation] = []
         for experience_id in sorted(request.experience_ids):
-            experience = await self._store.get(Experience, request.scope, experience_id)
+            experience = await self._store.get(Experience, scope, experience_id)
+            tombstone = await self._store.get_with_revision(DeletedExperience, scope, experience_id)
             if experience is None:
-                missing.append(experience_id)
+                if tombstone is None:
+                    missing.append(experience_id)
+                    continue
+                already.append(experience_id)
+                if not tombstone[0].resolved:
+                    pending.append(tombstone)
                 continue
             deleted.append(experience_id)
-            operations.append(Store.delete(Experience, request.scope, experience_id))
+            revisions[experience_id] = 0 if tombstone is None else tombstone[1]
+            operations.append(Store.delete(Experience, scope, experience_id))
             observations = await self._store.find(
-                Observation, request.scope, field="experience", value=experience_id
+                Observation, scope, field="experience", value=experience_id
             )
             outcomes = await self._store.find(
-                Outcome, request.scope, field="experience", value=experience_id
+                Outcome, scope, field="experience", value=experience_id
             )
-            operations.extend(
-                Store.delete(Observation, request.scope, item.id) for item in observations
-            )
-            operations.extend(Store.delete(Outcome, request.scope, item.id) for item in outcomes)
+            operations.extend(Store.delete(Observation, scope, item.id) for item in observations)
+            operations.extend(Store.delete(Outcome, scope, item.id) for item in outcomes)
             operations.append(
-                self._runtime.audit(
-                    request.scope,
+                runtime.audit(
+                    scope,
                     subject_kind=Experience.KIND,
                     subject_id=experience_id,
                     action="experience.deleted",
-                    actor=request.principal or "learnweave",
+                    actor=actor,
                     reason=request.reason,
                 )
             )
+        revised: tuple[str, ...] = ()
+        retired: tuple[str, ...] = ()
+        if deleted:
+            gone = frozenset(deleted)
+            survivors = [
+                view
+                for view in await self.load(scope, include_corrected=True)
+                if view.experience.id not in gone
+                and (view.corrected_by is None or view.corrected_by in gone)
+            ]
+            plan = await self._impact.plan(
+                scope, gone, survivors, actor=actor, reason=request.reason
+            )
+            operations.extend(plan.operations)
+            revised, retired = plan.revised, plan.retired
+            now = runtime.clock()
+            for experience_id in deleted:
+                tombstone = DeletedExperience(
+                    id=experience_id,
+                    scope=scope,
+                    deleted_at=now,
+                    reason=request.reason,
+                    actor=actor,
+                    affected_patterns=plan.patterns[experience_id],
+                    affected_artifacts=plan.artifacts,
+                )
+                operations.append(Store.put(tombstone, expected_revision=revisions[experience_id]))
+                pending.append((tombstone, revisions[experience_id] + 1))
         await self._store.commit(operations)
-        patterns, artifacts = (
-            await self._impact(request.scope, frozenset(deleted), request.reason)
-            if deleted
-            else ((), ())
+        artifacts = sorted(
+            {ref for tombstone, _ in pending for ref in tombstone.affected_artifacts}
         )
+        await self._impact.reassess(scope, artifacts, request.reason)
+        await self._store.commit(
+            [
+                Store.put(tombstone.evolve(resolved=True), expected_revision=revision)
+                for tombstone, revision in pending
+            ]
+        )
+        patterns = {ref for tombstone, _ in pending for ref in tombstone.affected_patterns}
         return DeletionImpact(
             deleted=tuple(deleted),
             not_found=tuple(missing),
-            affected_patterns=patterns,
-            affected_artifacts=artifacts,
+            already_deleted=tuple(already),
+            affected_patterns=tuple(sorted(patterns)),
+            revised_patterns=revised,
+            retired_patterns=retired,
+            affected_artifacts=tuple(artifacts),
         )
 
     async def _require(self, scope: Scope, experience_id: str) -> Experience:

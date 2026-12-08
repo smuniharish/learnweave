@@ -1,0 +1,22 @@
+flowchart LR
+    req["Delete request<br/>scope, experience ids, reason"] --> auth{"Access policy<br/>DELETE allowed?"}
+    auth -- "no" --> denied["AccessDeniedError<br/>nothing changes"]
+    auth -- "yes" --> split["Classify ids<br/>deleted, already deleted, not found"]
+    split --> plan["Plan pattern impact<br/>from surviving experiences only"]
+    subgraph tx["One transaction"]
+        direction TB
+        del["Remove experiences,<br/>observations, outcomes"]
+        tomb["Tombstones<br/>no deleted content"]
+        pat{"Survivors still<br/>support the pattern?"}
+        rev["New pattern version<br/>recomputed support"]
+        ret["Pattern retired<br/>never synthesized again"]
+        audit["Audit event"]
+        del --> tomb --> pat
+        pat -- "yes" --> rev
+        pat -- "no" --> ret
+        rev --> audit
+        ret --> audit
+    end
+    plan --> del
+    audit --> know["Derived knowledge<br/>withdrawn for review"]
+    know --> ev["Evidence from deleted<br/>experiences no longer counts"]

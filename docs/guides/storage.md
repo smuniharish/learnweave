@@ -29,14 +29,46 @@ The SQLite repository uses only the standard library:
   based on a stale revision fails with `ConflictError` instead of overwriting.
 - **Idempotent inserts.** Re-inserting identical data under the same identifier
   is a no-op, and different data under it is a conflict.
-- **Integrity.** Foreign keys and write-ahead logging are on. Calls run in a
-  worker thread, serialized, so the event loop stays responsive.
+- **Integrity.** Foreign keys and write-ahead logging are on; if the file
+  system cannot provide write-ahead logging, opening fails with `StorageError`
+  instead of running with weaker guarantees. Calls run in a worker thread,
+  serialized, so the event loop stays responsive. A cancelled call still
+  finishes or rolls back before the next one starts.
+- **Private files.** A new database directory and file are created readable
+  only by their owner on POSIX systems. Permissions of existing directories and
+  files are left as they are.
 - **Migrations.** The schema is versioned with numbered migrations recorded in
   `schema_migrations`. Opening a database written by a newer LearnWeave fails
-  with `StorageError` rather than risking corruption.
+  with `StorageError` rather than risking corruption, as does a file that is
+  not a SQLite database.
+- **Clean shutdown.** Closing LearnWeave waits for the running database call,
+  then closes the connection. Later calls fail with `ClosedError` instead of
+  reopening a connection behind your back.
 
-Without a path, LearnWeave uses an in-memory repository with the same semantics.
-It is suitable for tests, notebooks and short-lived processes.
+## In-memory storage
+
+Without a path, LearnWeave uses an in-memory repository with the same
+semantics. **Everything is lost when the process ends.** It is the default so
+that tests and notebooks work without setup, and it is meant only for them:
+a configuration with `deployment=Deployment.PRODUCTION` refuses to start
+without durable storage.
+
+## Backup and recovery
+
+- **Backups.** Use SQLite's online backup (`sqlite3 learnweave.db ".backup
+  backup.db"`, or `sqlite3.Connection.backup` from Python) while LearnWeave is
+  running. Copying the `.db` file alone is not a consistent backup, because
+  recent commits may still be in the `-wal` file.
+- **Restore.** Stop LearnWeave, replace the database file and remove any
+  leftover `-wal` and `-shm` files, then start again. The retrieval index is
+  rebuilt from the restored records.
+- **Crash recovery.** SQLite replays the write-ahead log on the next open.
+  Each LearnWeave change commits atomically with its audit event, so a crash
+  never leaves half of an operation behind.
+- **Deployment.** Keep the database on local, durable storage. Network file
+  systems often do not support the locking that write-ahead logging needs. Run
+  one LearnWeave process per database file; use another repository
+  implementation when several processes must share state.
 
 ## After a restart
 
@@ -49,12 +81,25 @@ are synchronized.
 ## Retention and deletion
 
 `experiences.delete` removes experiences together with their observations and
-outcomes, and returns a `DeletionImpact` listing the patterns and knowledge that
-were derived from them. Usable knowledge derived from them goes back to review,
-because its support changed. Knowledge versions and the
-audit trail are kept so that past decisions remain explainable. Record content
-should therefore not contain personal data that you may later be obliged to
-erase from the audit trail itself.
+outcomes, and keeps the learned state consistent in the same transaction:
+
+![Deletion impact](../assets/diagrams/deletion-impact.png){ .diagram }
+
+- Patterns derived from a deleted experience are recomputed from the surviving
+  experiences. If those still support the pattern, it gets a new version with
+  the recomputed support; otherwise it is retired and can no longer be used for
+  synthesis.
+- Knowledge derived from those patterns or experiences is withdrawn for review,
+  and evidence from deleted experiences no longer counts toward it.
+- Tombstones record which experiences were deleted, without their content, so
+  repeating a request is safe: it reports `already_deleted` and completes any
+  reassessment an interrupted request left behind.
+
+The returned `DeletionImpact` lists the deleted, already deleted and unknown
+experiences, and the affected, revised and retired patterns and knowledge.
+Knowledge versions and the audit trail are kept so that past decisions remain
+explainable. Record content should therefore not contain personal data that
+you may later be obliged to erase from the audit trail itself.
 
 ## Another database
 

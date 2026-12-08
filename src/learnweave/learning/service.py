@@ -26,7 +26,9 @@ from learnweave.core.models import (
 from learnweave.core.runtime import Action
 from learnweave.errors import InvalidRequestError, NotFoundError
 from learnweave.evidence.models import Evidence, EvidenceInput
+from learnweave.experiences.models import deleted_experiences, withdrawn
 from learnweave.governance.policy import routed_status
+from learnweave.integrations.assistant import DraftedClaim
 from learnweave.intelligence.models import Pattern, PatternStatus, PatternType
 from learnweave.knowledge.models import (
     CandidateState,
@@ -188,7 +190,13 @@ class LearningService:
         unchanged: list[str] = []
         skipped: dict[str, str] = {}
         actor = request.principal or "learnweave"
+        deleted = await deleted_experiences(runtime.store, request.scope)
         for pattern in patterns:
+            if withdrawn(pattern.experience_ids, pattern.updated_at, deleted):
+                skipped[pattern.id] = (
+                    "the pattern relies on deleted experiences; discover patterns again"
+                )
+                continue
             existing = await self._ledger.find(request.scope, field="pattern", value=pattern.id)
             live = [artifact for artifact in existing if not artifact.status.is_terminal]
             if any(pattern.version_id in artifact.source_pattern_ids for artifact in existing):
@@ -198,14 +206,12 @@ class LearningService:
                     if pattern.version_id in artifact.source_pattern_ids
                 )
                 continue
-            model, claim = await self._wording(pattern, enabled=request.model_wording)
+            wording = await self._wording(pattern, enabled=request.model_wording)
             if live:
-                revised.append(await self._revise(live[0], pattern, claim, model, actor))
+                revised.append(await self._revise(live[0], pattern, wording, actor))
             else:
                 previous = max(existing, key=lambda artifact: artifact.version, default=None)
-                created.append(
-                    await self._create(pattern, claim, model, actor, supersedes=previous)
-                )
+                created.append(await self._create(pattern, wording, actor, supersedes=previous))
         return SynthesisResult(
             created=tuple(created),
             revised=tuple(revised),
@@ -332,24 +338,41 @@ class LearningService:
             f"pattern {pattern_id} is {pattern.status.value}, not eligible for synthesis"
         )
 
-    async def _wording(
-        self, pattern: Pattern, *, enabled: bool
-    ) -> tuple[ModelProvenance | None, str]:
+    async def _wording(self, pattern: Pattern, *, enabled: bool) -> DraftedClaim:
         if not enabled or self._assistant is None:
-            return None, pattern.claim
+            return DraftedClaim(claim=pattern.claim)
         drafted = await self._assistant.draft_claim(pattern)
-        return drafted.model, drafted.claim
+        if drafted.rejected is not None:
+            await self._runtime.store.commit(
+                [
+                    self._runtime.audit(
+                        pattern.scope,
+                        subject_kind="pattern",
+                        subject_id=pattern.id,
+                        action="knowledge.wording_rejected",
+                        actor="learnweave-synthesis",
+                        reason=drafted.rejected.validation_detail,
+                        details={
+                            "pattern_version": pattern.version,
+                            "model": drafted.rejected.model,
+                            "task": drafted.rejected.task,
+                            "template_version": drafted.rejected.template_version,
+                        },
+                    )
+                ]
+            )
+        return drafted
 
     async def _create(
         self,
         pattern: Pattern,
-        claim: str,
-        model: ModelProvenance | None,
+        wording: DraftedClaim,
         actor: str,
         *,
         supersedes: KnowledgeArtifact | None,
     ) -> str:
         assert pattern.knowledge_type is not None
+        claim, model = wording.claim, wording.model
         scope = pattern.scope
         now = self._runtime.clock()
         artifact_id = (
@@ -393,6 +416,7 @@ class LearningService:
             contradictions=contradicts,
             provenance=provenance,
             model=model,
+            rejected_model=wording.rejected,
             state=CandidateState.ACCEPTED,
             artifact_id=artifact_id,
             risk=pattern.risk,
@@ -492,11 +516,11 @@ class LearningService:
         self,
         current: KnowledgeArtifact,
         pattern: Pattern,
-        claim: str,
-        model: ModelProvenance | None,
+        wording: DraftedClaim,
         actor: str,
     ) -> str:
         """Create a new version from a newer pattern version; a new version is not presumed better."""
+        claim, model = wording.claim, wording.model
         evidence = await self._assessor.evidence(
             current.scope,
             artifact_id=current.id,

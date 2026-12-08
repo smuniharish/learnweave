@@ -9,15 +9,97 @@ are resolved per scope, and the RetrievalLoom index is queried with the same
 scope. Use the tenant for isolation between customers, and the namespace for
 separate domains within one customer, such as `ops` and `support`.
 
-## Access policy
+## Who is responsible for what
 
-By default, `AllowAllPolicy` permits everything. That is appropriate when
-LearnWeave is embedded in a single-tenant service that authorizes its callers
-before calling LearnWeave. To enforce permissions inside LearnWeave, implement
-`AccessPolicy`:
+LearnWeave **authorizes** operations; it does not **authenticate** callers.
+The host application verifies who the caller is (with sessions, tokens, mTLS
+or whatever it already uses) and passes that identity as the request's
+`principal`. LearnWeave then asks its access policy whether that principal may
+perform the operation in the request's scope. A scope is a data boundary, never
+proof of identity: knowing a tenant identifier grants nothing.
+
+![Security model](../assets/diagrams/security-model.png){ .diagram }
+
+Every public operation calls the policy before doing any work, with the
+principal, the scope, an action class (`read`, `write`, `learn`, `govern`,
+`promote`, `delete`, `maintain`) and the operation name, such as
+`governance.review`. The check **fails closed**: a policy that raises, or
+returns anything other than `True`, denies the operation. A refusal raises
+`AccessDeniedError` with a message that does not reveal whether the target
+exists.
+
+Learning runs keep the caller's authority. Each stage of a run is authorized
+again with the principal that started the run, so a run cannot do what its
+caller could not do directly, such as promoting skills without `promote`
+permission. A denied stage is recorded as failed, stages that depend on it are
+skipped, and the run finishes as partial or failed.
+
+## Choosing a policy
+
+| Policy | Behaviour | Use it for |
+| --- | --- | --- |
+| `ScopedAccessPolicy` | Denies everything except operations covered by an explicit `AccessGrant` | Multi-tenant services and any production deployment |
+| `DenyAllPolicy` | Denies everything | A locked-down placeholder while wiring a deployment |
+| `AllowAllPolicy` | Permits everything | Development, tests and single-user notebooks |
+| Your own `AccessPolicy` | Whatever your identity system decides | Delegating to an existing authorization service |
+
+`AllowAllPolicy` remains the default so that a notebook or a test works without
+setup. It performs **no authorization at all**, which is why production
+deployments refuse it.
+
+### Production configuration
+
+Set `deployment=Deployment.PRODUCTION`. LearnWeave then refuses to start with
+`AllowAllPolicy` or with in-memory storage, so a missing setting fails loudly
+instead of silently running without protection:
 
 ```python
-from learnweave import Components, LearnWeave
+from pathlib import Path
+
+from learnweave import Components, Deployment, LearnWeave, LearnWeaveConfig
+from learnweave.config import StorageConfig
+from learnweave.core import AccessGrant, Action, ScopedAccessPolicy
+
+READ_WRITE = frozenset({Action.READ, Action.WRITE, Action.LEARN})
+
+policy = ScopedAccessPolicy(
+    [
+        # The ingestion service may write and learn for one tenant.
+        AccessGrant(principal="svc-ingest", tenant_id="acme", actions=READ_WRITE),
+        # A reviewer may govern and promote, but only in the "ops" namespace.
+        AccessGrant(
+            principal="alice",
+            tenant_id="acme",
+            namespaces=frozenset({"ops"}),
+            actions=frozenset({Action.READ, Action.GOVERN, Action.PROMOTE}),
+        ),
+    ]
+)
+config = LearnWeaveConfig(
+    deployment=Deployment.PRODUCTION,
+    storage=StorageConfig(path=Path("/var/lib/learnweave/learnweave.db")),
+)
+lw = LearnWeave(config, components=Components(access_policy=policy))
+```
+
+Requests without a principal, principals without a grant, and grants for
+another tenant or namespace are all denied.
+
+### Development configuration
+
+```python
+from learnweave import LearnWeave, LearnWeaveConfig
+
+# In-memory storage and AllowAllPolicy: nothing persists and nothing is checked.
+async with LearnWeave(LearnWeaveConfig()) as lw:
+    ...
+```
+
+### A custom policy
+
+Implement `AccessPolicy` to delegate to an existing authorization service:
+
+```python
 from learnweave.core import AccessCheck, AccessPolicy, Action
 
 
@@ -34,16 +116,9 @@ class TenantPolicy(AccessPolicy):
         if check.action in {Action.GOVERN, Action.PROMOTE, Action.DELETE}:
             return check.principal in self._governors
         return True
-
-
-lw = LearnWeave(config, components=Components(access_policy=TenantPolicy(grants, governors)))
 ```
 
-Every public operation calls the policy before doing any work, with the
-request's `principal`, scope, an action class (`read`, `write`, `learn`,
-`govern`, `promote`, `delete`, `maintain`) and the operation name, such as
-`governance.review`. A refusal raises `AccessDeniedError` with a message that
-does not reveal whether the target exists.
+Keep policies fast and side-effect free; they run on every operation.
 
 ## Events
 

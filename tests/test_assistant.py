@@ -9,7 +9,14 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from learnweave.config import ModelConfig, OperationLimits, RetryPolicy
-from learnweave.core.models import CollectionMethod, ModelProvenance, SourceKind
+from learnweave.core.models import (
+    CollectionMethod,
+    Condition,
+    ConditionOperator,
+    ModelProvenance,
+    ModelValidation,
+    SourceKind,
+)
 from learnweave.core.resilience import ExternalCaller
 from learnweave.errors import ModelIntegrationError, OperationTimeoutError
 from learnweave.experiences.models import (
@@ -54,7 +61,7 @@ def make_assistant(
     config: ModelConfig = MODEL,
     limits: OperationLimits = FAST,
 ) -> ModelAssistant:
-    return ModelAssistant(provider, config, ExternalCaller(limits))
+    return ModelAssistant(provider, config, ExternalCaller(limits), clock=lambda: START)
 
 
 def interpret_request(text: str = "The payments API returned 503; waiting fixed it.") -> Any:
@@ -129,8 +136,14 @@ async def test_interpretation_is_validated_and_marked_inferred(provider: Scripte
         task="interpret_experience",
         template_version=TEMPLATE_VERSION,
         output_schema="InterpretationOutput",
+        requested_model=MODEL.model,
+        integration="custom",
+        generated_at=START,
     )
     assert observation.provenance.model == expected_model
+    assert draft.provenance.model == expected_model
+    assert draft.provenance.source_kind is SourceKind.AGENT
+    assert (result.model, result.rejected) == (expected_model, None)
     assert draft.outcome is not None
     assert draft.outcome.status is OutcomeStatus.SUCCESS
     assert draft.outcome.method is EvaluationMethod.MODEL_ASSISTED
@@ -246,6 +259,11 @@ async def test_interpretation_failing_domain_validation_falls_back(
 
     assert result.model_assisted is False
     assert result.fallback_reason == "model output failed validation"
+    assert (result.model, result.draft.provenance.model) == (None, None)
+    assert result.rejected is not None
+    assert result.rejected.validation is ModelValidation.REJECTED
+    assert result.rejected.validation_detail == "model output failed validation"
+    assert "hunter2" not in result.rejected.model_dump_json()
 
 
 async def test_interpretation_falls_back_on_model_failure(
@@ -473,24 +491,86 @@ async def test_claim_wording_may_drop_list_markers(
     assert drafted.fallback_reason is None
 
 
+async def test_claim_wording_must_keep_mentioned_condition_values(
+    provider: ScriptedProvider, pattern: Pattern
+) -> None:
+    regions = Condition(
+        attribute="region", operator=ConditionOperator.IN, value=("eu-west", "us-east")
+    )
+    flagged = Condition(attribute="canary", operator=ConditionOperator.EQ, value=True)
+    scoped = pattern.model_copy(
+        update={
+            "conditions": (*pattern.conditions, regions, flagged),
+            "claim": f"{pattern.claim} Applies in eu-west and us-east.",
+        }
+    )
+    provider.script(
+        "draft_claim",
+        {"claim": scoped.claim.replace(" and us-east", "").replace("Applies in", "Applies to")},
+    )
+
+    drafted = await make_assistant(provider).draft_claim(scoped)
+
+    assert drafted.claim == scoped.claim
+    assert drafted.fallback_reason == "model wording rejected: dropped condition values: us-east"
+
+
 @pytest.mark.parametrize(
-    "claim",
+    ("claim", "problem"),
     [
-        "Waiting and retrying fixes 503 errors.",
-        "When error_code = 503 wait 2s; 1) 2) 3) it worked in 14 of 14 attempts (100%).",
-        "When error_code = 503 wait 2 seconds, retry and verify; it worked in 13 of 14 attempts.",
+        ("Waiting and retrying fixes 503 errors.", "dropped or changed quantities"),
+        (
+            "When error_code = 503 wait 2s; 1) 2) 3) it worked in 14 of 14 attempts (100%).",
+            "added or changed quantities: 100%, 14",
+        ),
+        (
+            "When error_code = 503 wait 2 seconds, retry and verify; it worked in 13 of 14 "
+            "attempts.",
+            "dropped or changed quantities: 93%",
+        ),
+        (
+            "When error_code = 503 wait 2 seconds, retry and verify; it worked in 13 of 14 "
+            "attempts (93%), resulting in a 40% drop in costs.",
+            "added or changed quantities: 40%; added causal wording",
+        ),
+        (
+            "When error_code = 503 wait 2 minutes, retry and verify; it worked in 13 of 14 "
+            "attempts (93%).",
+            "added or changed quantities: 2min",
+        ),
+        (
+            "When error_code = 503 wait 2 seconds, retry and verify; it always works and "
+            "worked in 13 of 14 attempts (93%).",
+            "increased certainty",
+        ),
+        (
+            "When error_code = 503 wait 2 seconds, retry and verify; it did not work in 13 of "
+            "14 attempts (93%).",
+            "changed negation",
+        ),
     ],
 )
-async def test_claim_wording_changing_numbers_is_rejected(
-    provider: ScriptedProvider, pattern: Pattern, claim: str
+async def test_claim_wording_changing_facts_is_rejected(
+    provider: ScriptedProvider,
+    pattern: Pattern,
+    claim: str,
+    problem: str,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    caplog.set_level(logging.WARNING, logger="learnweave")
     provider.script("draft_claim", {"claim": claim})
 
     drafted = await make_assistant(provider).draft_claim(pattern)
 
     assert drafted.claim == pattern.claim
     assert drafted.model is None
-    assert drafted.fallback_reason == "model wording changed the numbers"
+    assert drafted.fallback_reason is not None
+    assert drafted.fallback_reason.startswith("model wording rejected: ")
+    assert problem in drafted.fallback_reason
+    assert drafted.rejected is not None
+    assert drafted.rejected.validation is ModelValidation.REJECTED
+    assert drafted.rejected.validation_detail == drafted.fallback_reason
+    assert "model wording rejected; using the detected claim" in caplog.text
 
 
 @pytest.mark.parametrize(

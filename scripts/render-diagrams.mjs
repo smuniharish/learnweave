@@ -83,50 +83,111 @@ async function checksum(path) {
   return createHash("sha256").update(text).digest("hex");
 }
 
+const pngSignature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+async function imageChecksum(path) {
+  const bytes = await fs.readFile(path);
+  if (!bytes.subarray(0, pngSignature.length).equals(pngSignature)) {
+    throw new Error(`Not a PNG image: ${relative(root, path)}`);
+  }
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+async function listMarkdownFiles(directory) {
+  const entries = await fs.readdir(directory, { withFileTypes: true });
+  const files = await Promise.all(
+    entries.map(async (entry) => {
+      const entryPath = join(directory, entry.name);
+      if (entry.isDirectory()) return listMarkdownFiles(entryPath);
+      return entry.isFile() && entry.name.endsWith(".md") ? [entryPath] : [];
+    }),
+  );
+  return files.flat();
+}
+
+// Every diagram the documentation shows must exist, and every diagram must be shown.
+async function checkReferences(images) {
+  const referenced = new Set();
+  const missing = [];
+  const pattern = /assets\/diagrams\/([\w.-]+\.png)/g;
+  for (const page of await listMarkdownFiles(join(root, "docs"))) {
+    for (const match of (await fs.readFile(page, "utf8")).matchAll(pattern)) {
+      referenced.add(match[1]);
+      if (!images.has(match[1])) missing.push(`${relative(root, page)} -> ${match[1]}`);
+    }
+  }
+  if (missing.length > 0) throw new Error(`Documentation references missing diagrams: ${missing.join(", ")}`);
+  const unused = [...images].filter((name) => !referenced.has(name));
+  if (unused.length > 0) throw new Error(`Diagrams not referenced by the documentation: ${unused.join(", ")}`);
+}
+
 const files = await listMermaidFiles(sourceDirectory);
 if (files.length === 0) throw new Error("No Mermaid sources found in diagrams.");
 await fs.mkdir(outputDirectory, { recursive: true });
-const configChecksum = await checksum(configPath);
-const expectedManifest = {
-  mermaidVersion: requiredMermaidVersion,
-  renderOptions,
-  configChecksum,
-  sources: Object.fromEntries(
-    await Promise.all(
-      files.map(async (source) => [relative(sourceDirectory, source), await checksum(source)]),
-    ),
-  ),
-};
-const expectedImages = new Set(files.map((source) => `${basename(source, ".mmd")}.png`));
+const imageName = (source) => `${basename(source, ".mmd")}.png`;
+const expectedImages = new Set(files.map(imageName));
 const orphanImages = (await fs.readdir(outputDirectory)).filter(
   (name) => name.endsWith(".png") && !expectedImages.has(name),
 );
+await checkReferences(expectedImages);
+
+async function manifestFor(outputs) {
+  return {
+    mermaidVersion: requiredMermaidVersion,
+    renderOptions,
+    configChecksum: await checksum(configPath),
+    diagrams: Object.fromEntries(
+      await Promise.all(
+        files.map(async (source) => {
+          const name = relative(sourceDirectory, source).replace(/\\/g, "/");
+          return [name, { source: await checksum(source), output: outputs[imageName(source)] }];
+        }),
+      ),
+    ),
+  };
+}
+
+async function renderedChecksums() {
+  const outputs = {};
+  for (const name of expectedImages) {
+    const output = join(outputDirectory, name);
+    if (!existsSync(output)) throw new Error(`Missing rendered diagram: ${relative(root, output)}`);
+    outputs[name] = await imageChecksum(output);
+  }
+  return outputs;
+}
 
 if (checkOnly) {
   if (!existsSync(manifestPath)) {
     throw new Error("Missing diagram manifest. Render diagrams first.");
   }
-  const actualManifest = JSON.parse(await fs.readFile(manifestPath, "utf8"));
-  if (JSON.stringify(actualManifest) !== JSON.stringify(expectedManifest)) {
-    throw new Error("Diagram sources, configuration, or renderer version are stale.");
-  }
   if (orphanImages.length > 0) {
     throw new Error(`Rendered diagrams without a source: ${orphanImages.join(", ")}`);
   }
+  const actual = JSON.parse(await fs.readFile(manifestPath, "utf8"));
+  const expected = await manifestFor(await renderedChecksums());
+  const stale = [];
+  for (const key of ["mermaidVersion", "renderOptions", "configChecksum"]) {
+    if (JSON.stringify(actual[key]) !== JSON.stringify(expected[key])) stale.push(key);
+  }
+  const names = new Set([...Object.keys(actual.diagrams ?? {}), ...Object.keys(expected.diagrams)]);
+  for (const name of [...names].sort()) {
+    const recorded = actual.diagrams?.[name];
+    const current = expected.diagrams[name];
+    if (!recorded || !current) stale.push(`${name} (added or removed)`);
+    else if (recorded.source !== current.source) stale.push(`${name} (source changed)`);
+    else if (recorded.output !== current.output) stale.push(`${name} (image changed)`);
+  }
+  if (stale.length > 0) {
+    throw new Error(`Diagrams are stale; run \`node scripts/render-diagrams.mjs\`: ${stale.join(", ")}`);
+  }
+  console.log(`${files.length} diagrams are current.`);
 } else {
   await Promise.all(orphanImages.map((name) => fs.rm(join(outputDirectory, name))));
-}
-
-const cli = checkOnly ? null : await installedCli();
-for (const source of files) {
-  const output = join(outputDirectory, `${basename(source, ".mmd")}.png`);
-  if (checkOnly) {
-    if (!existsSync(output)) throw new Error(`Missing rendered diagram: ${relative(root, output)}`);
-  } else {
-    await render(cli, source, output);
+  const cli = await installedCli();
+  for (const source of files) {
+    await render(cli, source, join(outputDirectory, imageName(source)));
   }
-}
-
-if (!checkOnly) {
-  await fs.writeFile(manifestPath, `${JSON.stringify(expectedManifest, null, 2)}\n`);
+  const manifest = await manifestFor(await renderedChecksums());
+  await fs.writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
 }

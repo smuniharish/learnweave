@@ -74,7 +74,49 @@ and, when applied knowledge fails too often, triggers reassessment.
 
 ## Bring your own engine
 
-`Components(retrieval_engine=...)` accepts a configured RetrievalLoom
-`RetrievalEngine`, for example one with dense embeddings, a persistent metadata
-store or Qdrant. LearnWeave uses it but never closes it; you own its lifecycle.
-By default LearnWeave creates an in-memory engine and owns it.
+By default LearnWeave creates an in-memory RetrievalLoom engine, owns it, and
+closes it on shutdown. That engine runs RetrievalLoom's lexical methods and
+leaves dense (embedding) retrieval off, because dense retrieval needs an
+embedding model that LearnWeave cannot choose for you. It therefore produces
+no `method_unavailable` warnings.
+
+To use dense or hybrid retrieval, a persistent metadata store or a vector
+database such as Qdrant, configure a RetrievalLoom `RetrievalEngine` with
+RetrievalLoom's own components and pass it in:
+
+```python
+from learnweave import Components, LearnWeave
+from retrievalloom import Components as RetrievalComponents, EngineSetup, RetrievalEngine
+
+engine = RetrievalEngine(
+    EngineSetup(components=RetrievalComponents(embedding=my_embedder, vector_store=my_store))
+)
+lw = LearnWeave(config, components=Components(retrieval_engine=engine))
+```
+
+RetrievalLoom does not include an embedding model: `my_embedder` implements
+RetrievalLoom's `EmbeddingModelABC` for the model you choose. Without a
+`vector_store`, RetrievalLoom stores vectors in an in-process Qdrant.
+`examples/dense_retrieval.py` shows a complete embedder for a local
+[bge-m3](https://huggingface.co/BAAI/bge-m3) ONNX model, using the
+`onnxruntime` and `tokenizers` packages that RetrievalLoom already installs. A
+reworded question that lexical retrieval misses then finds the right procedure.
+
+Rerankers and NLI models are supplied the same way, as `reranker=` and `nli=`
+components implementing RetrievalLoom's `RerankerABC` and `NLIABC`. NLI is off
+by default and is enabled in RetrievalLoom's `EngineConfig`.
+`examples/local_model_pipeline.py` wires a local bge-reranker-v2-m3
+cross-encoder and an UltraBERT NLI model through `transformers`. NLI
+judgements are relevance signals inside RetrievalLoom; they never validate
+LearnWeave knowledge, which only governance and evidence assessment do.
+
+See the [RetrievalLoom documentation](https://github.com/smuniharish/retrievalloom)
+for the available stores, rerankers and NLI models. LearnWeave uses a supplied
+engine but never closes it; you own its lifecycle.
+
+LearnWeave never substitutes another retrieval method. If the engine cannot
+run a requested method, for example dense retrieval without an embedder, the
+result is still returned from the methods that did run, and RetrievalLoom's
+warning, such as `retrieval method_unavailable: dense`, is passed through in the
+response's `warnings` and `retrieval_status`. Treat it as a configuration
+problem to fix, not as noise.

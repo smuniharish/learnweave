@@ -10,7 +10,7 @@ import pytest
 from learnweave import LearnWeaveConfig
 from learnweave.config import GovernanceConfig, GovernancePolicy
 from learnweave.core import SourceKind
-from learnweave.core.models import Provenance, RiskLevel
+from learnweave.core.models import ModelValidation, Provenance, RiskLevel
 from learnweave.errors import (
     InvalidRequestError,
     ModelIntegrationError,
@@ -23,7 +23,7 @@ from learnweave.evidence.models import (
     EvidenceType,
     VerificationStatus,
 )
-from learnweave.governance import ReviewDecision, ReviewKnowledgeRequest
+from learnweave.governance import AuditTrailRequest, ReviewDecision, ReviewKnowledgeRequest
 from learnweave.intelligence import (
     DiscoverPatternsRequest,
     GetPatternRequest,
@@ -390,6 +390,31 @@ async def test_invalid_model_wording_falls_back_to_the_detector_claim(
     assert artifact.model is None
     (candidate,) = await lw.learning.candidates(ListCandidatesRequest(scope=SCOPE))
     assert candidate.method is SynthesisMethod.FREQUENCY_ANALYSIS
+
+
+async def test_rejected_model_wording_is_recorded_on_the_candidate_and_audited(
+    make: Factory, clock: Clock, provider: ScriptedProvider
+) -> None:
+    detector = Scripted()
+    lw = await make(
+        LearnWeaveConfig(model=MODEL, governance=GovernanceConfig(policies=POLICIES)),
+        model_provider=provider,
+        detectors=(detector,),
+    )
+    provider.script("draft_claim", {"claim": "Claim x held in 7 of 8 cases."})
+
+    await Harness(lw, detector, clock).only(draft("x"), model_wording=True)
+
+    (candidate,) = await lw.learning.candidates(ListCandidatesRequest(scope=SCOPE))
+    assert candidate.model is None
+    assert candidate.rejected_model is not None
+    assert candidate.rejected_model.validation is ModelValidation.REJECTED
+    assert "7" in (candidate.rejected_model.validation_detail or "")
+    pattern_id = candidate.source_pattern_ids[0].split("@")[0]
+    trail = await lw.governance.audit_trail(AuditTrailRequest(scope=SCOPE, subject_id=pattern_id))
+    (event,) = [e for e in trail if e.action == "knowledge.wording_rejected"]
+    assert event.actor == "learnweave-synthesis"
+    assert event.details["model"] == candidate.rejected_model.model
 
 
 async def test_model_wording_without_a_configured_model_keeps_the_detector_claim(

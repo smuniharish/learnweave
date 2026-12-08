@@ -320,30 +320,6 @@ class TemporalService:
             records.extend(result.reassessments)
         return ReassessmentResult(reassessments=tuple(records))
 
-    async def deletion_impact(
-        self, scope: Scope, experience_ids: frozenset[str], reason: str
-    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-        """Flag patterns and knowledge derived from deleted experiences for review."""
-        patterns: set[str] = set()
-        artifacts: dict[str, KnowledgeArtifact] = {}
-        for experience_id in sorted(experience_ids):
-            for pattern in await self._runtime.store.find(
-                Pattern, scope, field="experience", value=experience_id
-            ):
-                patterns.add(pattern.id)
-                for artifact in await self._ledger.find(scope, field="pattern", value=pattern.id):
-                    artifacts[artifact.id] = artifact
-            for artifact in await self._ledger.find(scope, field="experience", value=experience_id):
-                artifacts[artifact.id] = artifact
-        await self.run(
-            artifacts.values(),
-            ReassessmentTrigger.POLICY,
-            f"source experiences were deleted: {reason}",
-            actor="learnweave-retention",
-            require_review=True,
-        )
-        return tuple(sorted(patterns)), tuple(sorted(artifacts))
-
     async def _linked(self, scope: Scope, subjects: Iterable[str]) -> list[KnowledgeArtifact]:
         found: dict[str, KnowledgeArtifact] = {}
         for subject in subjects:

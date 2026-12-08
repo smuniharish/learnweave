@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
 import sqlite3
+import stat
+import threading
 from contextlib import closing
-from typing import TYPE_CHECKING, override
+from typing import TYPE_CHECKING, Any, override
 
 import pytest
 
@@ -17,15 +21,16 @@ from learnweave.repositories import (
     Repository,
     SQLiteRepository,
 )
-from learnweave.repositories.base import Record, Store, digest_of, index_of
+from learnweave.repositories import sqlite as sqlite_module
+from learnweave.repositories.base import Record, Store, StoredRecord, digest_of, index_of
 from learnweave.repositories.sqlite import SCHEMA_VERSION
 from tests.support import OTHER_SCOPE, SCOPE
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
     from pathlib import Path
 
-    from learnweave.repositories.base import IndexValues
+    from learnweave.repositories.base import IndexValues, Operation
 
 
 class Note(Record):
@@ -204,11 +209,55 @@ def test_index_of_normalizes_values() -> None:
     ) == {"single": ("x",), "number": ("3",), "many": ("a", "b"), "frozen": ("1",)}
 
 
+class Minimal(Repository):
+    """A repository relying on the default lifecycle hooks."""
+
+    @override
+    async def get(self, kind: str, scope: str, record_id: str) -> StoredRecord | None:
+        return None
+
+    @override
+    async def find(
+        self,
+        kind: str,
+        scope: str,
+        *,
+        field: str | None = None,
+        value: str | None = None,
+        limit: int | None = None,
+    ) -> list[StoredRecord]:
+        return []
+
+    @override
+    async def commit(self, operations: Sequence[Operation]) -> None:
+        return None
+
+    @override
+    async def scopes(self, kind: str) -> list[str]:
+        return []
+
+
 async def test_repository_default_hooks_are_noops() -> None:
-    async with InMemoryRepository() as repository:
+    async with Minimal() as repository:
         await repository.initialize()
+    assert await repository.get("note", "t/n", "a") is None
+
+
+async def test_memory_repository_rejects_operations_while_closed() -> None:
+    repository = InMemoryRepository()
+    async with repository:
         await repository.commit([insert("a")])
-    assert await repository.get("note", "t/n", "a") is not None
+    operations: list[Callable[[], Awaitable[object]]] = [
+        lambda: repository.get("note", "t/n", "a"),
+        lambda: repository.find("note", "t/n"),
+        lambda: repository.scopes("note"),
+        lambda: repository.commit([insert("b")]),
+    ]
+    for operation in operations:
+        with pytest.raises(ClosedError):
+            await operation()
+    await repository.initialize()
+    assert await texts(repository) == ["a"]
 
 
 async def test_sqlite_persists_across_reopen(tmp_path: Path) -> None:
@@ -266,3 +315,180 @@ async def test_sqlite_errors_are_wrapped(tmp_path: Path) -> None:
         # The failed batch was rolled back and the connection remains usable.
         assert await repository.get("note", "t/n", "b") is None
         assert await repository.get("note", "t/n", "a") is not None
+
+
+async def test_sqlite_reports_unreadable_files_as_storage_errors(tmp_path: Path) -> None:
+    corrupt = tmp_path / "corrupt.db"
+    corrupt.write_bytes(b"this is not a SQLite database" * 200)
+    repository = SQLiteRepository(corrupt)
+    with pytest.raises(StorageError, match=r"cannot open the SQLite database \(DatabaseError\)"):
+        await repository.initialize()
+    with pytest.raises(ClosedError):
+        await repository.get("note", "t/n", "a")
+
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    with pytest.raises(StorageError, match="cannot open the SQLite database"):
+        await SQLiteRepository(blocker / "lw.db").initialize()
+
+
+async def test_sqlite_reports_a_malformed_schema(tmp_path: Path) -> None:
+    path = tmp_path / "lw.db"
+    async with SQLiteRepository(path) as repository:
+        await repository.commit([insert("a")])
+        with closing(sqlite3.connect(path)) as connection:
+            connection.execute("PRAGMA writable_schema=ON")
+            connection.execute("UPDATE sqlite_master SET sql = 'garbage' WHERE name = 'records'")
+            connection.commit()
+        reopened = SQLiteRepository(path)
+        with pytest.raises(StorageError):
+            await reopened.initialize()
+
+
+async def test_sqlite_requires_write_ahead_logging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connect = sqlite3.connect
+
+    def in_memory(*args: object, **kwargs: object) -> sqlite3.Connection:
+        return connect(":memory:", check_same_thread=False, isolation_level=None)
+
+    monkeypatch.setattr(sqlite3, "connect", in_memory)
+    with pytest.raises(StorageError, match="write-ahead logging"):
+        await SQLiteRepository(tmp_path / "lw.db").initialize()
+
+
+async def test_sqlite_uses_wal_and_foreign_keys(tmp_path: Path) -> None:
+    path = tmp_path / "lw.db"
+    async with SQLiteRepository(path) as repository:
+        await repository.commit([insert("a", tag=("x",))])
+        with closing(sqlite3.connect(path)) as connection:
+            assert connection.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        await repository.commit([Delete(kind="note", scope="t/n", id="a")])
+        assert await texts(repository, field="tag", value="x") == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permissions")
+async def test_sqlite_creates_private_files(tmp_path: Path) -> None:
+    path = tmp_path / "private" / "lw.db"
+    async with SQLiteRepository(path):
+        pass
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+
+
+async def test_sqlite_keeps_existing_file_permissions(tmp_path: Path) -> None:
+    path = tmp_path / "lw.db"
+    path.touch()
+    before = path.stat().st_mode
+    async with SQLiteRepository(path) as repository:
+        await repository.commit([insert("a")])
+    assert path.stat().st_mode == before
+
+
+async def test_concurrent_initialization_opens_one_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connect = sqlite3.connect
+    opened: list[sqlite3.Connection] = []
+
+    def counting(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        connection = connect(*args, **kwargs)
+        opened.append(connection)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", counting)
+    repository = SQLiteRepository(tmp_path / "lw.db")
+    await asyncio.gather(*(repository.initialize() for _ in range(8)))
+    await repository.commit([insert("a")])
+    await asyncio.gather(repository.close(), repository.close())
+
+    assert len(opened) == 1
+    with pytest.raises(ClosedError):
+        await repository.get("note", "t/n", "a")
+
+
+async def test_cancelled_commit_finishes_before_the_next_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered, release = threading.Event(), threading.Event()
+    apply = sqlite_module._apply
+
+    def blocking(connection: sqlite3.Connection, operation: Operation) -> None:
+        if operation.id == "slow":
+            entered.set()
+            release.wait(timeout=10)
+        apply(connection, operation)
+
+    monkeypatch.setattr(sqlite_module, "_apply", blocking)
+    async with SQLiteRepository(tmp_path / "lw.db") as repository:
+        slow = asyncio.create_task(repository.commit([insert("slow"), insert("after")]))
+        await asyncio.to_thread(entered.wait, 10)
+        slow.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await slow
+        following = asyncio.create_task(repository.commit([insert("next")]))
+        await asyncio.sleep(0.01)
+        assert not following.done()
+        release.set()
+        await following
+
+        found = await repository.find("note", "t/n")
+        assert [record.id for record in found] == ["after", "next", "slow"]
+
+
+async def test_close_waits_for_a_running_operation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered, release = threading.Event(), threading.Event()
+    apply = sqlite_module._apply
+
+    def blocking(connection: sqlite3.Connection, operation: Operation) -> None:
+        entered.set()
+        release.wait(timeout=10)
+        apply(connection, operation)
+
+    monkeypatch.setattr(sqlite_module, "_apply", blocking)
+    path = tmp_path / "lw.db"
+    repository = SQLiteRepository(path)
+    await repository.initialize()
+    running = asyncio.create_task(repository.commit([insert("a")]))
+    await asyncio.to_thread(entered.wait, 10)
+    closing_task = asyncio.create_task(repository.close())
+    await asyncio.sleep(0.01)
+    assert not closing_task.done()
+    release.set()
+    await running
+    await closing_task
+
+    monkeypatch.setattr(sqlite_module, "_apply", apply)
+    async with SQLiteRepository(path) as reopened:
+        assert await texts(reopened) == ["a"]
+
+
+async def test_a_call_queued_behind_close_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered, release = threading.Event(), threading.Event()
+    apply = sqlite_module._apply
+
+    def blocking(connection: sqlite3.Connection, operation: Operation) -> None:
+        entered.set()
+        release.wait(timeout=10)
+        apply(connection, operation)
+
+    monkeypatch.setattr(sqlite_module, "_apply", blocking)
+    repository = SQLiteRepository(tmp_path / "lw.db")
+    await repository.initialize()
+    running = asyncio.create_task(repository.commit([insert("a")]))
+    await asyncio.to_thread(entered.wait, 10)
+    # close() queues first, so the later call finds the connection already closed.
+    closing = asyncio.create_task(repository.close())
+    await asyncio.sleep(0)
+    late = asyncio.create_task(repository.get("note", "t/n", "a"))
+    await asyncio.sleep(0)
+    release.set()
+    await running
+    await closing
+    with pytest.raises(ClosedError, match="closed"):
+        await late

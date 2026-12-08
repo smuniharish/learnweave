@@ -18,8 +18,9 @@ from skill_manager import (
 from learnweave import LearnWeaveConfig
 from learnweave.config import OperationLimits, RetryPolicy, SkillsConfig
 from learnweave.core.resilience import ExternalCaller
-from learnweave.errors import SkillIntegrationError
+from learnweave.errors import OptionalDependencyError, SkillIntegrationError
 from learnweave.governance import ChangeLifecycleRequest, LifecycleAction
+from learnweave.integrations import agskillmanager as adapter
 from learnweave.integrations.agskillmanager import (
     PROPOSAL_KEY,
     AGSkillManagerGateway,
@@ -269,4 +270,56 @@ async def test_invalid_skill_ids_fail_permanently_without_calling_the_manager(
         assert not raised.value.retryable
         assert raised.value.__cause__ is None
     finally:
+        await gateway.close()
+
+
+@pytest.mark.parametrize("installed", ["4.0.0", "2.9.1", "dev"])
+async def test_unsupported_versions_are_rejected_before_use(
+    make: Factory, clock: Clock, monkeypatch: pytest.MonkeyPatch, installed: str
+) -> None:
+    monkeypatch.setattr(adapter.metadata, "version", lambda name: installed)
+    lw = await make(skill_gateway=None)
+    active = await active_procedure(lw, clock)
+    proposal = await lw.skills.propose(ProposeSkillRequest(scope=SCOPE, artifact_id=active.id))
+    await lw.skills.decide(
+        DecideProposalRequest(
+            scope=SCOPE, proposal_id=proposal.id, approve=True, reviewer="sre", reason="ok"
+        )
+    )
+    with pytest.raises(OptionalDependencyError, match=f"AGSkillManager {installed} is not"):
+        await lw.skills.promote(PromoteSkillRequest(scope=SCOPE, proposal_id=proposal.id))
+
+
+def test_missing_distribution_metadata_is_unsupported(monkeypatch: pytest.MonkeyPatch) -> None:
+    def missing(name: str) -> str:
+        raise adapter.metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(adapter.metadata, "version", missing)
+    with pytest.raises(OptionalDependencyError, match="AGSkillManager unknown"):
+        adapter.require_supported_version()
+    monkeypatch.undo()
+    adapter.require_supported_version()
+
+
+async def test_registration_retries_never_duplicate_skills(
+    proposal: SkillPromotionProposal, tmp_path: Path
+) -> None:
+    caller = ExternalCaller(OperationLimits(retry=RetryPolicy(max_attempts=3, initial_delay=0.0)))
+    async with SkillManager(owned_setup(tmp_path)) as manager:
+        generate = manager.generate_skill
+        calls: list[int] = []
+
+        async def lost_reply(request: object) -> object:
+            calls.append(1)
+            await generate(request)  # type: ignore[arg-type]
+            raise ConnectionResetError("reply lost")
+
+        manager.generate_skill = lost_reply  # type: ignore[method-assign]
+        gateway = AGSkillManagerGateway(caller, manager=manager)
+        await gateway.start()
+        state = await gateway.register(proposal)
+
+        assert calls == [1]
+        (skill,) = await manager.list_skills(SkillQuery())
+        assert skill.skill_id == state.skill_id
         await gateway.close()

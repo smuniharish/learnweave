@@ -8,7 +8,7 @@ import logging as _logging
 from importlib.metadata import version as _version
 
 from learnweave.api import Components, LearnWeave
-from learnweave.config import LearnWeaveConfig
+from learnweave.config import Deployment, LearnWeaveConfig
 from learnweave.core.models import Scope
 from learnweave.errors import (
     AccessDeniedError,
@@ -41,6 +41,7 @@ __all__ = [
     "Components",
     "ConfigurationError",
     "ConflictError",
+    "Deployment",
     "GovernanceError",
     "IntegrationError",
     "InvalidRequestError",

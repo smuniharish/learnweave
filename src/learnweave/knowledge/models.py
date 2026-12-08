@@ -89,6 +89,8 @@ class KnowledgeCandidate(Record):
         contradictions: Knowledge artifacts the claim contradicts.
         provenance: Producer of the candidate.
         model: Model step that drafted wording, if any; never evidence.
+        rejected_model: Model wording rejected because it did not preserve
+            the facts of the claim; the deterministic claim was used.
         state: Assessment state.
         artifact_id: Knowledge artifact created from the candidate.
         risk: Consequence of acting on it incorrectly.
@@ -111,6 +113,7 @@ class KnowledgeCandidate(Record):
     contradictions: tuple[str, ...] = ()
     provenance: Provenance
     model: ModelProvenance | None = None
+    rejected_model: ModelProvenance | None = None
     state: CandidateState
     artifact_id: str | None = None
     risk: RiskLevel

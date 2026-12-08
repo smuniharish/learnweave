@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sqlite3
+import threading
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, override
 
@@ -56,9 +58,14 @@ class SQLiteRepository(Repository):
 
     Uses write-ahead logging, foreign keys and ``BEGIN IMMEDIATE``
     transactions; every `commit` batch is one transaction. Calls run in a
-    worker thread and are serialized, which keeps the event loop responsive.
-    Schema changes are applied by numbered migrations recorded in
-    ``schema_migrations``.
+    worker thread and are serialized, which keeps the event loop responsive;
+    a call whose caller is cancelled still finishes, or rolls back, before
+    the next call starts. Schema changes are applied by numbered migrations
+    recorded in ``schema_migrations``.
+
+    A new database file is created readable and writable by its owner only
+    where the platform supports POSIX permissions, and new parent
+    directories are created for the owner only.
 
     Args:
         path: Database file; parent directories are created.
@@ -68,18 +75,32 @@ class SQLiteRepository(Repository):
         self._path = path
         self._connection: sqlite3.Connection | None = None
         self._lock = asyncio.Lock()
+        self._mutex = threading.Lock()
 
     @override
     async def initialize(self) -> None:
-        if self._connection is not None:
-            return
-        await asyncio.to_thread(self._open)
+        async with self._lock:
+            await asyncio.to_thread(self._open)
 
     def _open(self) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
+        with self._mutex:
+            if self._connection is not None:
+                return
+            try:
+                self._connection = self._connect()
+            except (sqlite3.Error, OSError) as error:
+                raise StorageError(
+                    f"cannot open the SQLite database ({type(error).__name__})"
+                ) from error
+
+    def _connect(self) -> sqlite3.Connection:
+        self._path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _create_private(self._path)
         connection = sqlite3.connect(self._path, check_same_thread=False, isolation_level=None)
         try:
-            connection.execute("PRAGMA journal_mode=WAL")
+            (mode,) = connection.execute("PRAGMA journal_mode=WAL").fetchone()
+            if str(mode).lower() != "wal":
+                raise StorageError(f"SQLite could not enable write-ahead logging (mode {mode})")
             connection.execute("PRAGMA foreign_keys=ON")
             connection.execute("PRAGMA busy_timeout=5000")
             connection.execute(
@@ -105,22 +126,32 @@ class SQLiteRepository(Repository):
         except BaseException:
             connection.close()
             raise
-        self._connection = connection
+        return connection
 
     @override
     async def close(self) -> None:
-        connection, self._connection = self._connection, None
-        if connection is not None:
-            async with self._lock:
-                await asyncio.to_thread(connection.close)
+        async with self._lock:
+            await asyncio.to_thread(self._close)
+
+    def _close(self) -> None:
+        with self._mutex:
+            connection, self._connection = self._connection, None
+            if connection is not None:
+                connection.close()
 
     async def _run[T](self, work: Callable[[sqlite3.Connection], T]) -> T:
-        connection = self._connection
-        if connection is None:
+        if self._connection is None:
             raise ClosedError("the SQLite repository is not initialized")
         async with self._lock:
+            return await asyncio.to_thread(self._serialized, work)
+
+    def _serialized[T](self, work: Callable[[sqlite3.Connection], T]) -> T:
+        with self._mutex:
+            connection = self._connection
+            if connection is None:
+                raise ClosedError("the SQLite repository is closed")
             try:
-                return await asyncio.to_thread(work, connection)
+                return work(connection)
             except sqlite3.Error as error:
                 raise StorageError(f"SQLite operation failed ({type(error).__name__})") from error
 
@@ -185,15 +216,24 @@ class SQLiteRepository(Repository):
             try:
                 for operation in operations:
                     _apply(connection, operation)
+                connection.execute("COMMIT")
             except BaseException:
-                connection.execute("ROLLBACK")
+                connection.rollback()
                 raise
-            connection.execute("COMMIT")
 
         try:
             await self._run(work)
         except _ConflictError as conflict:
             raise ConflictError(str(conflict)) from None
+
+
+def _create_private(path: Path) -> None:
+    """Create an empty database file readable by its owner only, if missing."""
+    try:
+        descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        return
+    os.close(descriptor)
 
 
 def _row(row: tuple[str, str, str, int, str, str]) -> StoredRecord:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 from typing import TYPE_CHECKING
 
 from learnweave.errors import IntegrationError, OperationTimeoutError
@@ -20,7 +21,8 @@ class ExternalCaller:
     """Run external calls under a shared concurrency limit, timeout and retry policy.
 
     Timeouts, foreign exceptions and `IntegrationError` with ``retryable=True``
-    are retried with exponential backoff. Cancellation is never swallowed.
+    are retried with jittered exponential backoff, so every operation passed
+    here must be safe to repeat. Cancellation is never swallowed.
 
     Args:
         limits: Concurrency, timeout and retry settings.
@@ -29,6 +31,7 @@ class ExternalCaller:
     def __init__(self, limits: OperationLimits) -> None:
         self._limits = limits
         self._semaphore = asyncio.Semaphore(limits.max_concurrency)
+        self._random = random.SystemRandom()
 
     async def call[T](
         self,
@@ -68,5 +71,5 @@ class ExternalCaller:
                 "external call failed; retrying",
                 extra={"component": component, "attempt": attempt, "error": type(failure).__name__},
             )
-            await asyncio.sleep(delay)
+            await asyncio.sleep(delay * (1.0 - retry.jitter * self._random.random()))
             delay = min(delay * retry.multiplier, retry.max_delay)

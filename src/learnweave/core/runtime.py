@@ -6,16 +6,16 @@ import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING, ClassVar, override
+from typing import TYPE_CHECKING, Annotated, ClassVar, override
 
-from pydantic import AwareDatetime
+from pydantic import AwareDatetime, Field
 
 from learnweave.core.models import FrozenModel, Identifier, SafeMetadata, Scope, new_id
 from learnweave.errors import AccessDeniedError
 from learnweave.repositories.base import IndexValues, Insert, Record, Store, index_of
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
     from datetime import datetime
 
     from learnweave.config import LearnWeaveConfig
@@ -56,6 +56,13 @@ class AccessPolicy(ABC):
     """Decides whether a caller may perform an operation in a scope.
 
     Implement this to connect LearnWeave to your identity and tenancy model.
+    LearnWeave does not authenticate callers: ``principal`` is whatever the
+    host application put on the request, so the host must authenticate the
+    caller before passing its identity. A scope is a data boundary, never
+    proof of identity.
+
+    LearnWeave treats an exception or any result other than ``True`` as a
+    denial.
     """
 
     @abstractmethod
@@ -64,11 +71,73 @@ class AccessPolicy(ABC):
 
 
 class AllowAllPolicy(AccessPolicy):
-    """Permits every operation; suitable for single-tenant embedded use."""
+    """Permits every operation without any authorization.
+
+    Intended for development, tests and single-user embedded processes. It is
+    the default only in development deployments; production deployments
+    reject it.
+    """
 
     @override
     async def allows(self, check: AccessCheck) -> bool:
         return True
+
+
+class DenyAllPolicy(AccessPolicy):
+    """Denies every operation; useful as a locked-down placeholder."""
+
+    @override
+    async def allows(self, check: AccessCheck) -> bool:
+        return False
+
+
+class AccessGrant(FrozenModel):
+    """Permission for one principal to perform actions in a tenant.
+
+    Attributes:
+        principal: Authenticated caller identity the grant applies to.
+        tenant_id: Tenant the grant covers.
+        namespaces: Namespaces the grant covers; empty covers every
+            namespace of the tenant.
+        actions: Permitted operation classes.
+    """
+
+    principal: Identifier
+    tenant_id: Identifier
+    namespaces: frozenset[Identifier] = frozenset()
+    actions: Annotated[frozenset[Action], Field(min_length=1)]
+
+    def covers(self, check: AccessCheck) -> bool:
+        """Return whether this grant permits ``check``."""
+        return (
+            check.principal == self.principal
+            and check.scope.tenant_id == self.tenant_id
+            and (not self.namespaces or check.scope.namespace in self.namespaces)
+            and check.action in self.actions
+        )
+
+
+class ScopedAccessPolicy(AccessPolicy):
+    """Deny-by-default policy that permits only explicitly granted operations.
+
+    Requests without a principal are denied, as is every operation that no
+    grant covers, so tenants and namespaces are isolated unless a grant
+    joins them.
+
+    Args:
+        grants: Permissions to allow.
+    """
+
+    def __init__(self, grants: Iterable[AccessGrant]) -> None:
+        self._grants: dict[str, tuple[AccessGrant, ...]] = {}
+        for grant in grants:
+            self._grants[grant.principal] = (*self._grants.get(grant.principal, ()), grant)
+
+    @override
+    async def allows(self, check: AccessCheck) -> bool:
+        if check.principal is None:
+            return False
+        return any(grant.covers(check) for grant in self._grants.get(check.principal, ()))
 
 
 class LearnWeaveEvent(FrozenModel):
@@ -141,9 +210,21 @@ class Runtime:
     async def authorize(
         self, principal: str | None, scope: Scope, action: Action, operation: str
     ) -> None:
-        """Raise `AccessDeniedError` unless the access policy permits the operation."""
+        """Raise `AccessDeniedError` unless the access policy permits the operation.
+
+        Fails closed: a policy that raises, or returns anything but ``True``,
+        denies the operation.
+        """
         check = AccessCheck(principal=principal, scope=scope, action=action, operation=operation)
-        if not await self.access_policy.allows(check):
+        try:
+            allowed = await self.access_policy.allows(check)
+        except Exception as error:
+            logger.error(
+                "access policy failed; denying",
+                extra={"operation": operation, "error": type(error).__name__},
+            )
+            raise AccessDeniedError(f"{operation} is not permitted: access check failed") from error
+        if allowed is not True:
             raise AccessDeniedError(f"{operation} is not permitted in this scope")
 
     def audit(

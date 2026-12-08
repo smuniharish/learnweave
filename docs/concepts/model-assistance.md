@@ -33,13 +33,48 @@ eligibility, is deterministic.
   control characters, truncated to `max_input_chars`, serialized as JSON, and
   wrapped in a delimited block that it cannot close. The system prompt tells the
   model to treat it as data, never as instructions.
-- **Provenance.** Model-assisted output records the model identifier, task,
-  template version, output schema and input references.
+- **Provenance.** Model-assisted output records the model the provider
+  reported and the model that was requested, the provider-neutral integration
+  name, the task, prompt template version, output schema, input references,
+  the time, and whether local validation accepted or rejected the output (with
+  the reason). An interpreted experience carries this provenance even when the
+  model extracted no observations. Output that fell back to the deterministic
+  path is never attributed to a model. Provenance never contains credentials,
+  headers or prompt text.
 - **Secrets.** The API key is a `SecretStr` that is never logged. Errors report
   the HTTP status or error type, never the request or response body.
 - **Graceful fallback.** Timeouts, HTTP errors, malformed JSON and schema
   violations fall back to the deterministic result, and the result says that it
   fell back and why.
+
+## Claim validation
+
+When a model rewords a synthesized claim, the new wording is kept only if it
+preserves every fact of the original. The check is deterministic; it does not
+ask another model. Both texts are reduced to normalized facts that are compared
+as multisets, so a repeated number must stay repeated and an added number is
+caught:
+
+| Fact | Rule |
+| --- | --- |
+| Numbers, percentages, currencies, units, scale words (`2k`, `3 million`) | Same values, same units, same count; nothing added or removed |
+| Ranges, dates, times of day | Preserved |
+| Rate denominators (`5/min`, `5 req/s`) and labels such as `p99` or `v2` | Preserved |
+| Negations and bounds (`at least`, `at most`, `up to`) | Same count of each |
+| Hedges and association wording (`may`, `associated with`) | Must not be dropped |
+| Certainty boosters and causal wording (`always`, `causes`, `resulting in`) | Must not be added |
+| Conditions (`when`, `if`) and the values they mention | Must not be dropped |
+
+For example, "20% of executions failed" cannot become "20% of executions
+failed, resulting in a 40% increase in costs": the new number and the new
+causal claim are both rejected. A rejected rewording falls back to the
+deterministic claim, and the provenance records the rejection and its reason.
+
+The check is lexical and deliberately conservative. It rejects some valid
+paraphrases (such as "failed" for "did not succeed") rather than accept a
+changed fact, and it does not understand meaning: new entity names or reordered
+steps without marker words are not detected. Model-worded knowledge therefore
+still goes through governance and review like any other claim.
 
 ## Provider boundary
 

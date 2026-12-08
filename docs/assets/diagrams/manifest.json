@@ -5,17 +5,58 @@
     "background": "white"
   },
   "configChecksum": "368285a037f89a1d8f942f9075a7fd19bdc3a15992cdd1290df4df5a7996fdf8",
-  "sources": {
-    "architecture-overview.mmd": "b3f64c1cb1cca8aefcffa611201ee4d54a12ac6ba3ca1a161840616a3e59421b",
-    "evidence-dimensions.mmd": "2ffa707818c66b802e82c4b236afd2b9dd8d7da8250786353e26bd2c9ecca47f",
-    "examples-map.mmd": "a3d10a01fcba3d8e2f61ba595d47f353acabfb059facdb10418b3f9937d32ed4",
-    "knowledge-lifecycle.mmd": "c769210b8e116bc172f736d95ce5dae94d2bb3434f8f811338d0e675d1e42cdd",
-    "learning-flow.mmd": "aaf68107b0375e71ae6937c760e37d2f1ed620f8fa3671f5662ca5054f9cd231",
-    "model-boundary.mmd": "9a3680a08702c131baf11b9166814c9ba58428beb39145e01edc20ca7a63bb65",
-    "orchestration-run.mmd": "cfdb286e5d5399368a85502cffa3a522c9b4820eee18ce0ef286fdd0443d0fad",
-    "pattern-lifecycle.mmd": "307f39b88ff7a4475d0048847831db59a98b0d45424f7f632de2ef5480d30aa5",
-    "retrieval-qualification.mmd": "8806d33a5ab89c6f86a9ba30eeb03a911bcfa345b378f6bf109fb60f01d77a13",
-    "skill-promotion.mmd": "3ef169733ffba7426ce7e90dd098972cf4913f7e11122ca2325152265e4764ed",
-    "temporal-reassessment.mmd": "ca0abf367acdb72410f0f9bcb2c3c566b2c28504572b51c48325f551eccf0f54"
+  "diagrams": {
+    "architecture-overview.mmd": {
+      "source": "b3f64c1cb1cca8aefcffa611201ee4d54a12ac6ba3ca1a161840616a3e59421b",
+      "output": "3e0f7dae3fb7e6167bee33092670203623741e314a916f044b76b9127a12bdb5"
+    },
+    "deletion-impact.mmd": {
+      "source": "57f65bfc8e027160d61f35cb13a4035fcf3b32af7df57c08471f85a471fab338",
+      "output": "e36d6dd6caf304018c5ae3a88f571940536f14f2426903d8f11d9c85ecb66a5f"
+    },
+    "evidence-dimensions.mmd": {
+      "source": "2ffa707818c66b802e82c4b236afd2b9dd8d7da8250786353e26bd2c9ecca47f",
+      "output": "c88a7fb400afef7bd3ec33adb8bc77824d56472d4bdf941601187426cb3ef15d"
+    },
+    "examples-map.mmd": {
+      "source": "281f958d84234e2ef964364cd6b02f0c9387eed091f9ae0debb8dfa5c20e3af1",
+      "output": "67308877a8a5e8a661e0fcdbf16f92f483e183c98b84f1d5fafc91638cd21e7b"
+    },
+    "knowledge-lifecycle.mmd": {
+      "source": "c769210b8e116bc172f736d95ce5dae94d2bb3434f8f811338d0e675d1e42cdd",
+      "output": "4855ba2e79ae719cc0eb79743cc9ed12480c71a109f49934aa82f8da2f6d3dd3"
+    },
+    "learning-flow.mmd": {
+      "source": "aaf68107b0375e71ae6937c760e37d2f1ed620f8fa3671f5662ca5054f9cd231",
+      "output": "f4c3642512a93a47b528c9d73a554fb4de2642bdd65fc1bfb2fc692eb768fffe"
+    },
+    "model-boundary.mmd": {
+      "source": "9a3680a08702c131baf11b9166814c9ba58428beb39145e01edc20ca7a63bb65",
+      "output": "e62f0d57d38ab2127c878df4ad08ecf7bf3db5303be3c66759ff3668ed4a8e02"
+    },
+    "orchestration-run.mmd": {
+      "source": "cfdb286e5d5399368a85502cffa3a522c9b4820eee18ce0ef286fdd0443d0fad",
+      "output": "1ffaf33e54906d9cbf673d9e0690125a8034eb037a8c735f7d805362e8feb152"
+    },
+    "pattern-lifecycle.mmd": {
+      "source": "307f39b88ff7a4475d0048847831db59a98b0d45424f7f632de2ef5480d30aa5",
+      "output": "cdbdad9a2757cc013a1ac4860bb18691f03aa120888d9399766f06554bc2b1e9"
+    },
+    "retrieval-qualification.mmd": {
+      "source": "8806d33a5ab89c6f86a9ba30eeb03a911bcfa345b378f6bf109fb60f01d77a13",
+      "output": "72ca38d0add355193dadbfa85ca6aca4956504746c9b081c87223a3a0a48f9e8"
+    },
+    "security-model.mmd": {
+      "source": "aac4793b182609491eadea71c18f111fb83ceb17e0fd2875e906ac1837987d49",
+      "output": "6b6a3562f1ed12cd5e60e6a91542a68944e2e8a7643d8df4340c1f21af328041"
+    },
+    "skill-promotion.mmd": {
+      "source": "3ef169733ffba7426ce7e90dd098972cf4913f7e11122ca2325152265e4764ed",
+      "output": "86d44c33dd91ee07e58579c135657834ba19c7b476a7e95d8ab9e37e3c9992f8"
+    },
+    "temporal-reassessment.mmd": {
+      "source": "ca0abf367acdb72410f0f9bcb2c3c566b2c28504572b51c48325f551eccf0f54",
+      "output": "0500d476feacb172f67b90ae80ca617a9b41b52876bedd2f861985b9a0609531"
+    }
   }
 }

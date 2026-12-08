@@ -44,8 +44,12 @@ node scripts/render-diagrams.mjs
 To render with a browser you already have instead of the one Puppeteer
 downloads, set `PUPPETEER_EXECUTABLE_PATH` to its executable. Commit the
 source, the image and the updated `docs/assets/diagrams/manifest.json`
-together; `node scripts/render-diagrams.mjs --check` fails when an image is
-missing, stale or has no source.
+together. The manifest records the renderer version, render options and the
+SHA-256 checksums of the theme, every source and every image, so
+`node scripts/render-diagrams.mjs --check` fails when a source or image changed
+without re-rendering, an image is missing, is not a PNG or has no source, or
+when a page references a diagram that does not exist or a diagram is not used
+by any page.
 
 ## Guidelines
 

@@ -677,7 +677,7 @@ async def test_delete_removes_dependents_and_reports_missing(
             scope=SCOPE, experience_ids=frozenset({doomed}), reason="again", principal="dpo"
         )
     )
-    assert (nothing.deleted, nothing.not_found) == ((), (doomed,))
+    assert (nothing.deleted, nothing.not_found, nothing.already_deleted) == ((), (), (doomed,))
     assert len(await audits(store, doomed)) == 1
 
 

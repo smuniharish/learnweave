@@ -5,7 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from learnweave.core.models import compared
 from learnweave.evidence.models import ANALYSIS_SOURCE, Evidence, assess_evidence, claim_confidence
+from learnweave.experiences.models import deleted_experiences, withdrawn
 from learnweave.knowledge.types import KnowledgeStatus
 
 if TYPE_CHECKING:
@@ -58,9 +60,12 @@ class Assessor:
 
         Evidence recorded about the artifact or its patterns counts, except
         pattern-analysis evidence from pattern versions other than the ones
-        the knowledge was synthesized from, which would double count.
+        the knowledge was synthesized from, which would double count, and
+        evidence recorded before one of the experiences it refers to was
+        deleted, which no longer has a source.
         """
         store = self._runtime.store
+        deleted = await deleted_experiences(store, scope)
         subjects = {artifact_id, *(ref.split("@")[0] for ref in pattern_refs)}
         records: dict[str, Evidence] = {}
         for subject in sorted(subjects):
@@ -73,7 +78,11 @@ class Assessor:
                 record := await store.get(Evidence, scope, evidence_id)
             ):
                 records[evidence_id] = record
-        return [records[key] for key in sorted(records)]
+        return [
+            records[key]
+            for key in sorted(records)
+            if not withdrawn(records[key].experience_refs, records[key].recorded_at, deleted)
+        ]
 
     def check(
         self,
@@ -95,18 +104,16 @@ class Assessor:
         confidence = claim_confidence(evidence, assessment)
         failures: list[str] = []
         if assessment.strength < policy.min_evidence_strength:
-            failures.append(
-                f"evidence strength {assessment.strength:.2f} is below {policy.min_evidence_strength:.2f}"
-            )
+            strength, floor = compared(assessment.strength, policy.min_evidence_strength)
+            failures.append(f"evidence strength {strength} is below {floor}")
         if assessment.independent_sources < policy.min_independent_sources:
             failures.append(
                 f"{assessment.independent_sources} independent sources; "
                 f"policy requires {policy.min_independent_sources}"
             )
         if confidence.value < policy.min_confidence:
-            failures.append(
-                f"confidence {confidence.value:.2f} is below {policy.min_confidence:.2f}"
-            )
+            value, floor = compared(confidence.value, policy.min_confidence)
+            failures.append(f"confidence {value} is below {floor}")
         return PolicyCheck(
             policy=policy, assessment=assessment, confidence=confidence, failures=tuple(failures)
         )

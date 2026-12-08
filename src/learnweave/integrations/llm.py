@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import re
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, override
+from typing import TYPE_CHECKING, Any, ClassVar, override
 
 import httpx
 
@@ -58,6 +58,9 @@ class ModelResponse(FrozenModel):
 class ModelProvider(ABC):
     """Extension point for any model service that can return a JSON object."""
 
+    integration: ClassVar[str] = "custom"
+    """Provider-neutral integration name recorded in model provenance."""
+
     async def close(self) -> None:  # noqa: B027 - optional hook
         """Release resources."""
 
@@ -103,6 +106,8 @@ class ChatCompletionsProvider(ModelProvider):
         client: Optional preconfigured HTTP client; LearnWeave owns and
             closes a client it creates.
     """
+
+    integration = "chat-completions"
 
     def __init__(self, config: ModelConfig, client: httpx.AsyncClient | None = None) -> None:
         self._config = config

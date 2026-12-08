@@ -1,6 +1,7 @@
 """Experience Management: experiences, observations and outcomes."""
 
 from learnweave.experiences.models import (
+    DeletedExperience,
     EvaluationMethod,
     Experience,
     ExperienceCategory,
@@ -37,6 +38,7 @@ from learnweave.experiences.requests import (
 __all__ = [
     "CorrectExperienceRequest",
     "DeleteExperiencesRequest",
+    "DeletedExperience",
     "DeletionImpact",
     "EvaluationMethod",
     "Experience",

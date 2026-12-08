@@ -8,6 +8,8 @@ repository boundary with its in-memory and SQLite implementations. Import from
 
 ::: learnweave.core.runtime.AccessCheck
 
+::: learnweave.core.runtime.AccessGrant
+
 ::: learnweave.core.runtime.AccessPolicy
 
 ::: learnweave.core.runtime.Action
@@ -22,17 +24,23 @@ repository boundary with its in-memory and SQLite implementations. Import from
 
 ::: learnweave.core.models.ConditionOperator
 
+::: learnweave.core.runtime.DenyAllPolicy
+
 ::: learnweave.core.runtime.EventSink
 
 ::: learnweave.core.runtime.LearnWeaveEvent
 
 ::: learnweave.core.models.ModelProvenance
 
+::: learnweave.core.models.ModelValidation
+
 ::: learnweave.core.models.Provenance
 
 ::: learnweave.core.models.RiskLevel
 
 ::: learnweave.core.models.Scope
+
+::: learnweave.core.runtime.ScopedAccessPolicy
 
 ::: learnweave.core.models.SourceKind
 

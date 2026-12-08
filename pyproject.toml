@@ -69,6 +69,11 @@ docs = [
   "mkdocstrings-python>=2.0.11,<3",
   "zensical>=0.1.5,<0.2",
 ]
+# Local cross-encoder reranker and NLI models used by examples/local_model_pipeline.py.
+examples = [
+  "torch>=2.15.0",
+  "transformers>=5.24.1,<6",
+]
 dev = [
   { include-group = "test" },
   { include-group = "lint" },
@@ -151,6 +156,8 @@ docstring-code-format = true
 [tool.pyrefly]
 project-includes = ["src", "tests", "examples", "scripts"]
 search-path = ["src", ".", "examples"]
+# Installed only by the `examples` dependency group; CI type-checks without it.
+ignore-missing-imports = ["torch", "torch.*", "transformers", "transformers.*"]
 
 [tool.coverage.run]
 branch = true

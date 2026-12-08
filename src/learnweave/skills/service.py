@@ -527,11 +527,14 @@ class SkillService:
             synced=tuple(synced), failed=tuple(failed), flagged=tuple(flagged)
         )
 
-    async def auto_promote(self, scope: Scope, actor: str) -> AutoPromotionReport:
+    async def auto_promote(
+        self, scope: Scope, actor: str, principal: str | None = None
+    ) -> AutoPromotionReport:
         """Identify opportunities and promote eligible knowledge as configuration allows.
 
         Proposals that need a person stay pending; only policy-approved
-        proposals reach AGSkillManager.
+        proposals reach AGSkillManager. Proposing and promoting are authorized
+        for ``principal``, the caller of the learning run.
         """
         config = self._config
         if not config.enabled:
@@ -555,13 +558,20 @@ class SkillService:
         failed: list[str] = []
         for opportunity in eligible:
             proposal = await self.propose(
-                ProposeSkillRequest(scope=scope, artifact_id=opportunity.artifact_id, actor=actor)
+                ProposeSkillRequest(
+                    scope=scope,
+                    artifact_id=opportunity.artifact_id,
+                    actor=actor,
+                    principal=principal,
+                )
             )
             proposed.append(proposal.id)
             if proposal.approval is not ApprovalState.APPROVED:
                 waiting.append(proposal.id)
                 continue
-            result = await self.promote(PromoteSkillRequest(scope=scope, proposal_id=proposal.id))
+            result = await self.promote(
+                PromoteSkillRequest(scope=scope, proposal_id=proposal.id, principal=principal)
+            )
             (promoted if result.completed else failed).append(proposal.id)
         return report.evolve(
             proposed=tuple(proposed),

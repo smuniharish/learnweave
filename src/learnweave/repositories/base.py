@@ -94,8 +94,17 @@ def digest_of(data: dict[str, JsonValue]) -> str:
 class Repository(ABC):
     """Durable, transactional record storage.
 
-    Implementations must apply every batch passed to `commit` atomically:
-    either all operations take effect or none does.
+    Implementations must honour this contract, which the bundled SQLite and
+    in-memory repositories share:
+
+    * every batch passed to `commit` is atomic: either all operations take
+      effect or none does, including when the caller is cancelled;
+    * a put whose expected revision differs from the stored one, or an insert
+      that reuses an id for different data, raises `ConflictError`;
+    * inserting identical data again is a no-op, so retries are safe;
+    * `initialize` and `close` are idempotent, and operations on a closed
+      repository raise `ClosedError`;
+    * storage failures raise `StorageError` rather than driver exceptions.
     """
 
     async def __aenter__(self) -> Repository:
@@ -111,10 +120,10 @@ class Repository(ABC):
         await self.close()
 
     async def initialize(self) -> None:  # noqa: B027 - optional hook
-        """Prepare the repository, applying migrations where needed."""
+        """Prepare the repository, applying migrations where needed; idempotent."""
 
     async def close(self) -> None:  # noqa: B027 - optional hook
-        """Release resources."""
+        """Release resources; idempotent."""
 
     @abstractmethod
     async def get(self, kind: str, scope: str, record_id: str) -> StoredRecord | None:

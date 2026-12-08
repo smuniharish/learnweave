@@ -7,6 +7,8 @@ correct, verify, interpret and delete them. Import from `learnweave.experiences`
 
 ::: learnweave.experiences.requests.DeleteExperiencesRequest
 
+::: learnweave.experiences.models.DeletedExperience
+
 ::: learnweave.experiences.requests.DeletionImpact
 
 ::: learnweave.experiences.models.EvaluationMethod

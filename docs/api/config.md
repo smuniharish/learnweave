@@ -4,6 +4,8 @@ Every setting is a frozen, validated Pydantic model. `LearnWeaveConfig()`
 with no arguments is a complete working configuration; override only what you
 need.
 
+::: learnweave.config.Deployment
+
 ::: learnweave.config.DetectionConfig
 
 ::: learnweave.config.GovernanceConfig

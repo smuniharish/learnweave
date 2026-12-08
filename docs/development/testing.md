@@ -41,6 +41,18 @@ uv run pytest -m "not live_llm" -p no:cov
 Run `uv sync --all-extras --group dev --group docs` afterwards to restore the
 full environment.
 
+## Local model examples
+
+`dense_retrieval` and `local_model_pipeline` read models from `models/` and
+are skipped when a model is missing. `local_model_pipeline` also needs the
+`examples` dependency group (`torch`, `transformers`), which is not part of
+the default environment:
+
+```bash
+uv sync --all-extras --group dev --group examples
+uv run pytest tests/test_examples.py -p no:cov
+```
+
 ## Live model test
 
 The live test is skipped unless a model endpoint is configured through the

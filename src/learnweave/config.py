@@ -28,12 +28,15 @@ class RetryPolicy(FrozenModel):
         initial_delay: Seconds before the first retry.
         multiplier: Growth factor between retries.
         max_delay: Upper bound for one delay.
+        jitter: Largest fraction randomly removed from each delay, so callers
+            that failed together do not retry in lockstep.
     """
 
     max_attempts: Annotated[int, Field(ge=1, le=10)] = 3
     initial_delay: Annotated[float, Field(ge=0.0, le=60.0)] = 0.2
     multiplier: Annotated[float, Field(ge=1.0, le=10.0)] = 2.0
     max_delay: Annotated[float, Field(ge=0.0, le=300.0)] = 5.0
+    jitter: Fraction = 0.2
 
 
 class OperationLimits(FrozenModel):
@@ -60,8 +63,9 @@ class StorageConfig(FrozenModel):
     """Authoritative storage.
 
     Attributes:
-        path: SQLite database file. ``None`` keeps all state in memory, which
-            suits tests and short-lived processes only.
+        path: SQLite database file, created with owner-only permissions where
+            the platform supports them. ``None`` keeps all state in memory, so
+            it is lost when the process ends; production deployments reject it.
     """
 
     path: Path | None = None
@@ -152,16 +156,27 @@ class GovernanceConfig(FrozenModel):
     """Knowledge governance.
 
     Attributes:
-        policies: Ordered policies; the last one should select everything.
+        policies: Ordered policies; the last one must select everything, so
+            every artifact is governed by a policy written for it.
     """
 
     policies: Annotated[tuple[GovernancePolicy, ...], Field(min_length=1)] = _DEFAULT_POLICIES
 
+    @model_validator(mode="after")
+    def _last_policy_selects_everything(self) -> Self:
+        last = self.policies[-1]
+        if last.knowledge_types or last.namespaces or last.min_risk is not RiskLevel.LOW:
+            raise ValueError(
+                f"the last governance policy ({last.name}) must select every artifact: "
+                "set no knowledge_types or namespaces and min_risk=low"
+            )
+        return self
+
     def policy_for(
         self, knowledge_type: KnowledgeType, namespace: str, risk: RiskLevel
     ) -> GovernancePolicy:
-        """Return the first policy selecting an artifact, or the last policy."""
-        for policy in self.policies:
+        """Return the first policy selecting an artifact; the last selects everything."""
+        for policy in self.policies[:-1]:
             if policy.selects(knowledge_type, namespace, risk):
                 return policy
         return self.policies[-1]
@@ -311,14 +326,28 @@ class ModelConfig(FrozenModel):
         )
 
 
+class Deployment(StrEnum):
+    """How strictly LearnWeave checks that its configuration is safe to run.
+
+    ``DEVELOPMENT`` accepts in-memory storage and the permit-everything access
+    policy. ``PRODUCTION`` refuses both: it requires durable storage and an
+    access policy that actually authorizes callers.
+    """
+
+    DEVELOPMENT = "development"
+    PRODUCTION = "production"
+
+
 class LearnWeaveConfig(FrozenModel):
     """Complete LearnWeave configuration.
 
     Every section has a safe default, so ``LearnWeaveConfig()`` is a working
-    in-memory configuration with skill management enabled and automatic
-    promotion disabled.
+    in-memory development configuration with skill management enabled and
+    automatic promotion disabled. Set ``deployment`` to
+    `Deployment.PRODUCTION` to require durable storage and a real access policy.
     """
 
+    deployment: Deployment = Deployment.DEVELOPMENT
     storage: StorageConfig = StorageConfig()
     limits: OperationLimits = OperationLimits()
     detection: DetectionConfig = DetectionConfig()
@@ -330,6 +359,7 @@ class LearnWeaveConfig(FrozenModel):
 
 
 __all__ = [
+    "Deployment",
     "DetectionConfig",
     "GovernanceConfig",
     "GovernancePolicy",

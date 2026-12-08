@@ -48,9 +48,11 @@ outcome as proof that the steps caused it.
 original. Learning uses the correction; history keeps both.
 
 `experiences.delete` removes experiences, their observations and outcomes to
-honour retention or erasure obligations. It returns a `DeletionImpact` naming
-the patterns and knowledge derived from them. That knowledge is reassessed,
-because its support has changed.
+honour retention or erasure obligations. Patterns derived from them are
+recomputed from the surviving experiences, or retired when those no longer
+support them, and derived knowledge is withdrawn for review. The returned
+`DeletionImpact` names everything affected. See
+[Retention and deletion](../guides/storage.md#retention-and-deletion).
 
 ## Interpreting unstructured text
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import shutil
 import tempfile
+from importlib import metadata
 from pathlib import Path
 from typing import TYPE_CHECKING, override
 
@@ -40,7 +41,7 @@ from skill_manager import (
     SkillValidationError,
 )
 
-from learnweave.errors import SkillIntegrationError
+from learnweave.errors import OptionalDependencyError, SkillIntegrationError
 from learnweave.skills.gateway import SkillGateway, SkillState
 
 if TYPE_CHECKING:
@@ -51,6 +52,7 @@ if TYPE_CHECKING:
 
 COMPONENT = "agskillmanager"
 PROPOSAL_KEY = "learnweave_proposal_id"
+SUPPORTED_MAJOR = 3
 _MAX_INSTRUCTIONS = 100
 _PERMANENT = (
     SkillApprovalError,
@@ -62,6 +64,21 @@ _PERMANENT = (
     SkillRejectionError,
     SkillValidationError,
 )
+
+
+def require_supported_version() -> None:
+    """Raise `OptionalDependencyError` unless a supported AGSkillManager is installed."""
+    try:
+        installed = metadata.version("agskillmanager")
+    except metadata.PackageNotFoundError:
+        installed = "unknown"
+    major = installed.partition(".")[0]
+    if not major.isdigit() or int(major) != SUPPORTED_MAJOR:
+        raise OptionalDependencyError(
+            f"AGSkillManager {installed} is not supported; LearnWeave requires "
+            f"agskillmanager>={SUPPORTED_MAJOR}.0.0,<{SUPPORTED_MAJOR + 1} "
+            "(install 'learnweave[skills]')"
+        )
 
 
 def skill_content(proposal: SkillPromotionProposal) -> Skill:
@@ -109,6 +126,13 @@ class _ProposalGenerator(SkillGenerator):
         return skill_content(self._proposal)
 
 
+async def _registered(manager: SkillManager, proposal_id: str) -> Skill | None:
+    for skill in await manager.list_skills(SkillQuery()):
+        if skill.provenance.generation_context.get(PROPOSAL_KEY) == proposal_id:
+            return skill
+    return None
+
+
 def _state(skill: Skill) -> SkillState:
     return SkillState(
         skill_id=skill.skill_id,
@@ -128,6 +152,10 @@ class AGSkillManagerGateway(SkillGateway):
             and owns one that stores skills in ``directory``.
         directory: Skill storage directory for an owned manager; ``None``
             uses a private temporary directory removed on close.
+
+    Raises:
+        OptionalDependencyError: The installed AGSkillManager version is not
+            supported.
     """
 
     def __init__(
@@ -136,6 +164,7 @@ class AGSkillManagerGateway(SkillGateway):
         manager: SkillManager | None = None,
         directory: Path | None = None,
     ) -> None:
+        require_supported_version()
         self._caller = caller
         self._manager = manager
         self._owned = manager is None
@@ -175,11 +204,8 @@ class AGSkillManagerGateway(SkillGateway):
     @override
     async def find(self, proposal_id: str) -> SkillState | None:
         manager = self._require()
-        skills = await self._call("list", lambda: manager.list_skills(SkillQuery()))
-        for skill in skills:
-            if skill.provenance.generation_context.get(PROPOSAL_KEY) == proposal_id:
-                return _state(skill)
-        return None
+        skill = await self._call("list", lambda: _registered(manager, proposal_id))
+        return None if skill is None else _state(skill)
 
     @override
     async def register(self, proposal: SkillPromotionProposal) -> SkillState:
@@ -190,7 +216,18 @@ class AGSkillManagerGateway(SkillGateway):
                 generator=_ProposalGenerator(proposal), input={"proposal_id": proposal.id}
             ),
         )
-        return _state(await self._call("generate", lambda: manager.generate_skill(request)))
+        attempts = 0
+
+        async def generate() -> Skill:
+            # A timed-out attempt may still have created the skill, so a retry
+            # looks it up first instead of generating a duplicate.
+            nonlocal attempts
+            attempts += 1
+            if attempts > 1 and (existing := await _registered(manager, proposal.id)):
+                return existing
+            return await manager.generate_skill(request)
+
+        return _state(await self._call("generate", generate))
 
     @override
     async def approve(

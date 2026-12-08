@@ -46,7 +46,7 @@ config = LearnWeaveConfig(
 | `storage` | `path=None` keeps everything in memory; a path selects durable SQLite. See [Durable storage](../guides/storage.md). |
 | `limits` | Concurrency, per-operation and per-run timeouts, the retry policy for external calls, and batch and run size bounds. |
 | `detection` | Pattern thresholds: minimum support, independent sources, lift, anomaly sensitivity, which categories count as critical, and trend and sequence settings. |
-| `governance` | An ordered tuple of `GovernancePolicy`. The first policy that selects an artifact applies; the last one is the fallback. |
+| `governance` | An ordered tuple of `GovernancePolicy`. The first policy that selects an artifact applies. The last one is the fallback, so it must select everything: no `knowledge_types`, no `namespaces` and `min_risk` `low`. |
 | `temporal` | One `TemporalProfile` (review interval, decay half-life) per volatility class, plus usage and drift thresholds that trigger reassessment. |
 | `retrieval` | The RetrievalLoom collection name, how many extra candidates to request so that qualification can still fill `top_k`, and the `top_k` cap. |
 | `skills` | Whether skill management is on, automatic promotion, proposal approval, what happens to skills when their knowledge is withdrawn, and promotion thresholds. |

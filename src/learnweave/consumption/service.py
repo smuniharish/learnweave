@@ -15,6 +15,7 @@ from learnweave.core.models import (
     Request,
     RiskLevel,
     Scope,
+    compared,
 )
 from learnweave.core.runtime import Action
 from learnweave.errors import IntegrationError, OperationTimeoutError
@@ -374,13 +375,11 @@ class ConsumptionService:
         if policy.knowledge_types and artifact.knowledge_type not in policy.knowledge_types:
             failures.append(f"type {artifact.knowledge_type.value} not requested")
         if artifact.confidence.value < policy.min_confidence:
-            failures.append(
-                f"confidence {artifact.confidence.value:.2f} below {policy.min_confidence:.2f}"
-            )
+            value, floor = compared(artifact.confidence.value, policy.min_confidence)
+            failures.append(f"confidence {value} below {floor}")
         if artifact.evidence.strength < policy.min_evidence_strength:
-            failures.append(
-                f"evidence strength {artifact.evidence.strength:.2f} below {policy.min_evidence_strength:.2f}"
-            )
+            value, floor = compared(artifact.evidence.strength, policy.min_evidence_strength)
+            failures.append(f"evidence strength {value} below {floor}")
         if _RISK_ORDER.index(artifact.risk) > _RISK_ORDER.index(policy.max_risk):
             failures.append(f"risk {artifact.risk.value} above {policy.max_risk.value}")
         if failures:

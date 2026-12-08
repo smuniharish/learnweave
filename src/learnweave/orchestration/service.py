@@ -349,6 +349,11 @@ class OrchestrationService:
         scope, actor = request.scope, request.principal or request.actor
         changed: list[str] = []
 
+        async def authorize(action: Action, operation: str) -> None:
+            # Stages that call internal services check the run's principal here,
+            # so a run never performs more than its caller may do directly.
+            await self._runtime.authorize(request.principal, scope, action, operation)
+
         async def discover() -> dict[str, int]:
             historical = request.kind is RunKind.HISTORICAL
             result = await self._patterns.discover(
@@ -369,6 +374,7 @@ class OrchestrationService:
             }
 
         async def reassess_patterns() -> dict[str, int]:
+            await authorize(Action.LEARN, "temporal.reassess")
             result = await self._temporal.on_patterns(scope, changed, actor)
             return {"reassessed": len(result.reassessments), "changed": len(result.changed)}
 
@@ -386,6 +392,7 @@ class OrchestrationService:
             }
 
         async def reassess_all() -> dict[str, int]:
+            await authorize(Action.LEARN, "temporal.reassess")
             result = await self._temporal.run(
                 await self._ledger.find(scope),
                 ReassessmentTrigger.POLICY,
@@ -397,6 +404,7 @@ class OrchestrationService:
         async def temporal_review() -> dict[str, int]:
             from learnweave.temporal.service import DueReviewsRequest
 
+            await authorize(Action.LEARN, "temporal.reassess")
             due = await self._temporal.due(
                 DueReviewsRequest(scope=scope, principal=request.principal, limit=10_000)
             )
@@ -411,6 +419,7 @@ class OrchestrationService:
             return {"due": len(due), "changed": len(result.changed)}
 
         async def index() -> dict[str, int]:
+            await authorize(Action.MAINTAIN, "knowledge.reconcile")
             report = await self._consumption.reconcile_scope(scope)
             return {
                 "indexed": len(report.indexed),
@@ -419,7 +428,8 @@ class OrchestrationService:
             }
 
         async def promote() -> dict[str, int]:
-            report = await self._skills.auto_promote(scope, actor)
+            await authorize(Action.LEARN, "skills.identify")
+            report = await self._skills.auto_promote(scope, actor, request.principal)
             return {
                 "opportunities": report.opportunities,
                 "proposed": len(report.proposed),

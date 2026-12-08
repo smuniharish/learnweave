@@ -29,7 +29,7 @@ example, `synthesize` is skipped when `discover` failed.
 | Serialization | Runs in the same scope run one at a time. |
 | Timeouts | `limits.run_timeout` bounds the whole run, and `limits.operation_timeout` bounds each external call. A timed-out run ends `partial` if any stage completed, otherwise `failed`. |
 | Cancellation | Cancelling the calling task records the run as `cancelled` and re-raises. |
-| Retries | External calls (RetrievalLoom, AGSkillManager, the model endpoint) retry transient failures with bounded exponential backoff. |
+| Retries | External calls (RetrievalLoom, AGSkillManager, the model endpoint) retry transient failures with bounded exponential backoff and random jitter, so many callers do not retry in lockstep. Permanent failures are not retried, and only operations that are safe to repeat are retried. |
 | Partial failure | A failed stage is recorded with its error type and later stages continue. The run ends `partial`. Stored experiences and knowledge are never rolled back because an external call failed. |
 | Audit | The start and finish of every run, with each stage's status, are audit events. A `learning.run_finished` event is emitted. |
 

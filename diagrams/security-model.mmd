@@ -1,0 +1,21 @@
+flowchart LR
+    subgraph host["Host application"]
+        authn["Authentication<br/>and identity"]
+        principal["Principal<br/>on every request"]
+        authn --> principal
+    end
+    principal --> op["Public operation<br/>read, write, learn, govern,<br/>promote, delete, maintain"]
+    op --> check["AccessCheck<br/>principal, scope, action, operation"]
+    check --> policy{"Access policy"}
+    policy -- "True" --> work["Operation runs<br/>inside the request scope"]
+    policy -- "False" --> deny["AccessDeniedError<br/>target existence not revealed"]
+    policy -- "error or non-boolean" --> deny
+    subgraph policies["Policies"]
+        direction TB
+        scoped["ScopedAccessPolicy<br/>explicit grants"]
+        denyall["DenyAllPolicy<br/>refuses everything"]
+        allow["AllowAllPolicy<br/>development only"]
+    end
+    policies -.-> policy
+    prod["Deployment.PRODUCTION"] -. "rejects AllowAll<br/>and in-memory storage" .-> allow
+    work --> runs["Learning runs<br/>stages re-checked with<br/>the caller's principal"]

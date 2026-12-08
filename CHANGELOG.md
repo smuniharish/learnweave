@@ -42,3 +42,66 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   derived-knowledge impact analysis.
 - Documentation, ten scenario examples and a container image for offline
   validation.
+- `Deployment.PRODUCTION`: refuses to start with `AllowAllPolicy` or in-memory
+  storage. `Deployment` is exported from `learnweave`.
+- `ScopedAccessPolicy` with `AccessGrant`, a deny-by-default policy for
+  multi-tenant use, and `DenyAllPolicy`.
+- Deterministic claim validation for model-worded claims: numbers (with
+  multiplicity), units, currencies, percentages, ranges, rates, labels such as
+  `p99`, dates, negation, bounds, hedges, certainty, causal wording and
+  conditions must be preserved.
+- `ModelProvenance` records the requested model, integration, generation time
+  and validation result (`ModelValidation`), and interpreted experiences keep it
+  even when no observation was extracted.
+- `DeletionImpact` reports `already_deleted`, `revised_patterns` and
+  `retired_patterns`; deleted experiences leave content-free
+  `DeletedExperience` tombstones.
+- `RetryPolicy.jitter` (default 0.2) randomizes retry delays.
+- AGSkillManager version check: only the supported major version (3.x) is
+  accepted.
+- Examples for software engineering, finance and risk, healthcare (synthetic
+  data), logistics, cybersecurity, education and physical engineering, so that
+  every documented domain has an executable, tested scenario.
+- `examples/dense_retrieval.py`: dense retrieval through a user-supplied
+  RetrievalLoom engine with a local bge-m3 ONNX embedding model. LearnWeave
+  itself still performs no retrieval.
+- `examples/local_model_pipeline.py`: dense retrieval, cross-encoder reranking
+  (bge-reranker-v2-m3) and NLI (UltraBERT-150M-nli) through RetrievalLoom
+  component contracts, with every model read from local disk.
+- `examples` dependency group (`torch`, `transformers`) for the PyTorch-based
+  example models. It is not installed by default or in continuous integration.
+
+### Changed
+
+- **Breaking:** the last `GovernanceConfig` policy must select every artifact
+  (no `knowledge_types`, no `namespaces`, `min_risk` `low`). Previously an
+  artifact no policy selected was governed by the last policy even when it was
+  written for other knowledge. Append a catch-all policy to custom
+  configurations.
+- Authorization fails closed: a policy that raises or returns anything other
+  than `True` denies the operation.
+- Learning-run stages are authorized with the principal that started the run,
+  including automatic skill promotion.
+- SQLite requires write-ahead logging, creates new database directories and
+  files readable only by their owner on POSIX systems, and reports driver
+  failures as `StorageError`. Both repositories raise `ClosedError` after
+  `close()` instead of reopening.
+- `LearnWeave.start()` and `close()` are serialized: concurrent starts
+  initialize once, a failed or cancelled start releases what it opened and can
+  be retried, and `close()` waits for an in-progress start.
+- Removed `TemporalService.deletion_impact`; deletion is handled entirely by
+  `experiences.delete`.
+
+### Fixed
+
+- Deleting experiences now recomputes derived patterns from the surviving
+  experiences, or retires them, in the same transaction. Retired patterns can no
+  longer be synthesized, and evidence from deleted experiences no longer counts
+  toward knowledge. Repeated and interrupted deletions are idempotent.
+- Model rewording could add numbers or causal claims that the set-based check
+  missed; the rejected wording now falls back to the deterministic claim with
+  the reason recorded.
+- A retried AGSkillManager registration whose reply was lost could register a
+  skill twice.
+- Threshold messages no longer round different values to the same text, as
+  in "evidence strength 0.50 is below 0.50".

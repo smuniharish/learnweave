@@ -408,12 +408,13 @@ def test_policy_selection_by_type_namespace_and_risk() -> None:
     )
     payments = GovernancePolicy(name="payments", namespaces=frozenset({"payments"}))
     critical = GovernancePolicy(name="critical", min_risk=RiskLevel.CRITICAL)
-    config = GovernanceConfig(policies=(declarative, payments, critical))
+    default = GovernancePolicy(name="default")
+    config = GovernanceConfig(policies=(declarative, payments, critical, default))
 
     assert config.policy_for(KnowledgeType.DECLARATIVE, "ops", RiskLevel.LOW) is declarative
     assert config.policy_for(KnowledgeType.TOOL, "payments", RiskLevel.LOW) is payments
     assert config.policy_for(KnowledgeType.TOOL, "ops", RiskLevel.CRITICAL) is critical
-    assert config.policy_for(KnowledgeType.TOOL, "ops", RiskLevel.HIGH) is critical
+    assert config.policy_for(KnowledgeType.TOOL, "ops", RiskLevel.HIGH) is default
 
 
 async def test_policy_routes_proposals_by_type_risk_and_volatility(

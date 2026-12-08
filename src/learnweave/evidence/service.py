@@ -16,6 +16,7 @@ from learnweave.evidence.models import (
     assess_evidence,
     claim_confidence,
 )
+from learnweave.experiences.models import deleted_experiences, withdrawn
 from learnweave.repositories.base import Store
 
 if TYPE_CHECKING:
@@ -67,12 +68,22 @@ class AssessEvidenceRequest(Request):
 
 
 class EvidenceReport(FrozenModel):
-    """Evidence about a subject with its assessment and claim confidence."""
+    """Evidence about a subject with its assessment and claim confidence.
+
+    Attributes:
+        subject_id: Assessed subject.
+        evidence: Evidence that counts towards the assessment.
+        assessment: Assessment of ``evidence``.
+        confidence: Claim confidence derived from ``evidence``.
+        withdrawn: Evidence recorded before an experience it refers to was
+            deleted; it is excluded from the assessment.
+    """
 
     subject_id: str
     evidence: tuple[Evidence, ...]
     assessment: EvidenceAssessment
     confidence: ClaimConfidence
+    withdrawn: tuple[str, ...] = ()
 
 
 type EvidenceListener = Callable[[Scope, tuple[str, ...], str | None], Awaitable[tuple[str, ...]]]
@@ -109,7 +120,9 @@ class EvidenceService:
         await self._runtime.authorize(
             request.principal, request.scope, Action.READ, "evidence.assess"
         )
-        evidence = await self.for_subject(request.scope, request.subject_id)
+        deleted = await deleted_experiences(self._runtime.store, request.scope)
+        found = await self.for_subject(request.scope, request.subject_id)
+        evidence = [e for e in found if not withdrawn(e.experience_refs, e.recorded_at, deleted)]
         half_life = self._runtime.config.temporal.profiles[request.volatility].half_life
         assessment = assess_evidence(evidence, now=self._runtime.clock(), half_life=half_life)
         return EvidenceReport(
@@ -117,6 +130,7 @@ class EvidenceService:
             evidence=tuple(evidence),
             assessment=assessment,
             confidence=claim_confidence(evidence, assessment),
+            withdrawn=tuple(e.id for e in found if e not in evidence),
         )
 
     async def for_subject(self, scope: Scope, subject_id: str) -> list[Evidence]:

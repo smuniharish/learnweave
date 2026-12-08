@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Annotated, ClassVar, Self, override
+from typing import TYPE_CHECKING, Annotated, ClassVar, Self, override
 
 from pydantic import AwareDatetime, Field, StringConstraints, model_validator
 
@@ -19,6 +19,13 @@ from learnweave.core.models import (
     Text,
 )
 from learnweave.repositories.base import IndexValues, Record, index_of
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+    from datetime import datetime
+
+    from learnweave.core.models import Scope
+    from learnweave.repositories.base import Store
 
 Category = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]{0,63}$", strict=True)]
 """An extensible lowercase category such as ``tool_usage``."""
@@ -304,6 +311,49 @@ class Outcome(Record):
         return index_of(experience=self.experience_id, supersedes=self.supersedes)
 
 
+class DeletedExperience(Record):
+    """Content-free tombstone of a deleted experience.
+
+    It keeps only what is needed to prove the deletion happened and to stop
+    evidence recorded before the deletion from still counting. The id is the
+    deleted experience id.
+
+    Attributes:
+        deleted_at: When the experience was deleted.
+        reason: Justification recorded with the deletion.
+        actor: Who requested it.
+        affected_patterns: Patterns re-evaluated because of the deletion.
+        affected_artifacts: Knowledge reassessed because of the deletion.
+        resolved: Whether downstream knowledge has been reassessed; an
+            unresolved tombstone is resumed by repeating the deletion.
+    """
+
+    KIND: ClassVar[str] = "deleted_experience"
+    deleted_at: AwareDatetime
+    reason: str
+    actor: str
+    affected_patterns: tuple[str, ...] = ()
+    affected_artifacts: tuple[str, ...] = ()
+    resolved: bool = False
+
+
+async def deleted_experiences(store: Store, scope: Scope) -> dict[str, datetime]:
+    """Return when each deleted experience of ``scope`` was last deleted."""
+    return {
+        tombstone.id: tombstone.deleted_at
+        for tombstone in await store.find(DeletedExperience, scope)
+    }
+
+
+def withdrawn(refs: Iterable[str], recorded_at: datetime, deleted: dict[str, datetime]) -> bool:
+    """Return whether something recorded at ``recorded_at`` relies on a since-deleted experience.
+
+    An experience re-ingested after its deletion is new data: only records made
+    before the deletion lose their source.
+    """
+    return any(ref in deleted and recorded_at <= deleted[ref] for ref in refs)
+
+
 class ExperienceView(FrozenModel):
     """An experience with its current observations and canonical outcome.
 
@@ -327,6 +377,7 @@ class ExperienceView(FrozenModel):
 
 __all__ = [
     "Category",
+    "DeletedExperience",
     "EvaluationMethod",
     "Experience",
     "ExperienceCategory",

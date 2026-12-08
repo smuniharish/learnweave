@@ -26,11 +26,13 @@ from learnweave.core.models import (
     Condition,
     ConditionOperator,
     ModelProvenance,
+    ModelValidation,
     Provenance,
     RiskLevel,
     Scope,
     SourceKind,
     Volatility,
+    compared,
     fingerprint,
     is_secret_key,
     new_id,
@@ -179,6 +181,16 @@ def test_model_provenance_requires_model_source_kind() -> None:
     assert Provenance(source_id="llm", source_kind=SourceKind.MODEL, model=step).model == step
     with pytest.raises(ValidationError, match="requires source_kind 'model'"):
         Provenance(source_id="agent", source_kind=SourceKind.AGENT, model=step)
+    extracted = Provenance(
+        source_id="agent",
+        source_kind=SourceKind.AGENT,
+        method=CollectionMethod.MODEL_EXTRACTION,
+        model=step,
+    )
+    assert extracted.model == step
+    rejected = step.evolve(validation=ModelValidation.REJECTED, validation_detail="changed facts")
+    with pytest.raises(ValidationError, match="rejected model output"):
+        Provenance(source_id="llm", source_kind=SourceKind.MODEL, model=rejected)
     with pytest.raises(ValidationError):
         Provenance(
             source_id="agent",
@@ -404,11 +416,18 @@ async def test_external_call_backoff_is_exponential_and_capped(
     async def operation() -> None:
         raise RuntimeError("down")
 
-    limits = OperationLimits(
-        retry=RetryPolicy(max_attempts=5, initial_delay=1.0, multiplier=3.0, max_delay=5.0)
-    )
+    policy = RetryPolicy(max_attempts=5, initial_delay=1.0, multiplier=3.0, max_delay=5.0)
     with pytest.raises(IntegrationError):
-        await ExternalCaller(limits).call("engine", operation)
+        await ExternalCaller(OperationLimits(retry=policy)).call("engine", operation)
+    assert all(
+        low <= delay <= high
+        for delay, low, high in zip(delays, [0.8, 2.4, 4.0, 4.0], [1.0, 3.0, 5.0, 5.0], strict=True)
+    )
+
+    delays.clear()
+    steady = policy.model_copy(update={"jitter": 0.0})
+    with pytest.raises(IntegrationError):
+        await ExternalCaller(OperationLimits(retry=steady)).call("engine", operation)
     assert delays == [1.0, 3.0, 5.0, 5.0]
 
 
@@ -549,11 +568,26 @@ def test_governance_policy_selection() -> None:
         name="procedural", knowledge_types=frozenset({KnowledgeType.PROCEDURAL})
     )
     ops = GovernancePolicy(name="ops", namespaces=frozenset({"ops"}))
-    config = GovernanceConfig(policies=(procedural, ops))
+    fallback = GovernancePolicy(name="fallback")
+    config = GovernanceConfig(policies=(procedural, ops, fallback))
     assert config.policy_for(KnowledgeType.PROCEDURAL, "x", RiskLevel.LOW) is procedural
     assert config.policy_for(KnowledgeType.DECLARATIVE, "ops", RiskLevel.LOW) is ops
-    # Nothing selects a declarative artifact outside "ops": the last policy applies.
-    assert config.policy_for(KnowledgeType.DECLARATIVE, "dev", RiskLevel.LOW) is ops
+    assert config.policy_for(KnowledgeType.DECLARATIVE, "dev", RiskLevel.LOW) is fallback
+
+
+@pytest.mark.parametrize(
+    "last",
+    [
+        GovernancePolicy(name="typed", knowledge_types=frozenset({KnowledgeType.PROCEDURAL})),
+        GovernancePolicy(name="ops", namespaces=frozenset({"ops"})),
+        GovernancePolicy(name="risky", min_risk=RiskLevel.MEDIUM),
+    ],
+)
+def test_the_last_governance_policy_must_select_everything(last: GovernancePolicy) -> None:
+    # Otherwise an artifact no policy selects would be governed by a policy
+    # written for something else.
+    with pytest.raises(ValidationError, match=f"last governance policy \\({last.name}\\)"):
+        GovernanceConfig(policies=(GovernancePolicy(name="first"), last))
 
 
 def test_model_config_from_process_environment(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -609,3 +643,21 @@ def test_generated_identifiers_sort_in_creation_order() -> None:
 
     assert ids == sorted(ids)
     assert len(set(ids)) == len(ids)
+
+
+@pytest.mark.parametrize(
+    ("value", "threshold", "percent", "expected"),
+    [
+        (0.8, 0.5, False, ("0.80", "0.50")),
+        (0.5, 0.5, False, ("0.50", "0.50")),
+        (0.497, 0.5, False, ("0.497", "0.500")),
+        (0.4999999999, 0.5, False, ("0.500000", "0.500000")),
+        (0.9, 0.8, True, ("90%", "80%")),
+        (0.796, 0.8, True, ("79.6%", "80.0%")),
+    ],
+)
+def test_threshold_messages_never_show_different_values_as_equal(
+    value: float, threshold: float, percent: bool, expected: tuple[str, str]
+) -> None:
+    # Rounding alone would report "0.50 is below 0.50"; precision grows instead, up to a cap.
+    assert compared(value, threshold, percent=percent) == expected

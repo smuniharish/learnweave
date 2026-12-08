@@ -10,6 +10,7 @@ from pydantic import AwareDatetime, Field, model_validator
 from learnweave.core.models import (
     FrozenModel,
     Identifier,
+    ModelProvenance,
     Provenance,
     Request,
     Scope,
@@ -206,18 +207,25 @@ class ExperienceInterpretation(FrozenModel):
         draft: Proposed experience, ready for review and ingestion.
         model_assisted: Whether a model produced the draft.
         fallback_reason: Why deterministic interpretation was used instead.
+        model: Model step that produced the draft; also recorded in
+            ``draft.provenance.model``.
+        rejected: Model step whose output failed validation, if any.
     """
 
     draft: ExperienceInput
     model_assisted: bool
     fallback_reason: str | None = None
+    model: ModelProvenance | None = None
+    rejected: ModelProvenance | None = None
 
 
 class DeleteExperiencesRequest(Request):
     """Delete experiences for retention or privacy reasons.
 
-    Observations and outcomes are deleted with them. Knowledge derived from
-    them is flagged for reassessment, never silently kept as-is.
+    Observations and outcomes are deleted with them. Patterns derived from
+    them are recomputed from the surviving experiences, or retired, in the
+    same transaction; knowledge derived from them is withdrawn for review.
+    Repeating a request is safe and completes any interrupted reassessment.
 
     Attributes:
         scope: Scope of the experiences.
@@ -231,12 +239,17 @@ class DeleteExperiencesRequest(Request):
 
 
 class DeletionImpact(FrozenModel):
-    """Result of a deletion and its effect on derived knowledge.
+    """Result of a deletion and its effect on derived patterns and knowledge.
 
     Attributes:
-        deleted: Experiences deleted.
-        not_found: Requested experiences that did not exist.
+        deleted: Experiences deleted by this request.
+        not_found: Requested experiences that never existed in the scope.
+        already_deleted: Requested experiences an earlier request deleted.
         affected_patterns: Patterns derived from deleted experiences.
+        revised_patterns: Patterns that received a new version computed from
+            the surviving experiences.
+        retired_patterns: Patterns retired because the surviving experiences
+            no longer support them.
         affected_artifacts: Knowledge flagged for reassessment.
     """
 
@@ -244,3 +257,6 @@ class DeletionImpact(FrozenModel):
     not_found: tuple[str, ...]
     affected_patterns: tuple[str, ...]
     affected_artifacts: tuple[str, ...]
+    already_deleted: tuple[str, ...] = ()
+    revised_patterns: tuple[str, ...] = ()
+    retired_patterns: tuple[str, ...] = ()

@@ -1,6 +1,6 @@
 # Examples
 
-The repository's `examples/` directory holds a quickstart and ten complete scenarios. Each
+The repository's `examples/` directory holds a quickstart and nineteen complete scenarios. Each
 script runs offline from a fixed clock with no network access and no
 credentials, prints what happens at every step, and is executed by the test
 suite so it stays correct.
@@ -13,6 +13,27 @@ uv run --extra skills python examples/http_503_recovery.py
 Only `http_503_recovery.py` needs the `skills` extra. The other scripts disable
 skill management, or only check skill eligibility, which needs no
 AGSkillManager.
+
+`dense_retrieval.py` also needs a local copy of the
+[BAAI/bge-m3](https://huggingface.co/BAAI/bge-m3) ONNX export in `models/bge-m3`,
+or in the directory named by `LEARNWEAVE_BGE_M3_DIR`. Nothing is downloaded,
+and the test suite skips the example when the model is absent.
+
+`local_model_pipeline.py` adds two more local models,
+[BAAI/bge-reranker-v2-m3](https://huggingface.co/BAAI/bge-reranker-v2-m3) in
+`models/bge-reranker-v2-m3` and UltraBERT-150M-nli in `models/UltraBERT-150M-nli`
+(or `LEARNWEAVE_RERANKER_DIR` and `LEARNWEAVE_NLI_DIR`). They run on PyTorch, so
+this example also needs the `examples` dependency group, which installs `torch`
+and `transformers`:
+
+```console
+uv sync --all-extras --group dev --group examples
+uv run python examples/local_model_pipeline.py
+```
+
+The group is not part of the default environment or of continuous
+integration; the test suite skips the example when the group or a model is
+missing.
 
 ## Scenarios
 
@@ -29,6 +50,15 @@ AGSkillManager.
 | `customer_support.py` | Support | Model-assisted interpretation of free text, validated against a schema and never ingested or activated on its own. Uses a scripted model, not a network call. |
 | `process_bottleneck.py` | Business process | Knowledge becomes due for review, then stale. It stays usable with warnings, consumers can require freshness, and new evidence renews it. |
 | `safety_incident.py` | Safety | A critical contradicting incident report suspends active knowledge immediately, and it cannot be reactivated while the contradiction stands. |
+| `defect_resolution.py` | Software engineering | A flaky-test fix is learned from CI defect resolutions. A mis-recorded outcome is corrected without altering the original, and retries are learned as a failing remedy. |
+| `fraud_investigation.py` | Finance and risk | Confirmed fraud on synthetic transactions becomes a high-risk control. Corroborating evidence and a human review are required, and consumers see the conditions it applies under. |
+| `clinical_handoff.py` | Healthcare | A handoff checklist learned from synthetic ward records, with no patient data, needs review and stays within one hospital's scope. |
+| `delivery_disruption.py` | Logistics | A route-rebalancing playbook becomes due for review. Its aged evidence blocks re-approval until a new audit is recorded. |
+| `incident_response.py` | Cybersecurity | A phishing playbook supported by analyst feedback is contradicted by a red-team finding, shown to consumers with a warning, and suspended. |
+| `learning_intervention.py` | Education | A tutoring approach learned from synthetic cohorts is measured in use against a baseline through usage records and effectiveness. |
+| `dense_retrieval.py` | Operations | A question that shares no words with the learned procedures finds nothing on the default lexical engine. With a RetrievalLoom engine that has a local bge-m3 embedding model, the matching procedure ranks first. |
+| `local_model_pipeline.py` | Operations | The same question through RetrievalLoom with bge-m3 dense retrieval, a bge-reranker-v2-m3 cross-encoder and UltraBERT NLI. Both later stages fail rather than degrade, and the example prints each model's scores and judgements. |
+| `design_validation.py` | Physical engineering | Fatigue tests and failure analysis show a larger fillet radius prevents cracking. Test-rig experiments lift the evidence so it can be approved. |
 
 ## How the scenarios map to the domains
 

@@ -5,6 +5,7 @@ from learnweave.core.models import (
     Condition,
     ConditionOperator,
     ModelProvenance,
+    ModelValidation,
     Provenance,
     RiskLevel,
     Scope,
@@ -13,16 +14,20 @@ from learnweave.core.models import (
 )
 from learnweave.core.runtime import (
     AccessCheck,
+    AccessGrant,
     AccessPolicy,
     Action,
     AllowAllPolicy,
     AuditEvent,
+    DenyAllPolicy,
     EventSink,
     LearnWeaveEvent,
+    ScopedAccessPolicy,
 )
 
 __all__ = [
     "AccessCheck",
+    "AccessGrant",
     "AccessPolicy",
     "Action",
     "AllowAllPolicy",
@@ -30,12 +35,15 @@ __all__ = [
     "CollectionMethod",
     "Condition",
     "ConditionOperator",
+    "DenyAllPolicy",
     "EventSink",
     "LearnWeaveEvent",
     "ModelProvenance",
+    "ModelValidation",
     "Provenance",
     "RiskLevel",
     "Scope",
+    "ScopedAccessPolicy",
     "SourceKind",
     "Volatility",
 ]

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Self
 
-from learnweave.config import LearnWeaveConfig
+from learnweave.config import Deployment, LearnWeaveConfig
 from learnweave.consumption.service import ConsumptionService
 from learnweave.core.models import utc_now
 from learnweave.core.resilience import ExternalCaller
@@ -18,7 +20,7 @@ from learnweave.governance.policy import Assessor
 from learnweave.governance.service import GovernanceService
 from learnweave.integrations.retrievalloom import RetrievalLoomIndex
 from learnweave.intelligence.detectors import DEFAULT_DETECTORS
-from learnweave.intelligence.service import PatternService
+from learnweave.intelligence.service import PatternService, PatternWriter
 from learnweave.knowledge.ledger import KnowledgeLedger
 from learnweave.knowledge.service import KnowledgeService
 from learnweave.learning.service import LearningService
@@ -38,6 +40,7 @@ from learnweave.repositories.base import Store
 from learnweave.repositories.memory import InMemoryRepository
 from learnweave.repositories.sqlite import SQLiteRepository
 from learnweave.skills.service import SkillService
+from learnweave.temporal.retention import RetentionService
 from learnweave.temporal.service import TemporalService
 
 if TYPE_CHECKING:
@@ -75,6 +78,7 @@ class Components:
             provider when ``config.model`` is set. Requires ``config.model``.
         clock: Returns the current aware time.
         access_policy: Decides whether a principal may perform an operation.
+            Defaults to `AllowAllPolicy`, which production deployments reject.
         event_sink: Receives domain events.
         detectors: Pattern detectors; names must be unique.
     """
@@ -103,7 +107,9 @@ class LearnWeave:
         components: Optional replacements for created components.
 
     Raises:
-        ConfigurationError: A model provider was supplied without ``config.model``.
+        ConfigurationError: A model provider was supplied without ``config.model``,
+            or a production deployment lacks durable storage or uses
+            `AllowAllPolicy`.
     """
 
     def __init__(
@@ -111,6 +117,8 @@ class LearnWeave:
     ) -> None:
         self.config = config or LearnWeaveConfig()
         parts = components or Components()
+        if self.config.deployment is Deployment.PRODUCTION:
+            _require_production_ready(self.config, parts)
         self._repository = parts.repository or (
             SQLiteRepository(self.config.storage.path)
             if self.config.storage.path
@@ -125,7 +133,7 @@ class LearnWeave:
             access_policy=parts.access_policy,
             event_sink=parts.event_sink,
         )
-        self._assistant = _assistant(self.config, parts.model_provider, caller)
+        self._assistant = _assistant(self.config, parts.model_provider, caller, parts.clock)
         ledger = KnowledgeLedger(runtime)
         assessor = Assessor(runtime)
         self._index = RetrievalLoomIndex(
@@ -133,7 +141,10 @@ class LearnWeave:
         )
 
         temporal = TemporalService(runtime, ledger, assessor)
-        experiences = ExperienceService(runtime, self._assistant, temporal.deletion_impact)
+        retention = RetentionService(
+            runtime, ledger, temporal, PatternWriter(runtime, parts.detectors)
+        )
+        experiences = ExperienceService(runtime, self._assistant, retention)
         patterns = PatternService(runtime, experiences, self._assistant, parts.detectors)
         evaluation = EvaluationService(runtime, ledger, temporal)
         self._skills = SkillService(
@@ -173,46 +184,59 @@ class LearnWeave:
         self.skills = SkillNamespace(self._skills)
         """Skill opportunities, proposals and AGSkillManager synchronization."""
         self._state = "new"
+        self._lifecycle = asyncio.Lock()
 
     async def start(self) -> None:
         """Initialize storage and the retrieval engine.
 
+        Safe to call concurrently and repeatedly: callers wait for one
+        initialization and observe the same result. When initialization fails,
+        everything opened so far is released and `start` may be retried.
+
         Raises:
             ClosedError: The instance was closed.
         """
-        if self._state == "closed":
-            raise ClosedError("this LearnWeave instance is closed")
-        if self._state == "started":
-            return
-        await self._repository.initialize()
-        try:
-            await self._index.start()
-        except BaseException:
-            await self._repository.close()
-            raise
-        self._state = "started"
+        async with self._lifecycle:
+            if self._state == "closed":
+                raise ClosedError("this LearnWeave instance is closed")
+            if self._state == "started":
+                return
+            try:
+                await self._repository.initialize()
+                await self._index.start()
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    await self._repository.close()
+                raise
+            self._state = "started"
 
     async def close(self) -> None:
-        """Release every owned resource; safe to call more than once."""
-        if self._state == "closed":
-            return
-        started = self._state == "started"
-        self._state = "closed"
-        steps: list[Callable[[], Awaitable[None]]] = [self._skills.close]
-        if started:
-            steps.append(self._index.close)
-        if self._assistant is not None:
-            steps.append(self._assistant.close)
-        if started:
-            steps.append(self._repository.close)
-        failure: BaseException | None = None
-        for step in steps:
-            try:
-                await step()
-            except BaseException as error:
-                failure = failure or error
-        if failure is not None:
-            raise failure
+        """Release every owned resource; safe to call more than once.
+
+        Waits for an in-progress `start`. Operations still running are not
+        cancelled; once storage is closed they fail with `ClosedError`, so
+        finish or cancel your own tasks before closing.
+        """
+        async with self._lifecycle:
+            if self._state == "closed":
+                return
+            started = self._state == "started"
+            self._state = "closed"
+            steps: list[Callable[[], Awaitable[None]]] = [self._skills.close]
+            if started:
+                steps.append(self._index.close)
+            if self._assistant is not None:
+                steps.append(self._assistant.close)
+            if started:
+                steps.append(self._repository.close)
+            failure: BaseException | None = None
+            for step in steps:
+                try:
+                    await step()
+                except BaseException as error:
+                    failure = failure or error
+            if failure is not None:
+                raise failure
 
     async def __aenter__(self) -> Self:
         await self.start()
@@ -227,8 +251,23 @@ class LearnWeave:
         await self.close()
 
 
+def _require_production_ready(config: LearnWeaveConfig, parts: Components) -> None:
+    problems: list[str] = []
+    if isinstance(parts.access_policy, AllowAllPolicy):
+        problems.append("an access policy that authorizes callers instead of AllowAllPolicy")
+    if (parts.repository is None and config.storage.path is None) or isinstance(
+        parts.repository, InMemoryRepository
+    ):
+        problems.append("durable storage: set storage.path or supply a durable repository")
+    if problems:
+        raise ConfigurationError("production deployments require " + " and ".join(problems))
+
+
 def _assistant(
-    config: LearnWeaveConfig, provider: ModelProvider | None, caller: ExternalCaller
+    config: LearnWeaveConfig,
+    provider: ModelProvider | None,
+    caller: ExternalCaller,
+    clock: Callable[[], datetime],
 ) -> ModelAssistant | None:
     if config.model is None:
         if provider is not None:
@@ -237,4 +276,6 @@ def _assistant(
     from learnweave.integrations.assistant import ModelAssistant
     from learnweave.integrations.llm import ChatCompletionsProvider
 
-    return ModelAssistant(provider or ChatCompletionsProvider(config.model), config.model, caller)
+    return ModelAssistant(
+        provider or ChatCompletionsProvider(config.model), config.model, caller, clock
+    )

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, override
 
-from learnweave.errors import ConflictError
+from learnweave.errors import ClosedError, ConflictError
 from learnweave.repositories.base import Delete, Insert, Repository, StoredRecord, digest_of
 
 if TYPE_CHECKING:
@@ -19,16 +19,31 @@ _Key = tuple[str, str, str]
 class InMemoryRepository(Repository):
     """Process-local repository with the same semantics as the SQLite repository.
 
-    State is lost when the process ends.
+    State is lost when the process ends. After `close`, operations raise
+    `ClosedError` until `initialize` is called again; the records are kept.
     """
 
     def __init__(self) -> None:
         self._records: dict[_Key, StoredRecord] = {}
         self._index: dict[_Key, IndexValues] = {}
         self._lock = asyncio.Lock()
+        self._closed = False
+
+    @override
+    async def initialize(self) -> None:
+        self._closed = False
+
+    @override
+    async def close(self) -> None:
+        self._closed = True
+
+    def _require_open(self) -> None:
+        if self._closed:
+            raise ClosedError("the in-memory repository is closed")
 
     @override
     async def get(self, kind: str, scope: str, record_id: str) -> StoredRecord | None:
+        self._require_open()
         return self._records.get((kind, scope, record_id))
 
     @override
@@ -41,6 +56,7 @@ class InMemoryRepository(Repository):
         value: str | None = None,
         limit: int | None = None,
     ) -> list[StoredRecord]:
+        self._require_open()
         matches = [
             record
             for key, record in self._records.items()
@@ -53,11 +69,13 @@ class InMemoryRepository(Repository):
 
     @override
     async def scopes(self, kind: str) -> list[str]:
+        self._require_open()
         return sorted({key[1] for key in self._records if key[0] == kind})
 
     @override
     async def commit(self, operations: Sequence[Operation]) -> None:
         async with self._lock:
+            self._require_open()
             records, index = dict(self._records), dict(self._index)
             for operation in operations:
                 key = (operation.kind, operation.scope, operation.id)

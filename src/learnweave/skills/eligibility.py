@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from learnweave.core.models import RiskLevel
+from learnweave.core.models import RiskLevel, compared
 from learnweave.knowledge.types import KnowledgeStatus, KnowledgeType
 from learnweave.skills.models import SkillEligibility
 
@@ -42,6 +42,7 @@ def assess_eligibility(
     effectiveness: Effectiveness,
 ) -> SkillEligibility:
     """Return whether one knowledge version qualifies for promotion to a skill."""
+    strength, strength_floor = compared(artifact.evidence.strength, config.min_evidence_strength)
     checks: list[tuple[bool, str, str]] = [
         (
             artifact.status is KnowledgeStatus.ACTIVE,
@@ -61,8 +62,8 @@ def assess_eligibility(
         ),
         (
             artifact.evidence.strength >= config.min_evidence_strength,
-            f"evidence strength {artifact.evidence.strength:.2f} meets {config.min_evidence_strength:.2f}",
-            f"evidence strength {artifact.evidence.strength:.2f} is below {config.min_evidence_strength:.2f}",
+            f"evidence strength {strength} meets {strength_floor}",
+            f"evidence strength {strength} is below {strength_floor}",
         ),
         (
             artifact.evidence.sample_size >= config.min_support
@@ -85,20 +86,22 @@ def assess_eligibility(
     ]
     rate = artifact.representation.get("success_rate")
     if isinstance(rate, int | float) and not isinstance(rate, bool):
+        shown, floor = compared(rate, config.min_success_rate, percent=True)
         checks.append(
             (
                 rate >= config.min_success_rate,
-                f"recorded success rate {rate:.0%} meets {config.min_success_rate:.0%}",
-                f"recorded success rate {rate:.0%} is below {config.min_success_rate:.0%}",
+                f"recorded success rate {shown} meets {floor}",
+                f"recorded success rate {shown} is below {floor}",
             )
         )
     if effectiveness.sufficient and effectiveness.applied_success_rate is not None:
         applied = effectiveness.applied_success_rate
+        shown, floor = compared(applied, config.min_success_rate, percent=True)
         checks.append(
             (
                 applied >= config.min_success_rate,
-                f"operational success rate {applied:.0%} meets {config.min_success_rate:.0%}",
-                f"operational success rate {applied:.0%} is below {config.min_success_rate:.0%}",
+                f"operational success rate {shown} meets {floor}",
+                f"operational success rate {shown} is below {floor}",
             )
         )
     satisfied = tuple(ok_text for ok, ok_text, _ in checks if ok)

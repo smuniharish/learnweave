@@ -83,6 +83,23 @@ def stable_id(prefix: str, *parts: object) -> str:
     return f"{prefix}_{fingerprint(list(parts))[:32]}"
 
 
+def compared(value: float, threshold: float, *, percent: bool = False) -> tuple[str, str]:
+    """Format a value and its threshold with enough decimals to tell them apart.
+
+    Two decimals (or whole percentages) are used unless rounding would make
+    different numbers look equal, as in "0.50 is below 0.50".
+    """
+    places = 0 if percent else 2
+    kind = "%" if percent else "f"
+    while (
+        places < 6
+        and value != threshold
+        and format(value, f".{places}{kind}") == format(threshold, f".{places}{kind}")
+    ):
+        places += 1
+    return format(value, f".{places}{kind}"), format(threshold, f".{places}{kind}")
+
+
 def is_secret_key(key: str) -> bool:
     """Return whether a mapping key looks like it names a credential."""
     return bool(_SECRET_KEY.search(key))
@@ -192,8 +209,17 @@ class CollectionMethod(StrEnum):
     DERIVATION = "derivation"
 
 
+class ModelValidation(StrEnum):
+    """Result of validating a model output locally."""
+
+    ACCEPTED = "accepted"
+    REJECTED = "rejected"
+
+
 class ModelProvenance(FrozenModel):
     """Identity of a model-assisted processing step.
+
+    Never holds credentials, request headers or prompt contents.
 
     Attributes:
         model: Model identifier reported by the provider.
@@ -201,6 +227,11 @@ class ModelProvenance(FrozenModel):
         template_version: Version of the prompt template used.
         output_schema: Name of the schema the output was validated against.
         input_refs: Identifiers of the records given to the model.
+        requested_model: Model identifier LearnWeave was configured to use.
+        integration: Provider-neutral name of the integration that served the request.
+        generated_at: When the output was received.
+        validation: Whether the output passed local validation.
+        validation_detail: Why the output was rejected.
     """
 
     model: Label
@@ -208,6 +239,11 @@ class ModelProvenance(FrozenModel):
     template_version: Label
     output_schema: Label
     input_refs: tuple[str, ...] = ()
+    requested_model: Label | None = None
+    integration: Label | None = None
+    generated_at: AwareDatetime | None = None
+    validation: ModelValidation = ModelValidation.ACCEPTED
+    validation_detail: Annotated[str, StringConstraints(max_length=2000)] | None = None
 
 
 class Provenance(FrozenModel):
@@ -220,7 +256,7 @@ class Provenance(FrozenModel):
         reference: Optional locator such as a run URL or ticket number.
         collected_at: When the producer captured the information.
         derived_from: Identifiers of records this one was derived from.
-        model: Model step details when a model assisted.
+        model: Model step details when a model produced or extracted the record.
     """
 
     source_id: Identifier
@@ -233,8 +269,16 @@ class Provenance(FrozenModel):
 
     @model_validator(mode="after")
     def _model_requires_model_kind(self) -> Self:
-        if self.model is not None and self.source_kind is not SourceKind.MODEL:
-            raise ValueError("model provenance requires source_kind 'model'")
+        if (
+            self.model is not None
+            and self.source_kind is not SourceKind.MODEL
+            and self.method is not CollectionMethod.MODEL_EXTRACTION
+        ):
+            raise ValueError(
+                "model provenance requires source_kind 'model' or method 'model_extraction'"
+            )
+        if self.model is not None and self.model.validation is ModelValidation.REJECTED:
+            raise ValueError("rejected model output cannot be the provenance of a record")
         return self
 
 

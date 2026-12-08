@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, override
 
 import pytest
@@ -15,6 +16,7 @@ from learnweave import (
     ConfigurationError,
     LearnWeave,
     LearnWeaveConfig,
+    StorageError,
 )
 from learnweave.consumption import ReconcileIndexRequest, RetrieveKnowledgeRequest
 from learnweave.core import AccessCheck, AccessPolicy, Action, EventSink, LearnWeaveEvent
@@ -80,6 +82,32 @@ class TrackedRepository(InMemoryRepository):
     @override
     async def close(self) -> None:
         self.closed += 1
+
+
+class GatedRepository(InMemoryRepository):
+    """Blocks initialization until released and can fail the first attempt."""
+
+    def __init__(self, *, fail_first: bool = False) -> None:
+        super().__init__()
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+        self.initialized = 0
+        self.closed = 0
+        self.fail_first = fail_first
+
+    @override
+    async def initialize(self) -> None:
+        self.entered.set()
+        await self.release.wait()
+        self.initialized += 1
+        if self.fail_first and self.initialized == 1:
+            raise StorageError("disk not ready")
+        await super().initialize()
+
+    @override
+    async def close(self) -> None:
+        self.closed += 1
+        await super().close()
 
 
 async def test_knowledge_namespace_reads_authoritative_state(lw: LearnWeave, clock: Clock) -> None:
@@ -273,3 +301,66 @@ async def test_model_configuration_selects_the_assistant(provider: ScriptedProvi
     assert isinstance(assistant._provider, ChatCompletionsProvider)
     await lw.close()
     assert LearnWeave()._assistant is None
+
+
+async def test_concurrent_starts_initialize_once() -> None:
+    repository = GatedRepository()
+    lw = LearnWeave(components=Components(repository=repository))
+    starts = [asyncio.create_task(lw.start()) for _ in range(5)]
+    await repository.entered.wait()
+    assert not any(task.done() for task in starts)
+    repository.release.set()
+    await asyncio.gather(*starts)
+
+    assert repository.initialized == 1
+    assert await lw.knowledge.list(ListKnowledgeRequest(scope=SCOPE)) == ()
+    await lw.close()
+
+
+async def test_failed_start_releases_resources_and_can_be_retried() -> None:
+    repository = GatedRepository(fail_first=True)
+    repository.release.set()
+    lw = LearnWeave(components=Components(repository=repository))
+
+    with pytest.raises(StorageError, match="disk not ready"):
+        await lw.start()
+    assert repository.closed == 1
+
+    await lw.start()
+    assert await lw.knowledge.list(ListKnowledgeRequest(scope=SCOPE)) == ()
+    await asyncio.gather(lw.close(), lw.close())
+    assert repository.closed == 2
+
+
+async def test_close_waits_for_a_start_in_progress() -> None:
+    repository = GatedRepository()
+    lw = LearnWeave(components=Components(repository=repository))
+    starting = asyncio.create_task(lw.start())
+    await repository.entered.wait()
+    closing = asyncio.create_task(lw.close())
+    await asyncio.sleep(0)
+    assert not closing.done()
+
+    repository.release.set()
+    await starting
+    await closing
+    assert repository.closed == 1
+    with pytest.raises(ClosedError):
+        await lw.knowledge.list(ListKnowledgeRequest(scope=SCOPE))
+    with pytest.raises(ClosedError):
+        await lw.start()
+
+
+async def test_cancelled_start_releases_resources() -> None:
+    repository = GatedRepository()
+    lw = LearnWeave(components=Components(repository=repository))
+    starting = asyncio.create_task(lw.start())
+    await repository.entered.wait()
+    starting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await starting
+    assert repository.closed == 1
+
+    repository.release.set()
+    async with lw:
+        assert repository.initialized == 1

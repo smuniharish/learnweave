@@ -40,8 +40,7 @@ from learnweave.intelligence.models import (
 from learnweave.repositories.base import Operation, Store
 
 if TYPE_CHECKING:
-    import builtins
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Sequence
 
     from learnweave.core.runtime import Runtime
     from learnweave.experiences.models import ExperienceView
@@ -169,46 +168,24 @@ class PatternExplanation(FrozenModel):
     fallback_reason: str | None = None
 
 
-class PatternService:
-    """Experience Intelligence domain."""
+class PatternWriter:
+    """Detects, analyses and versions patterns; shared by discovery and deletion.
 
-    def __init__(
-        self,
-        runtime: Runtime,
-        experiences: ExperienceService,
-        assistant: ModelAssistant | None,
-        detectors: Sequence[PatternDetector] = DEFAULT_DETECTORS,
-    ) -> None:
+    It only builds operations. Callers commit them, so a pattern change can
+    be atomic with the change that caused it.
+    """
+
+    def __init__(self, runtime: Runtime, detectors: Sequence[PatternDetector]) -> None:
         names = [detector.name for detector in detectors]
         if len(set(names)) != len(names):
             raise InvalidRequestError("pattern detector names must be unique")
         self._runtime = runtime
-        self._experiences = experiences
-        self._assistant = assistant
-        self._detectors = tuple(detectors)
+        self.detectors = tuple(detectors)
 
-    async def discover(self, request: DiscoverPatternsRequest) -> DiscoveryResult:
-        """Detect patterns, version changed ones and retire unsupported ones."""
-        await self._runtime.authorize(
-            request.principal, request.scope, Action.LEARN, "patterns.discover"
-        )
-        views = await self._experiences.load(
-            request.scope, since=request.since, until=request.until
-        )
-        full = request.since is None and request.until is None and request.retire_missing
-        return await self.analyse(
-            request.scope, views, retire_missing=full, actor=request.principal
-        )
-
-    async def analyse(
-        self,
-        scope: Scope,
-        views: Sequence[ExperienceView],
-        *,
-        retire_missing: bool,
-        actor: str | None,
-    ) -> DiscoveryResult:
-        """Run every detector over ``views`` and persist the resulting pattern versions."""
+    def detect(
+        self, scope: Scope, views: Sequence[ExperienceView]
+    ) -> tuple[dict[str, PatternDraft], dict[str, str]]:
+        """Run every detector; return drafts and detector names by pattern id."""
         runtime = self._runtime
         context = DetectionContext(
             views=views,
@@ -217,53 +194,14 @@ class PatternService:
         )
         drafts: dict[str, PatternDraft] = {}
         detected_by: dict[str, str] = {}
-        for detector in self._detectors:
+        for detector in self.detectors:
             for draft in detector.detect(context):
                 pattern_id = stable_id("pat", scope.key, detector.name, *draft.signature)
                 drafts[pattern_id] = draft
                 detected_by[pattern_id] = detector.name
-        existing = {pattern.id: pattern for pattern in await runtime.store.find(Pattern, scope)}
-        created, updated, unchanged, retired = [], [], [], []
-        operations: list[Operation] = []
-        for pattern_id, draft in sorted(drafts.items()):
-            current = existing.get(pattern_id)
-            digest = fingerprint(draft.model_dump(mode="json"))
-            if (
-                current is not None
-                and current.content_digest == digest
-                and current.status not in _TERMINAL
-            ):
-                unchanged.append(pattern_id)
-                continue
-            pattern = self._version(scope, pattern_id, draft, digest, current)
-            operations.extend(
-                self._write(pattern, current, actor, f"pattern.{pattern.status.value}")
-            )
-            (updated if current else created).append(pattern_id)
-        if retire_missing:
-            for pattern_id, current in sorted(existing.items()):
-                if pattern_id in drafts or current.status in _TERMINAL:
-                    continue
-                if current.detection.detector not in {d.name for d in self._detectors}:
-                    continue
-                pattern = current.evolve(
-                    version=current.version + 1,
-                    status=PatternStatus.RETIRED,
-                    status_reason="no longer supported by the current experiences",
-                    updated_at=runtime.clock(),
-                )
-                operations.extend(self._write(pattern, current, actor, "pattern.retired"))
-                retired.append(pattern_id)
-        await runtime.store.commit(operations)
-        return DiscoveryResult(
-            analysed_experiences=len(views),
-            created=tuple(created),
-            updated=tuple(updated),
-            unchanged=tuple(unchanged),
-            retired=tuple(retired),
-        )
+        return drafts, detected_by
 
-    def _version(
+    def version(
         self,
         scope: Scope,
         pattern_id: str,
@@ -271,6 +209,7 @@ class PatternService:
         digest: str,
         current: Pattern | None,
     ) -> Pattern:
+        """Return the next version of a pattern for ``draft``."""
         now = self._runtime.clock()
         status, reason = self._analyse(draft)
         version = 1 if current is None else current.version + 1
@@ -286,6 +225,15 @@ class PatternService:
             content_digest=digest,
             detected_at=now if current is None else current.detected_at,
             updated_at=now,
+        )
+
+    def ended(self, current: Pattern, status: PatternStatus, reason: str) -> Pattern:
+        """Return the retired or superseded next version of ``current``."""
+        return current.evolve(
+            version=current.version + 1,
+            status=status,
+            status_reason=reason,
+            updated_at=self._runtime.clock(),
         )
 
     def _analyse(self, draft: PatternDraft) -> tuple[PatternStatus, str]:
@@ -323,9 +271,10 @@ class PatternService:
             "meets support, independence and stability requirements",
         )
 
-    def _write(
+    def write(
         self, pattern: Pattern, current: Pattern | None, actor: str | None, action: str
-    ) -> builtins.list[Operation]:
+    ) -> list[Operation]:
+        """Return the operations that persist a new pattern version."""
         runtime = self._runtime
         operations: list[Operation] = [
             Store.put(pattern, expected_revision=0 if current is None else _revision_of(current)),
@@ -387,6 +336,132 @@ class PatternService:
             severity=pattern.risk,
             experience_refs=pattern.experience_ids,
             content_fingerprint=fingerprint([pattern.id, pattern.version]),
+        )
+
+    async def reevaluate(
+        self,
+        scope: Scope,
+        pattern_ids: Iterable[str],
+        survivors: Sequence[ExperienceView],
+        *,
+        actor: str,
+        reason: str,
+    ) -> tuple[list[Operation], tuple[str, ...], tuple[str, ...]]:
+        """Recompute patterns from surviving experiences after a deletion.
+
+        A pattern still detected in ``survivors`` receives a new version whose
+        support, confidence, stability and eligibility come only from them.
+        A pattern no longer detected, or whose detector is not configured, is
+        retired so it can never be synthesized again. No pattern is created.
+
+        Returns:
+            The operations to commit, revised pattern ids and retired pattern ids.
+        """
+        drafts, _ = self.detect(scope, survivors)
+        operations: list[Operation] = []
+        revised: list[str] = []
+        retired: list[str] = []
+        for pattern_id in sorted(set(pattern_ids)):
+            current = await self._runtime.store.get(Pattern, scope, pattern_id)
+            if current is None or current.status in _TERMINAL:
+                continue
+            draft = drafts.get(pattern_id)
+            if draft is None:
+                pattern = self.ended(
+                    current,
+                    PatternStatus.RETIRED,
+                    f"supporting experiences were deleted: {reason}",
+                )
+                operations.extend(self.write(pattern, current, actor, "pattern.retired"))
+                retired.append(pattern_id)
+                continue
+            # The current version referenced deleted experiences, so a surviving draft always differs.
+            digest = fingerprint(draft.model_dump(mode="json"))
+            pattern = self.version(scope, pattern_id, draft, digest, current)
+            operations.extend(self.write(pattern, current, actor, "pattern.reevaluated"))
+            revised.append(pattern_id)
+        return operations, tuple(revised), tuple(retired)
+
+
+class PatternService:
+    """Experience Intelligence domain."""
+
+    def __init__(
+        self,
+        runtime: Runtime,
+        experiences: ExperienceService,
+        assistant: ModelAssistant | None,
+        detectors: Sequence[PatternDetector] = DEFAULT_DETECTORS,
+    ) -> None:
+        self._runtime = runtime
+        self._experiences = experiences
+        self._assistant = assistant
+        self._writer = PatternWriter(runtime, detectors)
+
+    async def discover(self, request: DiscoverPatternsRequest) -> DiscoveryResult:
+        """Detect patterns, version changed ones and retire unsupported ones."""
+        await self._runtime.authorize(
+            request.principal, request.scope, Action.LEARN, "patterns.discover"
+        )
+        views = await self._experiences.load(
+            request.scope, since=request.since, until=request.until
+        )
+        full = request.since is None and request.until is None and request.retire_missing
+        return await self.analyse(
+            request.scope, views, retire_missing=full, actor=request.principal
+        )
+
+    async def analyse(
+        self,
+        scope: Scope,
+        views: Sequence[ExperienceView],
+        *,
+        retire_missing: bool,
+        actor: str | None,
+    ) -> DiscoveryResult:
+        """Run every detector over ``views`` and persist the resulting pattern versions."""
+        runtime = self._runtime
+        writer = self._writer
+        drafts, _ = writer.detect(scope, views)
+        existing = {pattern.id: pattern for pattern in await runtime.store.find(Pattern, scope)}
+        created, updated, unchanged, retired = [], [], [], []
+        operations: list[Operation] = []
+        for pattern_id, draft in sorted(drafts.items()):
+            current = existing.get(pattern_id)
+            digest = fingerprint(draft.model_dump(mode="json"))
+            if (
+                current is not None
+                and current.content_digest == digest
+                and current.status not in _TERMINAL
+            ):
+                unchanged.append(pattern_id)
+                continue
+            pattern = writer.version(scope, pattern_id, draft, digest, current)
+            operations.extend(
+                writer.write(pattern, current, actor, f"pattern.{pattern.status.value}")
+            )
+            (updated if current else created).append(pattern_id)
+        if retire_missing:
+            names = {detector.name for detector in writer.detectors}
+            for pattern_id, current in sorted(existing.items()):
+                if pattern_id in drafts or current.status in _TERMINAL:
+                    continue
+                if current.detection.detector not in names:
+                    continue
+                pattern = writer.ended(
+                    current,
+                    PatternStatus.RETIRED,
+                    "no longer supported by the current experiences",
+                )
+                operations.extend(writer.write(pattern, current, actor, "pattern.retired"))
+                retired.append(pattern_id)
+        await runtime.store.commit(operations)
+        return DiscoveryResult(
+            analysed_experiences=len(views),
+            created=tuple(created),
+            updated=tuple(updated),
+            unchanged=tuple(unchanged),
+            retired=tuple(retired),
         )
 
     async def get(self, request: GetPatternRequest) -> Pattern:
@@ -456,14 +531,9 @@ class PatternService:
         status = (
             PatternStatus.RETIRED if request.superseded_by is None else PatternStatus.SUPERSEDED
         )
-        pattern = current.evolve(
-            version=current.version + 1,
-            status=status,
-            status_reason=request.reason,
-            updated_at=self._runtime.clock(),
-        )
+        pattern = self._writer.ended(current, status, request.reason)
         await self._runtime.store.commit(
-            self._write(pattern, current, request.actor, f"pattern.{status.value}")
+            self._writer.write(pattern, current, request.actor, f"pattern.{status.value}")
         )
         return pattern
 
