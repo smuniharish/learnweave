@@ -15,6 +15,10 @@ each model produced.
 Needs the ``examples`` dependency group (``uv sync --group examples``) and the
 three models under ``models/`` (or ``LEARNWEAVE_BGE_M3_DIR``,
 ``LEARNWEAVE_RERANKER_DIR`` and ``LEARNWEAVE_NLI_DIR``). Nothing is downloaded.
+
+Illustrative only: the data is synthetic and the scenario demonstrates
+LearnWeave's behaviour; it is not operational, medical, financial or
+safety guidance.
 """
 
 from __future__ import annotations

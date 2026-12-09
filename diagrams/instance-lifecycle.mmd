@@ -1,0 +1,12 @@
+stateDiagram-v2
+    [*] --> NOT_STARTED
+    NOT_STARTED --> STARTING: start
+    STARTING --> STARTED: every resource opened
+    STARTING --> NOT_STARTED: failed or cancelled, all released
+    STARTING --> CLEANUP_PENDING: failed, and a release failed
+    CLEANUP_PENDING --> STARTING: start, after a failed start
+    STARTED --> CLOSING: close
+    CLEANUP_PENDING --> CLOSING: close retries the release
+    CLOSING --> CLOSED: every resource released
+    CLOSING --> CLEANUP_PENDING: a release failed
+    CLOSED --> [*]

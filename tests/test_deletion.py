@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, override
 
 import pytest
+from pydantic import ValidationError
 
 from learnweave.errors import InvalidRequestError, StorageError
 from learnweave.evidence import AssessEvidenceRequest
@@ -12,9 +14,11 @@ from learnweave.experiences import (
     CorrectExperienceRequest,
     DeletedExperience,
     DeleteExperiencesRequest,
+    DeletionReason,
     Experience,
     IngestExperiencesRequest,
 )
+from learnweave.experiences.models import deletion_actor
 from learnweave.intelligence import (
     Detection,
     DiscoverPatternsRequest,
@@ -75,7 +79,9 @@ async def procedure_pattern(lw: LearnWeave) -> Pattern:
     )
 
 
-async def delete(lw: LearnWeave, *ids: str, scope=SCOPE, reason: str = "erasure") -> DeletionImpact:
+async def delete(
+    lw: LearnWeave, *ids: str, scope=SCOPE, reason: str = "data_subject_request"
+) -> DeletionImpact:
     return await lw.experiences.delete(
         DeleteExperiencesRequest(scope=scope, experience_ids=frozenset(ids), reason=reason)
     )
@@ -112,7 +118,11 @@ async def test_deleting_one_source_recomputes_the_pattern_from_survivors(
     history = await lw.patterns.history(PatternHistoryRequest(scope=SCOPE, pattern_id=before.id))
     assert [p.version for p in history][-2:] == [before.version, after.version]
     (tombstone,) = await store.find(DeletedExperience, SCOPE)
-    assert (tombstone.id, tombstone.resolved, tombstone.reason) == (target, True, "erasure")
+    assert (tombstone.id, tombstone.resolved, tombstone.reason) == (
+        target,
+        True,
+        "data_subject_request",
+    )
     assert before.id in tombstone.affected_patterns
     assert "payments" not in str(tombstone.model_dump())
 
@@ -128,7 +138,7 @@ async def test_deleting_every_source_retires_the_pattern_and_blocks_synthesis(
     retired = (await patterns(lw))[pattern.id]
     assert pattern.id in impact.retired_patterns
     assert retired.status is PatternStatus.RETIRED
-    assert retired.status_reason == "supporting experiences were deleted: erasure"
+    assert retired.status_reason == "supporting experiences were deleted: data_subject_request"
     with pytest.raises(InvalidRequestError, match="not eligible"):
         await lw.learning.synthesize(
             SynthesizeKnowledgeRequest(scope=SCOPE, pattern_ids=frozenset({pattern.id}))
@@ -228,13 +238,13 @@ async def test_repeating_a_deletion_changes_nothing(
     await delete(lw, target)
     state = await patterns(lw)
 
-    again = await delete(lw, target, reason="again")
+    again = await delete(lw, target, reason="other")
 
     assert (again.deleted, again.not_found, again.already_deleted) == ((), (), (target,))
     assert (again.affected_patterns, again.affected_artifacts) == ((), ())
     assert await patterns(lw) == state
     (tombstone,) = await store.find(DeletedExperience, SCOPE)
-    assert tombstone.reason == "erasure"
+    assert tombstone.reason == "data_subject_request"
 
 
 async def test_deletion_in_another_scope_touches_nothing(lw: LearnWeave) -> None:
@@ -315,7 +325,7 @@ async def test_synthesis_skips_patterns_relying_on_deleted_experiences(
         id=pattern.experience_ids[0],
         scope=SCOPE,
         deleted_at=clock(),
-        reason="erasure",
+        reason="data_subject_request",
         actor="dpo",
     )
     await store.commit([Store.put(tombstone, expected_revision=0)])
@@ -351,10 +361,10 @@ async def test_reingested_experience_counts_again_and_can_be_deleted_again(
     assert not result.skipped
 
     clock.advance(minutes=5)
-    again = await delete(lw, target, reason="second request")
+    again = await delete(lw, target, reason="retention_expired")
     assert again.deleted == (target,)
     (tombstone,) = await store.find(DeletedExperience, SCOPE)
-    assert (tombstone.reason, tombstone.resolved) == ("second request", True)
+    assert (tombstone.reason, tombstone.resolved) == ("retention_expired", True)
     assert target not in (await procedure_pattern(lw)).experience_ids
 
 
@@ -394,3 +404,70 @@ async def test_retired_patterns_are_left_as_they_are(lw: LearnWeave) -> None:
     assert pattern.id in impact.affected_patterns
     assert pattern.id not in {*impact.revised_patterns, *impact.retired_patterns}
     assert (await patterns(lw))[pattern.id] == retired
+
+
+SENSITIVE = "Jane Roe, MRN 99812"
+REQUESTER = "jane.roe@example.com"
+
+
+async def test_deletion_records_keep_no_erased_content_or_personal_identifiers(
+    stored: tuple[LearnWeave, Store, InMemoryRepository], caplog: pytest.LogCaptureFixture
+) -> None:
+    lw, store, repository = stored
+    await pending_procedure(lw)
+    source = (await procedure_pattern(lw)).experience_ids[0]
+    personal = recovery(900).model_copy(
+        update={"description": f"Recovered for {SENSITIVE}", "external_id": "run-900"}
+    )
+    (ingested,) = (
+        await lw.experiences.ingest(IngestExperiencesRequest(scope=SCOPE, experiences=(personal,)))
+    ).items
+    assert SENSITIVE in repr(list(repository._records.values()))
+    caplog.set_level(logging.DEBUG)
+
+    impact = await lw.experiences.delete(
+        DeleteExperiencesRequest(
+            scope=SCOPE,
+            experience_ids=frozenset({source, ingested.experience_id}),
+            reason=DeletionReason.DATA_SUBJECT_REQUEST,
+            principal=REQUESTER,
+        )
+    )
+
+    assert set(impact.deleted) == {source, ingested.experience_id}
+    remaining = repr(list(repository._records.values()))
+    for secret in (SENSITIVE, REQUESTER, "Recovered for"):
+        assert secret not in remaining
+        assert secret not in caplog.text
+    tombstones = await store.find(DeletedExperience, SCOPE)
+    assert {t.reason for t in tombstones} == {DeletionReason.DATA_SUBJECT_REQUEST}
+    assert {t.actor for t in tombstones} == {deletion_actor(REQUESTER)}
+    assert deletion_actor(REQUESTER).startswith("pseudonym:")
+    assert set(DeletedExperience.model_fields) == {
+        "id",
+        "scope",
+        "deleted_at",
+        "reason",
+        "actor",
+        "affected_patterns",
+        "affected_artifacts",
+        "resolved",
+    }
+
+
+@pytest.mark.parametrize("reason", ["Jane Roe asked us to forget her diagnosis", "", "gdpr"])
+def test_deletion_requires_a_reason_code_not_free_text(reason: str) -> None:
+    with pytest.raises(ValidationError):
+        DeleteExperiencesRequest(scope=SCOPE, experience_ids=frozenset({"exp_1"}), reason=reason)
+
+
+@pytest.mark.parametrize(
+    ("principal", "actor"),
+    [(None, "learnweave"), ("dpo", "dpo"), ("svc:retention-job", "svc:retention-job")],
+)
+def test_pseudonymous_principals_are_kept_for_accountability(
+    principal: str | None, actor: str
+) -> None:
+    assert deletion_actor(principal) == actor
+    assert deletion_actor("a@b.example") == deletion_actor("a@b.example")
+    assert deletion_actor("a@b.example") != deletion_actor("c@b.example")

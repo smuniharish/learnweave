@@ -10,17 +10,33 @@ any other scope.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from enum import StrEnum
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal
 
 from pydantic import Field, JsonValue
 
 from learnweave.core.models import FrozenModel, Scope, fingerprint
+from learnweave.errors import ClosedError
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from types import TracebackType
 
 IndexValues = dict[str, tuple[str, ...]]
+
+
+class Durability(StrEnum):
+    """Whether a repository keeps committed records across process restarts.
+
+    Production deployments require `DURABLE`; `UNKNOWN` fails closed.
+    """
+
+    DURABLE = "durable"
+    """Committed batches survive a process or host restart."""
+    EPHEMERAL = "ephemeral"
+    """Records are lost when the process ends."""
+    UNKNOWN = "unknown"
+    """The repository has not declared its durability."""
 
 
 class StoredRecord(FrozenModel):
@@ -105,7 +121,17 @@ class Repository(ABC):
     * `initialize` and `close` are idempotent, and operations on a closed
       repository raise `ClosedError`;
     * storage failures raise `StorageError` rather than driver exceptions.
+
+    A repository declares whether it persists committed records through
+    `durability`. The default is `Durability.UNKNOWN`, which production
+    deployments reject, so a custom repository backed by durable storage must
+    override it explicitly.
     """
+
+    @property
+    def durability(self) -> Durability:
+        """Return whether committed records survive a process restart."""
+        return Durability.UNKNOWN
 
     async def __aenter__(self) -> Repository:
         await self.initialize()
@@ -174,10 +200,24 @@ class Record(FrozenModel):
 
 
 class Store:
-    """Typed access to a `Repository` for `Record` models."""
+    """Typed access to a `Repository` for `Record` models.
+
+    Once sealed, every read and commit raises `ClosedError`, so no operation
+    can reach storage while its owner is closing or after it closed.
+    """
 
     def __init__(self, repository: Repository) -> None:
         self.repository = repository
+        self._sealed = False
+
+    def seal(self) -> None:
+        """Reject every later read and commit."""
+        self._sealed = True
+
+    def require_open(self) -> None:
+        """Raise `ClosedError` if the store was sealed."""
+        if self._sealed:
+            raise ClosedError("this LearnWeave instance is closed")
 
     @staticmethod
     def _data(record: Record) -> dict[str, JsonValue]:
@@ -185,6 +225,7 @@ class Store:
 
     async def get[R: Record](self, model: type[R], scope: Scope, record_id: str) -> R | None:
         """Return one record or ``None``."""
+        self.require_open()
         stored = await self.repository.get(model.KIND, scope.key, record_id)
         return None if stored is None else model.model_validate(stored.data)
 
@@ -192,6 +233,7 @@ class Store:
         self, model: type[R], scope: Scope, record_id: str
     ) -> tuple[R, int] | None:
         """Return one record with its revision, or ``None``."""
+        self.require_open()
         stored = await self.repository.get(model.KIND, scope.key, record_id)
         if stored is None:
             return None
@@ -207,6 +249,7 @@ class Store:
         limit: int | None = None,
     ) -> list[R]:
         """Return records of ``model`` in ``scope``, optionally by index value."""
+        self.require_open()
         stored = await self.repository.find(
             model.KIND, scope.key, field=field, value=value, limit=limit
         )
@@ -242,6 +285,7 @@ class Store:
 
     async def commit(self, operations: Sequence[Operation]) -> None:
         """Apply ``operations`` atomically."""
+        self.require_open()
         if operations:
             await self.repository.commit(operations)
 

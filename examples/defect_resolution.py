@@ -6,6 +6,10 @@ and adding automatic retries. LearnWeave learns which remedy actually resolves
 the defect. One resolution was mis-recorded as a failure because an unrelated
 runner outage broke the verification build; it is corrected without altering
 the original record, and the correction is what learning uses.
+
+Illustrative only: the data is synthetic and the scenario demonstrates
+LearnWeave's behaviour; it is not operational, medical, financial or
+safety guidance.
 """
 
 from __future__ import annotations

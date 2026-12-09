@@ -40,8 +40,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   schema validation, prompt-injection fencing and deterministic fallback.
 - In-memory and SQLite repositories with schema migrations, retention and
   derived-knowledge impact analysis.
-- Documentation, ten scenario examples and a container image for offline
-  validation.
+- Documentation, illustrative example scenarios and a container image for
+  offline validation.
 - `Deployment.PRODUCTION`: refuses to start with `AllowAllPolicy` or in-memory
   storage. `Deployment` is exported from `learnweave`.
 - `ScopedAccessPolicy` with `AccessGrant`, a deny-by-default policy for
@@ -70,6 +70,21 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   component contracts, with every model read from local disk.
 - `examples` dependency group (`torch`, `transformers`) for the PyTorch-based
   example models. It is not installed by default or in continuous integration.
+- `LifecycleState` (exported from `learnweave`) and `LearnWeave.state` report
+  whether an instance is not started, starting, started, closing, waiting for a
+  cleanup retry, or closed.
+- `Durability` and `Repository.durability`: repositories declare whether they
+  keep records across restarts. `SQLiteRepository` is `DURABLE`,
+  `InMemoryRepository` is `EPHEMERAL`, and the default is `UNKNOWN`.
+- `DeletionReason` reason codes, `deletion_actor` and `SYSTEM_ACTOR` for
+  content-free deletion records.
+- Claim validation now covers scientific notation, number words (including
+  compound forms such as "one hundred and twenty-five"), unit prefixes and
+  names, percentage points, basis points, `ppm`/`ppb`, unknown units, written
+  precision, identifiers, version strings, names, comparisons, order,
+  direction, polarity, outcome, exclusivity, alternatives and vocabulary, and
+  rejects hidden or control characters.
+- Tests that every exported name resolves, is unique and is documented.
 
 ### Changed
 
@@ -80,15 +95,25 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   configurations.
 - Authorization fails closed: a policy that raises or returns anything other
   than `True` denies the operation.
+- **Breaking:** `DeleteExperiencesRequest.reason` is a `DeletionReason` code
+  instead of free text, and deletion records keep the actor as given only when
+  it is not an e-mail address, which is stored as a pseudonym. Free-text
+  justifications tended to repeat the content being erased.
+- **Breaking:** `Deployment.PRODUCTION` requires a repository whose
+  `durability` is `Durability.DURABLE`. Custom repositories must declare it;
+  previously any custom repository was accepted.
 - Learning-run stages are authorized with the principal that started the run,
   including automatic skill promotion.
-- SQLite requires write-ahead logging, creates new database directories and
-  files readable only by their owner on POSIX systems, and reports driver
-  failures as `StorageError`. Both repositories raise `ClosedError` after
-  `close()` instead of reopening.
-- `LearnWeave.start()` and `close()` are serialized: concurrent starts
-  initialize once, a failed or cancelled start releases what it opened and can
-  be retried, and `close()` waits for an in-progress start.
+- SQLite requires write-ahead logging with `synchronous=FULL`, creates new
+  database directories and files readable only by their owner on POSIX
+  systems, and reports driver failures as `StorageError`. Both repositories
+  raise `ClosedError` after `close()` instead of reopening.
+- `LearnWeave.start()` and `close()` track each owned resource. Concurrent
+  starts initialize once; a failed or cancelled start releases what it opened
+  and can be retried; `close()` waits for an in-progress start, attempts every
+  release even when one fails, is never interrupted midway by cancellation, and
+  retries only the failed releases when called again. A closed instance
+  rejects new operations.
 - Removed `TemporalService.deletion_impact`; deletion is handled entirely by
   `experiences.delete`.
 
@@ -105,3 +130,20 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   skill twice.
 - Threshold messages no longer round different values to the same text, as
   in "evidence strength 0.50 is below 0.50".
+- `close()` marked the instance closed before every resource was released, so
+  a failed release was never retried; it is now retried by the next `close()`.
+- Deletion tombstones and audit events copied the free-text reason and the
+  requesting principal, which could retain erased personal data.
+- Production mode accepted custom repositories without knowing whether they
+  were durable.
+- Claim validation missed changed units and scale prefixes (`ppm` and `ppb`,
+  `MHz` and `GHz`), percentage points, number words, substituted names and
+  version identifiers, reversed comparisons and weakened conditions.
+- A rejected model wording was logged with the problem text, which repeated
+  words of the claim; logs now name only the kinds of problem, and the
+  recorded reason is redacted.
+- Two processes opening a new SQLite database at once could apply a migration
+  twice, and a failed SQLite close could not be retried.
+- The AGSkillManager gateway could start after `close()`, leaked its temporary
+  directory when start failed, and could not retry a failed close.
+- An owned RetrievalLoom engine could not be restarted after a failed start.

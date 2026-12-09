@@ -11,7 +11,14 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, override
 
 from learnweave.errors import ClosedError, ConflictError, StorageError
-from learnweave.repositories.base import Delete, Insert, Repository, StoredRecord, digest_of
+from learnweave.repositories.base import (
+    Delete,
+    Durability,
+    Insert,
+    Repository,
+    StoredRecord,
+    digest_of,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -56,8 +63,8 @@ class _ConflictError(Exception):
 class SQLiteRepository(Repository):
     """Repository persisted in one SQLite database file.
 
-    Uses write-ahead logging, foreign keys and ``BEGIN IMMEDIATE``
-    transactions; every `commit` batch is one transaction. Calls run in a
+    Uses write-ahead logging with ``synchronous=FULL``, foreign keys and
+    ``BEGIN IMMEDIATE`` transactions; every `commit` batch is one transaction. Calls run in a
     worker thread and are serialized, which keeps the event loop responsive;
     a call whose caller is cancelled still finishes, or rolls back, before
     the next call starts. Schema changes are applied by numbered migrations
@@ -76,6 +83,11 @@ class SQLiteRepository(Repository):
         self._connection: sqlite3.Connection | None = None
         self._lock = asyncio.Lock()
         self._mutex = threading.Lock()
+
+    @property
+    @override
+    def durability(self) -> Durability:
+        return Durability.DURABLE
 
     @override
     async def initialize(self) -> None:
@@ -101,21 +113,24 @@ class SQLiteRepository(Repository):
             (mode,) = connection.execute("PRAGMA journal_mode=WAL").fetchone()
             if str(mode).lower() != "wal":
                 raise StorageError(f"SQLite could not enable write-ahead logging (mode {mode})")
+            connection.execute("PRAGMA synchronous=FULL")
             connection.execute("PRAGMA foreign_keys=ON")
             connection.execute("PRAGMA busy_timeout=5000")
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS schema_migrations "
                 "(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)"
             )
-            applied = {
-                row[0] for row in connection.execute("SELECT version FROM schema_migrations")
-            }
+            applied = _applied(connection)
             if applied and max(applied) > SCHEMA_VERSION:
                 raise StorageError("the database was written by a newer LearnWeave release")
             for version, script in _MIGRATIONS:
                 if version in applied:
                     continue
                 connection.execute("BEGIN IMMEDIATE")
+                if version in _applied(connection):
+                    # Another process applied it after the check above.
+                    connection.execute("COMMIT")
+                    continue
                 for statement in filter(str.strip, script.split(";")):
                     connection.execute(statement)
                 connection.execute(
@@ -135,9 +150,9 @@ class SQLiteRepository(Repository):
 
     def _close(self) -> None:
         with self._mutex:
-            connection, self._connection = self._connection, None
-            if connection is not None:
-                connection.close()
+            if self._connection is not None:
+                self._connection.close()
+                self._connection = None
 
     async def _run[T](self, work: Callable[[sqlite3.Connection], T]) -> T:
         if self._connection is None:
@@ -225,6 +240,10 @@ class SQLiteRepository(Repository):
             await self._run(work)
         except _ConflictError as conflict:
             raise ConflictError(str(conflict)) from None
+
+
+def _applied(connection: sqlite3.Connection) -> set[int]:
+    return {row[0] for row in connection.execute("SELECT version FROM schema_migrations")}
 
 
 def _create_private(path: Path) -> None:

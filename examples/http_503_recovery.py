@@ -2,6 +2,10 @@
 
 Uses the real AGSkillManager (``skills`` extra) with its skill storage in a
 temporary directory.
+
+Illustrative only: the data is synthetic and the scenario demonstrates
+LearnWeave's behaviour; it is not operational, medical, financial or
+safety guidance.
 """
 
 from __future__ import annotations

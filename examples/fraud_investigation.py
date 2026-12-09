@@ -7,6 +7,10 @@ same conditions. Confirmed fraud is configured as a critical category, so the
 first cases already produce a risk-control constraint. Because the control is
 high risk, it needs independent corroborating evidence and a human review
 before it becomes active, and consumers see the conditions it applies under.
+
+Illustrative only: the data is synthetic and the scenario demonstrates
+LearnWeave's behaviour; it is not operational, medical, financial or
+safety guidance.
 """
 
 from __future__ import annotations

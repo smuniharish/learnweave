@@ -3,6 +3,10 @@
 Agents call two geocoding tools. Calls to ``geocoder-a`` fail far more often,
 so LearnWeave learns a tool-reliability warning. Agents can retrieve it before
 choosing a tool, but a warning has no reusable procedure, so it is not a skill.
+
+Illustrative only: the data is synthetic and the scenario demonstrates
+LearnWeave's behaviour; it is not operational, medical, financial or
+safety guidance.
 """
 
 from __future__ import annotations

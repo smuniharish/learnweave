@@ -3,7 +3,12 @@
 The repository's `examples/` directory holds a quickstart and nineteen complete scenarios. Each
 script runs offline from a fixed clock with no network access and no
 credentials, prints what happens at every step, and is executed by the test
-suite so it stays correct.
+suite so it stays correct. All of them run on the same LearnWeave core; the
+domains differ only in their data and configuration.
+
+!!! note "Illustrative only"
+    The examples use synthetic data. They demonstrate LearnWeave's behaviour
+    and are not operational, medical, financial or safety guidance.
 
 ```console
 uv run python examples/quickstart.py
@@ -48,7 +53,7 @@ missing.
 | `sensor_anomaly.py` | Manufacturing | One critical reading is meaningful from a single occurrence, but still needs corroboration and human review. |
 | `supplier_performance.py` | Supply chain | A performance pattern is later contradicted by an audit. The contradiction is kept, lowers evidence strength, and is shown to consumers. |
 | `customer_support.py` | Support | Model-assisted interpretation of free text, validated against a schema and never ingested or activated on its own. Uses a scripted model, not a network call. |
-| `process_bottleneck.py` | Business process | Knowledge becomes due for review, then stale. It stays usable with warnings, consumers can require freshness, and new evidence renews it. |
+| `process_bottleneck.py` | Business operations | Knowledge becomes due for review, then stale. It stays usable with warnings, consumers can require freshness, and new evidence renews it. |
 | `safety_incident.py` | Safety | A critical contradicting incident report suspends active knowledge immediately, and it cannot be reactivated while the contradiction stands. |
 | `defect_resolution.py` | Software engineering | A flaky-test fix is learned from CI defect resolutions. A mis-recorded outcome is corrected without altering the original, and retries are learned as a failing remedy. |
 | `fraud_investigation.py` | Finance and risk | Confirmed fraud on synthetic transactions becomes a high-risk control. Corroborating evidence and a human review are required, and consumers see the conditions it applies under. |

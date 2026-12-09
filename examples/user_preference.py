@@ -3,6 +3,10 @@
 Repeated feedback from one customer becomes preference knowledge that agents
 can retrieve for that customer. Preferences describe what someone wants, not
 how to do something, so skill eligibility reports why it is not a skill.
+
+Illustrative only: the data is synthetic and the scenario demonstrates
+LearnWeave's behaviour; it is not operational, medical, financial or
+safety guidance.
 """
 
 from __future__ import annotations

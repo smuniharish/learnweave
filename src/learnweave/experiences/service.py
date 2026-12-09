@@ -18,6 +18,7 @@ from learnweave.experiences.models import (
     Outcome,
     OutcomeInput,
     VerificationStatus,
+    deletion_actor,
 )
 from learnweave.experiences.requests import (
     CorrectExperienceRequest,
@@ -482,7 +483,8 @@ class ExperienceService:
         runtime = self._runtime
         scope = request.scope
         await runtime.authorize(request.principal, scope, Action.DELETE, "experiences.delete")
-        actor = request.principal or "learnweave"
+        actor = deletion_actor(request.principal)
+        reason = request.reason.value
         deleted: list[str] = []
         missing: list[str] = []
         already: list[str] = []
@@ -518,7 +520,7 @@ class ExperienceService:
                     subject_id=experience_id,
                     action="experience.deleted",
                     actor=actor,
-                    reason=request.reason,
+                    reason=reason,
                 )
             )
         revised: tuple[str, ...] = ()
@@ -531,9 +533,7 @@ class ExperienceService:
                 if view.experience.id not in gone
                 and (view.corrected_by is None or view.corrected_by in gone)
             ]
-            plan = await self._impact.plan(
-                scope, gone, survivors, actor=actor, reason=request.reason
-            )
+            plan = await self._impact.plan(scope, gone, survivors, actor=actor, reason=reason)
             operations.extend(plan.operations)
             revised, retired = plan.revised, plan.retired
             now = runtime.clock()
@@ -553,7 +553,7 @@ class ExperienceService:
         artifacts = sorted(
             {ref for tombstone, _ in pending for ref in tombstone.affected_artifacts}
         )
-        await self._impact.reassess(scope, artifacts, request.reason)
+        await self._impact.reassess(scope, artifacts, reason)
         await self._store.commit(
             [
                 Store.put(tombstone.evolve(resolved=True), expected_revision=revision)

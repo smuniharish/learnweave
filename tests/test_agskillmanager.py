@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import tempfile
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from skill_manager import (
@@ -15,7 +17,7 @@ from skill_manager import (
     SkillQuery,
 )
 
-from learnweave import LearnWeaveConfig
+from learnweave import Components, LearnWeave, LearnWeaveConfig
 from learnweave.config import OperationLimits, RetryPolicy, SkillsConfig
 from learnweave.core.resilience import ExternalCaller
 from learnweave.errors import OptionalDependencyError, SkillIntegrationError
@@ -37,9 +39,6 @@ from learnweave.skills import (
 from tests.support import SCOPE, active_procedure
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
-    from learnweave import LearnWeave
     from learnweave.skills import PromotionResult, SkillPromotionProposal
     from tests.conftest import Factory
     from tests.support import Clock
@@ -205,6 +204,53 @@ async def test_foreign_manager_failures_are_retryable_and_sanitized(
     assert str(raised.value).startswith("agskillmanager: ")
     assert SECRET not in str(raised.value)
     await gateway.close()
+
+
+async def test_a_failed_close_keeps_the_manager_so_close_can_retry(
+    caller: ExternalCaller, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gateway = AGSkillManagerGateway(caller)
+    await gateway.start()
+    manager, temporary = gateway._manager, gateway._temporary
+    assert manager is not None
+    assert temporary is not None
+    aclose = manager.aclose
+    failures = [RuntimeError(SECRET)]
+
+    async def flaky() -> None:
+        if failures:
+            raise failures.pop()
+        await aclose()
+
+    monkeypatch.setattr(manager, "aclose", flaky)
+    with pytest.raises(SkillIntegrationError):
+        await gateway.close()
+    assert (gateway._manager, gateway._temporary) == (manager, temporary)
+
+    await gateway.close()
+    assert gateway._manager is None
+    assert not temporary.exists()
+
+
+async def test_a_failed_open_leaves_no_temporary_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    created: list[Path] = []
+    mkdtemp = tempfile.mkdtemp
+
+    def recording(*args: Any, **kwargs: Any) -> str:
+        path = mkdtemp(*args, **kwargs)
+        created.append(Path(path))
+        return path
+
+    async def broken(self: SkillManager) -> SkillManager:
+        raise RuntimeError(SECRET)
+
+    monkeypatch.setattr(tempfile, "mkdtemp", recording)
+    monkeypatch.setattr(SkillManager, "__aenter__", broken)
+    async with LearnWeave(components=Components()) as lw:
+        with pytest.raises(SkillIntegrationError):
+            await lw._skills._gateway()
+    assert len(created) == 1
+    assert not created[0].exists()
 
 
 async def test_owned_manager_without_directory_uses_a_private_temporary_store(

@@ -8,6 +8,7 @@ operation. Lifecycle facts are recorded only after the gateway confirmed them.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib.util
 import logging
 import re
@@ -28,6 +29,7 @@ from learnweave.core.models import (
 )
 from learnweave.core.runtime import Action
 from learnweave.errors import (
+    ClosedError,
     GovernanceError,
     IntegrationError,
     InvalidRequestError,
@@ -268,6 +270,7 @@ class SkillService:
         self._supplied = gateway
         self._manager = manager
         self._gateway_instance: SkillGateway | None = None
+        self._closed = False
         self._lock = asyncio.Lock()
 
     @property
@@ -277,6 +280,7 @@ class SkillService:
     async def status(self, request: SkillCapabilityStatusRequest) -> SkillCapabilityStatus:
         """Report the capability state without importing AGSkillManager."""
         del request
+        self._runtime.store.require_open()
         config = self._config
         available = config.enabled and (
             self._supplied is not None or importlib.util.find_spec("skill_manager") is not None
@@ -289,10 +293,17 @@ class SkillService:
         )
 
     async def close(self) -> None:
-        """Close a gateway this service started."""
-        gateway, self._gateway_instance = self._gateway_instance, None
-        if gateway is not None:
-            await gateway.close()
+        """Close the gateway this service started; no gateway starts afterwards.
+
+        A gateway whose close fails stays registered, so calling `close`
+        again retries it.
+        """
+        async with self._lock:
+            self._closed = True
+            gateway = self._gateway_instance
+            if gateway is not None:
+                await gateway.close()
+                self._gateway_instance = None
 
     async def eligibility(self, request: SkillEligibilityRequest) -> SkillEligibility:
         """Assess whether the current version of knowledge qualifies for promotion."""
@@ -649,6 +660,8 @@ class SkillService:
 
     async def _gateway(self) -> SkillGateway:
         async with self._lock:
+            if self._closed:
+                raise ClosedError("this LearnWeave instance is closed")
             if self._gateway_instance is not None:
                 return self._gateway_instance
             gateway = self._supplied
@@ -662,7 +675,13 @@ class SkillService:
                     manager=self._manager,
                     directory=self._config.skills_directory,
                 )
-            await gateway.start()
+            try:
+                await gateway.start()
+            except BaseException:
+                # Release whatever a failed start acquired, such as a temporary directory.
+                with contextlib.suppress(Exception):
+                    await gateway.close()
+                raise
             self._gateway_instance = gateway
             return gateway
 

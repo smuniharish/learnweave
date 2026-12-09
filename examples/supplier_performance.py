@@ -4,6 +4,10 @@ Receiving docks record supplier lead times. LearnWeave learns that one
 supplier is consistently slower. A later audit contradicts the claim: the
 contradiction is retained next to the supporting evidence, lowers the
 evidence strength and is surfaced to consumers instead of being discarded.
+
+Illustrative only: the data is synthetic and the scenario demonstrates
+LearnWeave's behaviour; it is not operational, medical, financial or
+safety guidance.
 """
 
 from __future__ import annotations

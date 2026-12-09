@@ -171,7 +171,9 @@ def test_request_validation() -> None:
     with pytest.raises(ValidationError):
         IngestExperiencesRequest(scope=SCOPE, experiences=())
     with pytest.raises(ValidationError):
-        DeleteExperiencesRequest(scope=SCOPE, experience_ids=frozenset(), reason="gdpr")
+        DeleteExperiencesRequest(
+            scope=SCOPE, experience_ids=frozenset(), reason="data_subject_request"
+        )
 
 
 # --- ingestion ----------------------------------------------------------------------------
@@ -654,7 +656,9 @@ async def test_delete_removes_dependents_and_reports_missing(
     )
     impact = await lw.experiences.delete(
         DeleteExperiencesRequest(
-            scope=SCOPE, experience_ids=frozenset({doomed, "exp_missing"}), reason="gdpr request"
+            scope=SCOPE,
+            experience_ids=frozenset({doomed, "exp_missing"}),
+            reason="data_subject_request",
         )
     )
     assert (impact.deleted, impact.not_found) == ((doomed,), ("exp_missing",))
@@ -668,13 +672,13 @@ async def test_delete_removes_dependents_and_reports_missing(
     assert (audit.action, audit.actor, audit.reason) == (
         "experience.deleted",
         "learnweave",
-        "gdpr request",
+        "data_subject_request",
     )
     assert "doomed" not in str(audit.model_dump())
 
     nothing = await lw.experiences.delete(
         DeleteExperiencesRequest(
-            scope=SCOPE, experience_ids=frozenset({doomed}), reason="again", principal="dpo"
+            scope=SCOPE, experience_ids=frozenset({doomed}), reason="other", principal="dpo"
         )
     )
     assert (nothing.deleted, nothing.not_found, nothing.already_deleted) == ((), (), (doomed,))
@@ -688,7 +692,7 @@ async def test_delete_flags_derived_knowledge(stored: tuple[LearnWeave, Store]) 
     targets = frozenset(v.experience.id for v in views if v.experience.steps == GOOD_STEPS)
     impact = await lw.experiences.delete(
         DeleteExperiencesRequest(
-            scope=SCOPE, experience_ids=targets, reason="retention", principal="dpo"
+            scope=SCOPE, experience_ids=targets, reason="retention_expired", principal="dpo"
         )
     )
     assert set(impact.deleted) == targets

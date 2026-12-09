@@ -3,6 +3,10 @@
 A failover runbook validated by recovery drills depends on PostgreSQL 15.
 When the environment reports PostgreSQL 16, change-based reassessment
 withdraws it from use until a person re-reviews it. Every version is kept.
+
+Illustrative only: the data is synthetic and the scenario demonstrates
+LearnWeave's behaviour; it is not operational, medical, financial or
+safety guidance.
 """
 
 from __future__ import annotations

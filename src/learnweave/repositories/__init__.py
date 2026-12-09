@@ -2,6 +2,7 @@
 
 from learnweave.repositories.base import (
     Delete,
+    Durability,
     Insert,
     Put,
     Repository,
@@ -16,6 +17,7 @@ from learnweave.repositories.sqlite import (
 
 __all__ = [
     "Delete",
+    "Durability",
     "InMemoryRepository",
     "Insert",
     "Put",

@@ -50,8 +50,9 @@ deployments refuse it.
 ### Production configuration
 
 Set `deployment=Deployment.PRODUCTION`. LearnWeave then refuses to start with
-`AllowAllPolicy` or with in-memory storage, so a missing setting fails loudly
-instead of silently running without protection:
+`AllowAllPolicy` or with a repository that does not declare
+`Durability.DURABLE` (such as in-memory storage), so a missing setting fails
+loudly instead of silently running without protection:
 
 ```python
 from pathlib import Path

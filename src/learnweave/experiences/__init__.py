@@ -1,7 +1,9 @@
 """Experience Management: experiences, observations and outcomes."""
 
 from learnweave.experiences.models import (
+    SYSTEM_ACTOR,
     DeletedExperience,
+    DeletionReason,
     EvaluationMethod,
     Experience,
     ExperienceCategory,
@@ -17,6 +19,7 @@ from learnweave.experiences.models import (
     OutcomeInput,
     OutcomeStatus,
     VerificationStatus,
+    deletion_actor,
 )
 from learnweave.experiences.requests import (
     CorrectExperienceRequest,
@@ -36,10 +39,12 @@ from learnweave.experiences.requests import (
 )
 
 __all__ = [
+    "SYSTEM_ACTOR",
     "CorrectExperienceRequest",
     "DeleteExperiencesRequest",
     "DeletedExperience",
     "DeletionImpact",
+    "DeletionReason",
     "EvaluationMethod",
     "Experience",
     "ExperienceCategory",
@@ -66,4 +71,5 @@ __all__ = [
     "RecordOutcomeRequest",
     "VerificationStatus",
     "VerifyObservationRequest",
+    "deletion_actor",
 ]

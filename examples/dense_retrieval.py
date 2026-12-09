@@ -12,6 +12,10 @@ RetrievalLoom's ``EmbeddingModelABC`` contract with the ONNX export of
 BAAI/bge-m3, using ``onnxruntime`` and ``tokenizers`` (already installed with
 RetrievalLoom). Nothing is downloaded: the model is read from ``models/bge-m3``
 or from the directory in ``LEARNWEAVE_BGE_M3_DIR``.
+
+Illustrative only: the data is synthetic and the scenario demonstrates
+LearnWeave's behaviour; it is not operational, medical, financial or
+safety guidance.
 """
 
 from __future__ import annotations

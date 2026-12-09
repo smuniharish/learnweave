@@ -4,6 +4,10 @@ A conveyor jam-clearing procedure was learned and approved. An incident
 report then shows it is unsafe in one situation. The governance policy
 suspends the knowledge immediately, retrieval stops returning it, and it
 cannot be reactivated while the critical contradiction stands.
+
+Illustrative only: the data is synthetic and the scenario demonstrates
+LearnWeave's behaviour; it is not operational, medical, financial or
+safety guidance.
 """
 
 from __future__ import annotations

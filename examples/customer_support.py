@@ -7,6 +7,10 @@ never ingested or activated on its own: a person decides. Model output that
 tries to verify facts or make governance decisions is rejected.
 
 The model here is a tiny scripted ``ModelProvider``; no network is used.
+
+Illustrative only: the data is synthetic and the scenario demonstrates
+LearnWeave's behaviour; it is not operational, medical, financial or
+safety guidance.
 """
 
 from __future__ import annotations

@@ -18,6 +18,7 @@ from learnweave.core.models import (
     Text,
 )
 from learnweave.experiences.models import (
+    DeletionReason,
     ExperienceInput,
     ExperienceType,
     ObservationInput,
@@ -230,12 +231,14 @@ class DeleteExperiencesRequest(Request):
     Attributes:
         scope: Scope of the experiences.
         experience_ids: Experiences to delete.
-        reason: Justification recorded in the audit trail.
+        reason: Reason code recorded with the deletion. Only the code is
+            kept; free-text justifications are not accepted, so deletion
+            records cannot retain erased content.
     """
 
     scope: Scope
     experience_ids: Annotated[frozenset[Identifier], Field(min_length=1, max_length=10_000)]
-    reason: Text
+    reason: DeletionReason
 
 
 class DeletionImpact(FrozenModel):

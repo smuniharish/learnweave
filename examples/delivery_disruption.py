@@ -7,6 +7,10 @@ does not. The approved procedure is reviewed on a schedule: once its review
 interval passes, consumers still receive it but with a freshness warning.
 The scheduled reassessment finds the evidence has aged and sends it back to
 a person, who can only re-approve it once a new dispatch audit is recorded.
+
+Illustrative only: the data is synthetic and the scenario demonstrates
+LearnWeave's behaviour; it is not operational, medical, financial or
+safety guidance.
 """
 
 from __future__ import annotations

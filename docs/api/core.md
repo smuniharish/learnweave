@@ -50,6 +50,8 @@ repository boundary with its in-memory and SQLite implementations. Import from
 
 ::: learnweave.repositories.base.Delete
 
+::: learnweave.repositories.base.Durability
+
 ::: learnweave.repositories.memory.InMemoryRepository
 
 ::: learnweave.repositories.base.Insert

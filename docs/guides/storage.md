@@ -29,21 +29,44 @@ The SQLite repository uses only the standard library:
   based on a stale revision fails with `ConflictError` instead of overwriting.
 - **Idempotent inserts.** Re-inserting identical data under the same identifier
   is a no-op, and different data under it is a conflict.
-- **Integrity.** Foreign keys and write-ahead logging are on; if the file
+- **Integrity.** Foreign keys and write-ahead logging are on, with
+  `synchronous=FULL`, so a committed change survives a power loss. If the file
   system cannot provide write-ahead logging, opening fails with `StorageError`
   instead of running with weaker guarantees. Calls run in a worker thread,
   serialized, so the event loop stays responsive. A cancelled call still
   finishes or rolls back before the next one starts.
+- **Write failures.** A full disk, a read-only file system or a locked file
+  fails the operation with `StorageError`, and the transaction is rolled back,
+  so nothing is half-written. The database stays usable once the cause is
+  fixed.
 - **Private files.** A new database directory and file are created readable
   only by their owner on POSIX systems. Permissions of existing directories and
   files are left as they are.
 - **Migrations.** The schema is versioned with numbered migrations recorded in
-  `schema_migrations`. Opening a database written by a newer LearnWeave fails
-  with `StorageError` rather than risking corruption, as does a file that is
-  not a SQLite database.
+  `schema_migrations`. Each migration runs in its own transaction and is
+  re-checked once the write lock is held, so two processes opening a new
+  database at the same time apply it once. Opening a database written by a
+  newer LearnWeave fails with `StorageError` rather than risking corruption, as
+  does a file that is not a SQLite database.
 - **Clean shutdown.** Closing LearnWeave waits for the running database call,
   then closes the connection. Later calls fail with `ClosedError` instead of
-  reopening a connection behind your back.
+  reopening a connection behind your back. If closing fails, calling `close`
+  again retries it.
+
+## Durability contract
+
+Every repository declares its `durability`, and LearnWeave reads that
+declaration instead of guessing from the class:
+
+| Repository | `durability` |
+| --- | --- |
+| `SQLiteRepository` | `Durability.DURABLE` |
+| `InMemoryRepository` | `Durability.EPHEMERAL` |
+| Any other `Repository` that does not override it | `Durability.UNKNOWN` |
+
+A configuration with `deployment=Deployment.PRODUCTION` refuses to start
+unless the repository is `DURABLE`. An undeclared durability fails closed,
+because implementing `Repository` alone promises nothing about persistence.
 
 ## In-memory storage
 
@@ -93,19 +116,49 @@ outcomes, and keeps the learned state consistent in the same transaction:
   and evidence from deleted experiences no longer counts toward it.
 - Tombstones record which experiences were deleted, without their content, so
   repeating a request is safe: it reports `already_deleted` and completes any
-  reassessment an interrupted request left behind.
+  reassessment an interrupted request left behind. An experience ingested again
+  after deletion is new data: it can support patterns again, but evidence and
+  knowledge recorded before the deletion stay withdrawn and do not start
+  counting again.
 
 The returned `DeletionImpact` lists the deleted, already deleted and unknown
 experiences, and the affected, revised and retired patterns and knowledge.
+
+### What a deletion keeps
+
+A deletion keeps only what is needed to make it permanent and accountable:
+
+- **Tombstones** hold the experience identifier, the time, a `DeletionReason`
+  code, the actor and the identifiers of the affected patterns and knowledge.
+  They never hold the experience, its observations or outcomes.
+- **The reason** is a code such as `data_subject_request` or
+  `retention_expired`. Free-text justifications are not accepted, because they
+  tend to repeat the content being erased.
+- **The actor** is the request's principal, which should be a pseudonymous
+  account or service identifier. A principal that looks like an e-mail address
+  is stored only as a stable pseudonym (`pseudonym:` followed by a SHA-256
+  prefix), and a request without a principal is attributed to `learnweave`.
+- **The audit trail** gets one `experience.deleted` event per experience, with
+  the same reason code and actor and no content. Log messages contain
+  identifiers and counts only.
+
 Knowledge versions and the audit trail are kept so that past decisions remain
-explainable. Record content should therefore not contain personal data that
-you may later be obliged to erase from the audit trail itself.
+explainable. Their claims are written from patterns and evidence, not copied
+from experiences, but record content should still not contain personal data
+that you may later be obliged to erase from the audit trail itself.
+
+Deletion applies to LearnWeave's repository. It cannot reach copies outside
+it: database backups, event sinks, logs of your own application, a model
+provider that already received the text, or skills already registered in
+AGSkillManager. Expire backups according to your retention policy and handle
+those systems separately.
 
 ## Another database
 
 Implement `learnweave.repositories.Repository` (four methods: `get`, `find`,
-`commit` and `scopes`, plus optional `initialize` and `close`) and pass it as
-`Components(repository=...)`. The contract is small on purpose:
+`commit` and `scopes`, plus optional `initialize` and `close`), declare its
+`durability`, and pass it as `Components(repository=...)`. The contract is
+small on purpose:
 
 - Records are opaque JSON documents keyed by kind, scope and identifier, with a
   revision and a content digest.
@@ -114,5 +167,49 @@ Implement `learnweave.repositories.Repository` (four methods: `get`, `find`,
 - `find` filters by kind, scope and one indexed field value.
 
 A PostgreSQL implementation needs one table and one index table, which is
-roughly what the SQLite repository does. LearnWeave initializes and closes the
-repository you pass in.
+roughly what the SQLite repository does, and declares
+`Durability.DURABLE`:
+
+```python
+from learnweave.repositories import Durability, Repository
+
+
+class PostgresRepository(Repository):
+    @property
+    def durability(self) -> Durability:
+        return Durability.DURABLE
+
+    ...
+```
+
+LearnWeave owns the repository you pass in: `start` initializes it and `close`
+closes it. See [Lifecycle and ownership](#lifecycle-and-ownership).
+
+## Lifecycle and ownership
+
+`async with LearnWeave(...)` calls `start` and `close`; you may also call them
+yourself. Both are safe to call concurrently and repeatedly, and
+`LearnWeave.state` reports a `LifecycleState`:
+
+![Instance lifecycle](../assets/diagrams/instance-lifecycle.png){ .diagram }
+
+- A failed or cancelled `start` releases everything it opened before the error
+  propagates, so `start` can be retried. If that release also fails, the next
+  `start` retries it first.
+- `close` waits for a running `start`, rejects new operations with
+  `ClosedError`, and attempts every release even when one fails. Cancellation
+  never interrupts a release midway. When a release fails, the first error is
+  raised with the others attached as notes, the state is `cleanup_pending`, and
+  calling `close` again retries only what is still open.
+- A closed instance cannot be started again; create a new one.
+
+LearnWeave closes only what it owns:
+
+| Component | Owner |
+| --- | --- |
+| Repository, default or passed in `Components(repository=...)` | LearnWeave |
+| Default in-memory RetrievalLoom engine | LearnWeave |
+| RetrievalLoom engine passed in `Components(retrieval_engine=...)` | You |
+| Skill gateway, default or passed in `Components(skill_gateway=...)` | LearnWeave |
+| AGSkillManager `SkillManager` passed in `Components(skill_manager=...)` | You |
+| Model provider; it closes only HTTP clients it created | LearnWeave |

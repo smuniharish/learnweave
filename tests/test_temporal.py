@@ -550,7 +550,7 @@ async def test_deleting_source_experiences_requires_review(lw: LearnWeave, clock
         DeleteExperiencesRequest(
             scope=SCOPE,
             experience_ids=frozenset(active.source_experience_ids[:2]),
-            reason="erasure",
+            reason="data_subject_request",
         )
     )
 
@@ -559,7 +559,7 @@ async def test_deleting_source_experiences_requires_review(lw: LearnWeave, clock
     *_, record = await history(lw, active.id)
     assert (record.trigger, record.decision) == (Trigger.POLICY, Decision.REVIEW_REQUIRED)
     assert record.actor == "learnweave-retention"
-    assert record.reasons[0] == "source experiences were deleted: erasure"
+    assert record.reasons[0] == "source experiences were deleted: data_subject_request"
 
 
 async def test_evidence_about_patterns_or_evidence_reaches_linked_knowledge(

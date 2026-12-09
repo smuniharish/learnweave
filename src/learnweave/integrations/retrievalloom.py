@@ -119,6 +119,7 @@ class RetrievalLoomIndex:
         self._collection = collection
         self._owned = engine is None
         self._engine = engine or RetrievalEngine(EngineSetup())
+        self._spent = False
         # Index contents are never assumed to outlive this instance, so persisted
         # synchronization records from earlier processes are re-verified.
         self.generation = new_id("idx")
@@ -128,13 +129,22 @@ class RetrievalLoomIndex:
         )
 
     async def start(self) -> None:
-        """Initialize an engine LearnWeave owns."""
+        """Initialize an engine LearnWeave owns.
+
+        RetrievalLoom engines cannot be reopened, so starting again after a
+        close uses a fresh owned engine and a new index generation.
+        """
         if self._owned:
+            if self._spent:
+                self._engine = RetrievalEngine(EngineSetup())
+                self.generation = new_id("idx")
+                self._spent = False
             await self._call("initialize", self._engine.initialize)
 
     async def close(self) -> None:
         """Close an engine LearnWeave owns; caller-provided engines stay open."""
         if self._owned:
+            self._spent = True
             await self._call("close", self._engine.close)
 
     def _scope(self, scope: Scope) -> IndexScope:

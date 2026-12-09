@@ -51,30 +51,40 @@ eligibility, is deterministic.
 
 When a model rewords a synthesized claim, the new wording is kept only if it
 preserves every fact of the original. The check is deterministic; it does not
-ask another model. Both texts are reduced to normalized facts that are compared
-as multisets, so a repeated number must stay repeated and an added number is
-caught:
+ask another model. Both texts are reduced to normalized facts, and quantities
+are compared as multisets, so a repeated number must stay repeated and an added
+number is caught:
 
 | Fact | Rule |
 | --- | --- |
-| Numbers, percentages, currencies, units, scale words (`2k`, `3 million`) | Same values, same units, same count; nothing added or removed |
-| Ranges, dates, times of day | Preserved |
-| Rate denominators (`5/min`, `5 req/s`) and labels such as `p99` or `v2` | Preserved |
-| Negations and bounds (`at least`, `at most`, `up to`) | Same count of each |
-| Hedges and association wording (`may`, `associated with`) | Must not be dropped |
-| Certainty boosters and causal wording (`always`, `causes`, `resulting in`) | Must not be added |
-| Conditions (`when`, `if`) and the values they mention | Must not be dropped |
+| Quantities: integers, decimals, signs, scientific notation, scale words (`2k`, `3 million`) and number words (`one hundred and twenty-five`) | Same values, same written precision (`5.0` is not `5`), same count |
+| Units and their prefixes | Kept with the value: `5 ppm` is not `5 ppb`, `10 ms` is not `10 s`, `5 kg` is not `5 g`, `100 MHz` is not `100 GHz`, `%` is not percentage points. Unit names equal their symbols (`10 milliseconds` is `10 ms`); unknown units are kept verbatim |
+| Ranges, ratios, rates, currencies, dates and times of day | Boundaries, denominators and currencies preserved |
+| Identifiers and names (`error_code`, `p99`, `v1.2.3`, `HTTP/2`, product and system names) | Preserved; no substitution |
+| Negation, bounds (`at least`, `up to`), hedges (`may`) and alternatives (`or`) | Same count of each |
+| Certainty and causal wording (`always`, `causes`, `resulting in`) | Must not be added |
+| Conditions, exclusivity and the values conditions mention (`when`, `if`, `only`) | Must not be dropped or weakened |
+| Comparisons, order, direction, polarity and outcome | Same sides, same direction (`A faster than B` cannot become `B faster than A`) |
+| Vocabulary | Every content word of the rewording comes from the original, and none is dropped |
+| Hidden and control characters | Never accepted |
+
+Formatting that provably keeps the value is accepted, for example thousands
+separators (`1,000` and `1000`), a unit name instead of its symbol, a
+spelled-out number, or the converse of a comparison (`A faster than B` as
+`B slower than A`).
 
 For example, "20% of executions failed" cannot become "20% of executions
 failed, resulting in a 40% increase in costs": the new number and the new
 causal claim are both rejected. A rejected rewording falls back to the
-deterministic claim, and the provenance records the rejection and its reason.
+deterministic claim, and the provenance records the rejection and its reason,
+with credential-like text redacted. Log messages name only the kinds of
+problem found, never the claim or the model's wording.
 
-The check is lexical and deliberately conservative. It rejects some valid
+The check is lexical and deliberately conservative. It rejects many valid
 paraphrases (such as "failed" for "did not succeed") rather than accept a
-changed fact, and it does not understand meaning: new entity names or reordered
-steps without marker words are not detected. Model-worded knowledge therefore
-still goes through governance and review like any other claim.
+changed fact, and it cannot establish that two sentences mean the same thing.
+Model-worded knowledge therefore still goes through governance and review like
+any other claim, and the wording never changes its evidence.
 
 ## Provider boundary
 

@@ -12,6 +12,8 @@ detectors.
 
 ::: learnweave.api.Components
 
+::: learnweave.api.LifecycleState
+
 ## Namespaces
 
 ::: learnweave.namespaces.EvaluationNamespace

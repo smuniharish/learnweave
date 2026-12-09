@@ -15,6 +15,7 @@ import pytest
 from learnweave.errors import ClosedError, ConflictError, StorageError
 from learnweave.repositories import (
     Delete,
+    Durability,
     InMemoryRepository,
     Insert,
     Put,
@@ -243,6 +244,26 @@ async def test_repository_default_hooks_are_noops() -> None:
     assert await repository.get("note", "t/n", "a") is None
 
 
+def test_repositories_declare_their_durability(tmp_path: Path) -> None:
+    assert Minimal().durability is Durability.UNKNOWN
+    assert InMemoryRepository().durability is Durability.EPHEMERAL
+    assert SQLiteRepository(tmp_path / "lw.db").durability is Durability.DURABLE
+
+
+async def test_sealed_store_rejects_reads_and_commits() -> None:
+    store = Store(InMemoryRepository())
+    store.seal()
+    operations: list[Callable[[], Awaitable[object]]] = [
+        lambda: store.get(Note, SCOPE, "a"),
+        lambda: store.get_with_revision(Note, SCOPE, "a"),
+        lambda: store.find(Note, SCOPE),
+        lambda: store.commit([]),
+    ]
+    for operation in operations:
+        with pytest.raises(ClosedError):
+            await operation()
+
+
 async def test_memory_repository_rejects_operations_while_closed() -> None:
     repository = InMemoryRepository()
     async with repository:
@@ -364,6 +385,10 @@ async def test_sqlite_uses_wal_and_foreign_keys(tmp_path: Path) -> None:
         await repository.commit([insert("a", tag=("x",))])
         with closing(sqlite3.connect(path)) as connection:
             assert connection.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        assert isinstance(repository, SQLiteRepository)
+        assert repository._connection is not None
+        # FULL (2) makes each committed transaction durable across power loss in WAL mode.
+        assert repository._connection.execute("PRAGMA synchronous").fetchone() == (2,)
         await repository.commit([Delete(kind="note", scope="t/n", id="a")])
         assert await texts(repository, field="tag", value="x") == []
 
@@ -384,6 +409,32 @@ async def test_sqlite_keeps_existing_file_permissions(tmp_path: Path) -> None:
     async with SQLiteRepository(path) as repository:
         await repository.commit([insert("a")])
     assert path.stat().st_mode == before
+
+
+async def test_a_migration_applied_concurrently_by_another_process_is_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "lw.db"
+    applied = sqlite_module._applied
+    raced: list[bool] = []
+
+    def racing(connection: sqlite3.Connection) -> set[int]:
+        versions = applied(connection)
+        if not raced:
+            raced.append(True)
+            # Another process migrates between this check and the write lock.
+            other = SQLiteRepository(path)
+            other._open()
+            other._close()
+        return versions
+
+    monkeypatch.setattr(sqlite_module, "_applied", racing)
+    async with SQLiteRepository(path) as repository:
+        await repository.commit([insert("a")])
+        assert await texts(repository) == ["a"]
+    with closing(sqlite3.connect(path)) as connection:
+        rows = connection.execute("SELECT version FROM schema_migrations").fetchall()
+    assert sorted(version for (version,) in rows) == list(range(1, SCHEMA_VERSION + 1))
 
 
 async def test_concurrent_initialization_opens_one_connection(

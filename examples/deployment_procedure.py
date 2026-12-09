@@ -3,6 +3,10 @@
 Learning runs keyed by an idempotency key are executed once; repeating the
 key returns the recorded run. Knowledge survives a process restart and is
 re-indexed for retrieval from the authoritative store.
+
+Illustrative only: the data is synthetic and the scenario demonstrates
+LearnWeave's behaviour; it is not operational, medical, financial or
+safety guidance.
 """
 
 from __future__ import annotations

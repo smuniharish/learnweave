@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, override
 
 import pytest
@@ -16,10 +17,12 @@ from learnweave import (
     ConfigurationError,
     LearnWeave,
     LearnWeaveConfig,
+    LifecycleState,
     StorageError,
 )
 from learnweave.consumption import ReconcileIndexRequest, RetrieveKnowledgeRequest
 from learnweave.core import AccessCheck, AccessPolicy, Action, EventSink, LearnWeaveEvent
+from learnweave.experiences import InterpretExperienceRequest
 from learnweave.integrations.llm import ChatCompletionsProvider
 from learnweave.integrations.retrievalloom import RetrievalLoomIndex
 from learnweave.knowledge import (
@@ -40,13 +43,15 @@ from learnweave.orchestration import (
     RunLearningRequest,
     RunStatus,
 )
-from learnweave.repositories import InMemoryRepository
+from learnweave.repositories import InMemoryRepository, SQLiteRepository
+from learnweave.skills import SkillCapabilityStatusRequest
 from tests.conftest import MODEL
-from tests.support import SCOPE, FakeGateway, ScriptedProvider, learn
+from tests.support import SCOPE, FakeGateway, ScriptedProvider, learn, provenance
 from tests.test_consumption import CLAIM, QUERY, propose_active
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
+    from pathlib import Path
 
     from tests.conftest import Factory
     from tests.support import Clock
@@ -82,6 +87,32 @@ class TrackedRepository(InMemoryRepository):
     @override
     async def close(self) -> None:
         self.closed += 1
+
+
+class FlakyRepository(InMemoryRepository):
+    """Can fail initialization and hold a close until released."""
+
+    def __init__(
+        self, *, close_gate: asyncio.Event | None = None, fail_initialize: bool = False
+    ) -> None:
+        super().__init__()
+        self.closing = asyncio.Event()
+        self.close_gate = close_gate or asyncio.Event()
+        if close_gate is None:
+            self.close_gate.set()
+        self.fail_initialize = fail_initialize
+
+    @override
+    async def initialize(self) -> None:
+        await super().initialize()
+        if self.fail_initialize:
+            raise StorageError("disk not ready")
+
+    @override
+    async def close(self) -> None:
+        self.closing.set()
+        await self.close_gate.wait()
+        await super().close()
 
 
 class GatedRepository(InMemoryRepository):
@@ -239,37 +270,252 @@ async def test_closing_an_unstarted_instance_releases_only_what_it_created(
     assert repository.closed == 0
 
 
-async def test_failed_engine_start_closes_storage(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def broken(self: RetrievalLoomIndex) -> None:
-        raise RuntimeError("engine failed")
+async def test_failed_engine_start_releases_the_engine_and_storage_and_can_be_retried(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    start, close = RetrievalLoomIndex.start, RetrievalLoomIndex.close
+    attempts: list[str] = []
 
-    monkeypatch.setattr(RetrievalLoomIndex, "start", broken)
+    async def half_started(self: RetrievalLoomIndex) -> None:
+        await start(self)
+        if not attempts:
+            attempts.append("failed")
+            raise RuntimeError("engine failed")
+
+    async def counted(self: RetrievalLoomIndex) -> None:
+        attempts.append("closed")
+        await close(self)
+
+    monkeypatch.setattr(RetrievalLoomIndex, "start", half_started)
+    monkeypatch.setattr(RetrievalLoomIndex, "close", counted)
     repository = TrackedRepository()
     lw = LearnWeave(components=Components(repository=repository))
+    first_generation = lw._index.generation
 
     with pytest.raises(RuntimeError, match="engine failed"):
         await lw.start()
+    assert (attempts, repository.closed, lw.state) == (
+        ["failed", "closed"],
+        1,
+        LifecycleState.NOT_STARTED,
+    )
 
-    assert repository.closed == 1
+    await lw.start()
+    assert lw.state is LifecycleState.STARTED
+    assert lw._index.generation != first_generation
     await lw.close()
-    assert repository.closed == 1
+    assert (attempts, repository.closed, lw.state) == (
+        ["failed", "closed", "closed"],
+        2,
+        LifecycleState.CLOSED,
+    )
 
 
-async def test_failed_engine_close_still_closes_storage(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def broken(self: RetrievalLoomIndex) -> None:
-        raise RuntimeError("engine failed")
+@pytest.mark.parametrize(
+    "failing",
+    [
+        ("repository",),
+        ("retrieval",),
+        ("skills",),
+        ("model",),
+        ("skills", "model", "retrieval", "repository"),
+    ],
+)
+async def test_failed_closes_are_retried_until_every_owned_resource_closes(
+    failing: tuple[str, ...], provider: ScriptedProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+    pending = set(failing)
 
-    repository = TrackedRepository()
+    def flaky(name: str, close: Callable[[], Awaitable[None]]) -> Callable[[], Awaitable[None]]:
+        async def attempt() -> None:
+            calls.append(name)
+            if name in pending:
+                pending.discard(name)
+                raise RuntimeError(f"{name} close failed")
+            await close()
+
+        return attempt
+
+    repository = FlakyRepository()
+    gateway = FakeGateway()
+    monkeypatch.setattr(repository, "close", flaky("repository", repository.close))
+    monkeypatch.setattr(gateway, "close", flaky("skills", gateway.close))
+    monkeypatch.setattr(provider, "close", flaky("model", provider.close))
+    monkeypatch.setattr(RetrievalLoomIndex, "close", flaky_index(calls, pending))
+    lw = LearnWeave(
+        LearnWeaveConfig(model=MODEL),
+        components=Components(
+            repository=repository, skill_gateway=gateway, model_provider=provider
+        ),
+    )
+    await lw.start()
+    await lw._skills._gateway()
+    assert gateway.started
+
+    with pytest.raises(RuntimeError, match=f"{failing[0]} close failed") as raised:
+        await lw.close()
+    assert calls == ["skills", "model", "retrieval", "repository"]
+    assert lw.state is LifecycleState.CLEANUP_PENDING
+    assert len(raised.value.__notes__) == len(failing)
+    with pytest.raises(ClosedError):
+        await lw.knowledge.list(ListKnowledgeRequest(scope=SCOPE))
+    with pytest.raises(ClosedError):
+        await lw.start()
+
+    await lw.close()
+    assert calls[4:] == [
+        name for name in ("skills", "model", "retrieval", "repository") if name in failing
+    ]
+    assert (lw.state, gateway.closed, provider.closed, repository._closed) == (
+        LifecycleState.CLOSED,
+        True,
+        True,
+        True,
+    )
+    await lw.close()
+    assert len(calls) == 4 + len(failing)
+
+
+def flaky_index(
+    calls: list[str], pending: set[str]
+) -> Callable[[RetrievalLoomIndex], Awaitable[None]]:
+    close = RetrievalLoomIndex.close
+
+    async def attempt(self: RetrievalLoomIndex) -> None:
+        calls.append("retrieval")
+        if "retrieval" in pending:
+            pending.discard("retrieval")
+            raise RuntimeError("retrieval close failed")
+        await close(self)
+
+    return attempt
+
+
+async def test_cancelling_close_never_interrupts_a_release() -> None:
+    repository = FlakyRepository(close_gate=asyncio.Event())
     lw = LearnWeave(components=Components(repository=repository))
     await lw.start()
-    close = RetrievalLoomIndex.close
-    monkeypatch.setattr(RetrievalLoomIndex, "close", broken)
+    closing = asyncio.create_task(lw.close())
+    await repository.closing.wait()
+    closing.cancel()
+    await asyncio.sleep(0)
+    assert not closing.done()
 
-    with pytest.raises(RuntimeError, match="engine failed"):
+    repository.close_gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    assert repository._closed
+    assert lw.state is LifecycleState.CLOSED
+
+
+async def test_a_close_that_cancels_itself_stays_pending(monkeypatch: pytest.MonkeyPatch) -> None:
+    repository = FlakyRepository()
+    close = repository.close
+    attempts: list[str] = []
+
+    async def cancelled() -> None:
+        if not attempts:
+            attempts.append("cancelled")
+            raise asyncio.CancelledError
+        await close()
+
+    monkeypatch.setattr(repository, "close", cancelled)
+    lw = LearnWeave(components=Components(repository=repository))
+    await lw.start()
+    with pytest.raises(asyncio.CancelledError):
         await lw.close()
+    assert lw.state is LifecycleState.CLEANUP_PENDING
 
-    assert repository.closed == 1
-    await close(lw._index)
+    await lw.close()
+    assert (lw.state, repository._closed) == (LifecycleState.CLOSED, True)
+
+
+async def test_cancelled_start_with_a_failed_release_is_retried_by_the_next_start(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    repository = GatedRepository()
+    close = repository.close
+    failures = [RuntimeError("still busy"), RuntimeError("still busy")]
+
+    async def flaky() -> None:
+        if failures:
+            raise failures.pop(0)
+        await close()
+
+    monkeypatch.setattr(repository, "close", flaky)
+    lw = LearnWeave(components=Components(repository=repository))
+    starting = asyncio.create_task(lw.start())
+    await repository.entered.wait()
+    starting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await starting
+    failure = next(r for r in caplog.records if r.name == "learnweave.api")
+    assert (failure.resource, failure.error) == ("repository", "RuntimeError")  # type: ignore[attr-defined]
+    assert lw.state is LifecycleState.CLEANUP_PENDING
+
+    with pytest.raises(RuntimeError, match="still busy"):
+        await lw.start()
+    assert lw.state is LifecycleState.CLEANUP_PENDING
+
+    repository.release.set()
+    await lw.start()
+    assert (lw.state, repository.closed) == (LifecycleState.STARTED, 1)
+    await lw.close()
+
+
+async def test_cancellation_during_a_failed_start_cleanup_is_not_lost() -> None:
+    repository = FlakyRepository(close_gate=asyncio.Event(), fail_initialize=True)
+    lw = LearnWeave(components=Components(repository=repository))
+    starting = asyncio.create_task(lw.start())
+    await repository.closing.wait()
+    starting.cancel()
+    await asyncio.sleep(0)
+    repository.close_gate.set()
+
+    with pytest.raises(asyncio.CancelledError) as raised:
+        await starting
+    assert isinstance(raised.value.__cause__, StorageError)
+    assert (lw.state, repository._closed) == (LifecycleState.NOT_STARTED, True)
+
+
+async def test_concurrent_start_and_close_leave_one_consistent_outcome() -> None:
+    repository = TrackedRepository()
+    lw = LearnWeave(components=Components(repository=repository))
+    closing = asyncio.create_task(lw.close())
+    results = await asyncio.gather(lw.start(), closing, lw.close(), return_exceptions=True)
+
+    assert isinstance(results[0], ClosedError)
+    assert results[1:] == [None, None]
+    assert (lw.state, repository.closed) == (LifecycleState.CLOSED, 0)
+
+
+async def test_closed_instances_reject_operations_that_do_not_touch_storage() -> None:
+    lw = LearnWeave(components=Components(skill_gateway=FakeGateway()))
+    await lw.start()
+    request = InterpretExperienceRequest(
+        scope=SCOPE, text="retry worked", provenance=provenance(), occurred_at=datetime.now(UTC)
+    )
+    assert (await lw.experiences.interpret(request)).draft is not None
+    await lw.close()
+
+    with pytest.raises(ClosedError):
+        await lw.experiences.interpret(request)
+    with pytest.raises(ClosedError):
+        await lw.skills.status(SkillCapabilityStatusRequest())
+
+
+async def test_owned_storage_and_http_clients_are_released(tmp_path: Path) -> None:
+    repository = SQLiteRepository(tmp_path / "learnweave.db")
+    lw = LearnWeave(LearnWeaveConfig(model=MODEL), components=Components(repository=repository))
+    assistant = lw._assistant
+    assert assistant is not None
+    provider = assistant._provider
+    assert isinstance(provider, ChatCompletionsProvider)
+    async with lw:
+        assert repository._connection is not None
+    assert repository._connection is None
+    assert provider._client.is_closed
 
 
 async def test_caller_provided_engine_stays_open(clock: Clock) -> None:

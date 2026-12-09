@@ -34,7 +34,7 @@ from learnweave.experiences import (
 )
 from learnweave.knowledge import GetKnowledgeRequest
 from learnweave.orchestration import RunKind, RunLearningRequest, StageStatus
-from learnweave.repositories import InMemoryRepository, SQLiteRepository
+from learnweave.repositories import Durability, InMemoryRepository, SQLiteRepository
 from tests.support import OTHER_SCOPE, SCOPE, active_procedure, recovery
 
 if TYPE_CHECKING:
@@ -148,7 +148,7 @@ async def test_tenants_and_permissions_are_isolated(make: Factory) -> None:
             DeleteExperiencesRequest(
                 scope=SCOPE,
                 experience_ids=frozenset({experience_id}),
-                reason="retention",
+                reason="retention_expired",
                 principal="reader",
             )
         ),
@@ -219,6 +219,24 @@ async def test_learning_runs_cannot_exceed_their_callers_permissions(
         )
 
 
+class UndeclaredRepository(InMemoryRepository):
+    """A custom repository that never declared its durability."""
+
+    @property
+    @override
+    def durability(self) -> Durability:
+        return Durability.UNKNOWN
+
+
+class DurableStore(InMemoryRepository):
+    """Stands in for a custom repository backed by durable storage."""
+
+    @property
+    @override
+    def durability(self) -> Durability:
+        return Durability.DURABLE
+
+
 def test_production_rejects_development_defaults(tmp_path: Path) -> None:
     production = LearnWeaveConfig(deployment=Deployment.PRODUCTION)
     durable = production.model_copy(update={"storage": StorageConfig(path=tmp_path / "lw.db")})
@@ -237,6 +255,10 @@ def test_production_rejects_development_defaults(tmp_path: Path) -> None:
         )
 
     LearnWeave(durable, components=Components(access_policy=policy))
+    for undeclared in (UndeclaredRepository(), InMemoryRepository()):
+        with pytest.raises(ConfigurationError, match=r"Durability\.DURABLE"):
+            LearnWeave(durable, components=Components(access_policy=policy, repository=undeclared))
+    LearnWeave(production, components=Components(access_policy=policy, repository=DurableStore()))
     LearnWeave(
         production,
         components=Components(

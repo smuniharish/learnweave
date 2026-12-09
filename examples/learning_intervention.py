@@ -7,6 +7,10 @@ cohorts that re-read their notes. After review, teachers apply the knowledge
 to new cohorts, and other cohorts deliberately continue as before. Usage
 records for both form a comparison baseline, so LearnWeave can measure the
 operational effectiveness of the knowledge separately from its evidence.
+
+Illustrative only: the data is synthetic and the scenario demonstrates
+LearnWeave's behaviour; it is not operational, medical, financial or
+safety guidance.
 """
 
 from __future__ import annotations

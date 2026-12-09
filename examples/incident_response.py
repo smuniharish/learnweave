@@ -7,6 +7,10 @@ playbook and supported by analyst feedback. A later red-team exercise
 contradicts it: OAuth refresh tokens survive the password reset. The
 contradiction is retained and shown to consumers, and the SOC lead suspends
 the playbook until it is revised, so agents stop retrieving it.
+
+Illustrative only: the data is synthetic and the scenario demonstrates
+LearnWeave's behaviour; it is not operational, medical, financial or
+safety guidance.
 """
 
 from __future__ import annotations

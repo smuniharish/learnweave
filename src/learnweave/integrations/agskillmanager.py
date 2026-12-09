@@ -194,9 +194,10 @@ class AGSkillManagerGateway(SkillGateway):
 
     @override
     async def close(self) -> None:
-        manager, self._manager = self._manager, None
+        manager = self._manager
         if self._owned and manager is not None:
             await self._call("close", manager.aclose)
+        self._manager = None
         if self._temporary is not None:
             shutil.rmtree(self._temporary, ignore_errors=True)
             self._temporary = None

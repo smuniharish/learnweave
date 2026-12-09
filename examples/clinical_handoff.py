@@ -9,6 +9,10 @@ Wards that use a structured handoff checklist miss far fewer tasks than wards
 that hand over verbally. The resulting knowledge must be approved by a
 person before use, and it is scoped to one hospital tenant: another hospital,
 or another namespace of the same hospital, does not see it.
+
+Illustrative only: the data is synthetic and the scenario demonstrates
+LearnWeave's behaviour; it is not operational, medical, financial or
+safety guidance.
 """
 
 from __future__ import annotations

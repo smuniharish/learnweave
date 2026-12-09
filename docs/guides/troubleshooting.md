@@ -8,7 +8,7 @@ payloads, credentials or text returned by external components.
 | Error | Meaning | What to do |
 | --- | --- | --- |
 | `ConfigurationError` | The configuration or setup is inconsistent | Fix the configuration; the message names the setting |
-| `ClosedError` | The instance is not open or was closed | Use `async with LearnWeave(...)` or call `start()` |
+| `ClosedError` | The instance is not open or was closed | Use `async with LearnWeave(...)` or call `start()`; a closed instance cannot be reopened, create a new one |
 | `NotFoundError` | The record does not exist in this scope | Check the identifier and the scope |
 | `ConflictError` | An identifier was reused for different content, or another writer changed the record first | For `expected_version` conflicts, reload and retry |
 | `AccessDeniedError` | The access policy refused the operation | Check the principal and the policy |
@@ -24,6 +24,11 @@ payloads, credentials or text returned by external components.
 | `OperationTimeoutError` | An operation exceeded its time limit | Increase the limit or reduce the batch |
 
 `IntegrationError` subclasses carry `component` and `retryable`.
+
+When `close()` fails to release a resource, it still attempts the others and
+raises the first failure, with any further failures attached as notes.
+`LearnWeave.state` is then `cleanup_pending`: fix the cause and call `close()`
+again, which retries only what is still open.
 
 ## Why is knowledge missing from retrieval results?
 

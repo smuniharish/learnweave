@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from enum import StrEnum
 from typing import TYPE_CHECKING, Annotated, ClassVar, Self, override
 
@@ -311,6 +312,42 @@ class Outcome(Record):
         return index_of(experience=self.experience_id, supersedes=self.supersedes)
 
 
+class DeletionReason(StrEnum):
+    """Why experiences were deleted.
+
+    Deletion records keep only this code, never free text, so a deletion
+    cannot itself retain the content it was asked to erase.
+    """
+
+    DATA_SUBJECT_REQUEST = "data_subject_request"
+    CONSENT_WITHDRAWN = "consent_withdrawn"
+    RETENTION_EXPIRED = "retention_expired"
+    INCORRECT_DATA = "incorrect_data"
+    LEGAL_REQUIREMENT = "legal_requirement"
+    SECURITY_INCIDENT = "security_incident"
+    OTHER = "other"
+
+
+SYSTEM_ACTOR = "learnweave"
+"""Actor recorded for deletions requested without a principal."""
+
+
+def deletion_actor(principal: str | None) -> str:
+    """Return the actor reference kept in deletion records for ``principal``.
+
+    Principals are expected to be pseudonymous identifiers such as account or
+    service ids and are kept as given, so a deletion stays attributable. A
+    principal that looks like an e-mail address is personal data; it is kept
+    only as a stable SHA-256 pseudonym, which still lets an operator who knows
+    the principal confirm who requested the deletion.
+    """
+    if principal is None:
+        return SYSTEM_ACTOR
+    if "@" not in principal:
+        return principal
+    return "pseudonym:" + hashlib.sha256(principal.encode()).hexdigest()[:32]
+
+
 class DeletedExperience(Record):
     """Content-free tombstone of a deleted experience.
 
@@ -320,8 +357,9 @@ class DeletedExperience(Record):
 
     Attributes:
         deleted_at: When the experience was deleted.
-        reason: Justification recorded with the deletion.
-        actor: Who requested it.
+        reason: Reason code recorded with the deletion.
+        actor: Pseudonymous reference to who requested it; see
+            [deletion_actor][learnweave.experiences.models.deletion_actor].
         affected_patterns: Patterns re-evaluated because of the deletion.
         affected_artifacts: Knowledge reassessed because of the deletion.
         resolved: Whether downstream knowledge has been reassessed; an
@@ -330,8 +368,8 @@ class DeletedExperience(Record):
 
     KIND: ClassVar[str] = "deleted_experience"
     deleted_at: AwareDatetime
-    reason: str
-    actor: str
+    reason: DeletionReason
+    actor: Identifier
     affected_patterns: tuple[str, ...] = ()
     affected_artifacts: tuple[str, ...] = ()
     resolved: bool = False
@@ -376,8 +414,10 @@ class ExperienceView(FrozenModel):
 
 
 __all__ = [
+    "SYSTEM_ACTOR",
     "Category",
     "DeletedExperience",
+    "DeletionReason",
     "EvaluationMethod",
     "Experience",
     "ExperienceCategory",
@@ -393,4 +433,5 @@ __all__ = [
     "OutcomeInput",
     "OutcomeStatus",
     "VerificationStatus",
+    "deletion_actor",
 ]

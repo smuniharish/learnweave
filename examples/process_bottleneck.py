@@ -4,6 +4,10 @@ Manufacturing execution data shows one process step is a bottleneck. Over
 time the knowledge becomes due for review and then stale. Stale does not
 mean false: it stays usable with warnings, consumers that need fresh
 knowledge can exclude it, and new confirming evidence makes it fresh again.
+
+Illustrative only: the data is synthetic and the scenario demonstrates
+LearnWeave's behaviour; it is not operational, medical, financial or
+safety guidance.
 """
 
 from __future__ import annotations

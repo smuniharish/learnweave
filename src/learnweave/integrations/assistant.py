@@ -348,8 +348,9 @@ class ModelAssistant:
         answer = await self._ask(
             "draft_claim",
             _ClaimOutput,
-            "Rewrite the claim as one clear, reusable statement. Keep every number exactly, "
-            "keep the conditions, and do not add causal language or new facts.",
+            "Rewrite the claim as one clear, reusable statement. Keep every number, unit, "
+            "name, identifier, condition, negation and qualifier exactly; use only words "
+            "from the claim; do not add causal language, new words or new facts.",
             _pattern_data(pattern),
             (pattern.id,),
         )
@@ -364,10 +365,14 @@ class ModelAssistant:
             ],
         )
         if problems:
-            reason = "model wording rejected: " + "; ".join(problems)
+            reason = redact_text("model wording rejected: " + "; ".join(problems))[:2_000]
+            # Problems quote claim and model wording, so only their kinds are logged.
             logger.warning(
                 "model wording rejected; using the detected claim",
-                extra={"task": "draft_claim", "problems": problems},
+                extra={
+                    "task": "draft_claim",
+                    "problems": tuple(problem.split(":")[0] for problem in problems),
+                },
             )
             return DraftedClaim(
                 claim=pattern.claim, fallback_reason=reason, rejected=_rejected(model, reason)

@@ -15,6 +15,7 @@ from learnweave.config import SkillsConfig, StorageConfig, WithdrawalAction
 from learnweave.core import SourceKind
 from learnweave.core.models import ModelProvenance, RiskLevel
 from learnweave.errors import (
+    ClosedError,
     GovernanceError,
     InvalidRequestError,
     NotFoundError,
@@ -656,6 +657,16 @@ async def test_promotion_registers_and_publishes_once(
 
     await lw.close()
     assert gateway.closed
+
+
+async def test_a_closed_skill_service_never_starts_a_gateway(
+    make: Factory, gateway: FakeGateway
+) -> None:
+    lw = await make()
+    await lw._skills.close()
+    with pytest.raises(ClosedError):
+        await lw._skills._gateway()
+    assert not gateway.started
 
 
 async def test_closing_never_starts_an_unused_gateway(make: Factory, gateway: FakeGateway) -> None:

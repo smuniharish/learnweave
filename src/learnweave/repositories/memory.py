@@ -6,7 +6,14 @@ import asyncio
 from typing import TYPE_CHECKING, override
 
 from learnweave.errors import ClosedError, ConflictError
-from learnweave.repositories.base import Delete, Insert, Repository, StoredRecord, digest_of
+from learnweave.repositories.base import (
+    Delete,
+    Durability,
+    Insert,
+    Repository,
+    StoredRecord,
+    digest_of,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -28,6 +35,11 @@ class InMemoryRepository(Repository):
         self._index: dict[_Key, IndexValues] = {}
         self._lock = asyncio.Lock()
         self._closed = False
+
+    @property
+    @override
+    def durability(self) -> Durability:
+        return Durability.EPHEMERAL
 
     @override
     async def initialize(self) -> None:

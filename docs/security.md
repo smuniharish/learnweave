@@ -12,8 +12,10 @@ vulnerability, follow the [security policy](https://github.com/smuniharish/learn
 | One tenant reads or influences another tenant's knowledge | A mandatory scope on every request and record; per-scope queries, learning, evidence resolution and retrieval |
 | A caller performs operations it should not | An `AccessPolicy` consulted by every public operation and every learning-run stage, failing closed, with action classes for reading, writing, governance, promotion and deletion |
 | Unverified or false content becomes trusted knowledge | Governance policies, evidence thresholds with independent-source counting, and human review by default |
-| A model adds or strengthens facts while rewording a claim | Deterministic claim validation of numbers, units, negation, certainty and causal wording, with fallback to the deterministic claim |
+| A model adds or strengthens facts while rewording a claim | Deterministic claim validation of quantities, units, identifiers, names, conditions, negation, certainty, causal wording and comparisons, with fallback to the deterministic claim |
 | Deleted experiences keep supporting patterns or knowledge | Patterns recomputed or retired with the deletion, and derived knowledge withdrawn for review |
+| A deletion record retains the content it erased | Reason codes instead of free text, pseudonymous actors, and content-free tombstones and audit events |
+| Data is silently lost in production | Production deployments require a repository that declares `Durability.DURABLE`; undeclared durability fails closed |
 | A stale retrieval index resurfaces withdrawn knowledge | Every retrieval hit re-checked against the authoritative record |
 | Prompt injection through experience text | Untrusted content is quoted as an inert data block, model output is schema-validated, and models cannot change status or create evidence |
 | Credentials leak through logs, errors or prompts | Credential-like keys are refused in context and metadata, text is redacted before reaching a model, and errors name only the component and the error type |
@@ -35,7 +37,8 @@ Authorization fails closed: a policy that raises or returns anything other
 than `True` denies the operation. Learning runs re-check every stage with the
 principal that started them. `ScopedAccessPolicy` denies everything that no
 explicit grant covers, and a `Deployment.PRODUCTION` configuration refuses to
-start with the permit-everything development policy or with in-memory storage.
+start with the permit-everything development policy or with a repository that
+does not declare durable storage.
 See [Access control](guides/access-and-events.md).
 
 ### Input validation
@@ -72,11 +75,13 @@ the text of an external component's error, which may contain request data.
 ### Retention and deletion
 
 Deleting experiences removes them together with their observations and
-outcomes, and records tombstones and an audit event that do not copy the
-deleted content. In the same transaction, derived patterns are recomputed from
-the surviving experiences or retired, and derived knowledge is withdrawn for
-review. Evidence from deleted experiences stops counting. See
-[Durable storage](guides/storage.md).
+outcomes, and records tombstones and audit events that do not copy the deleted
+content. The request takes a reason code, not free text, and the actor is kept
+as a pseudonymous identifier. In the same transaction, derived patterns are
+recomputed from the surviving experiences or retired, and derived knowledge is
+withdrawn for review. Evidence from deleted experiences stops counting.
+Deletion does not reach backups or systems outside LearnWeave's repository. See
+[Durable storage](guides/storage.md#what-a-deletion-keeps).
 
 ## Operational guidance
 

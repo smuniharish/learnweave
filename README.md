@@ -112,7 +112,10 @@ asyncio.run(main())
 
 Every public operation is async and takes one validated request object. The
 complete runnable version is [`examples/quickstart.py`](examples/quickstart.py);
-nine more scenarios live in [`examples/`](examples).
+nineteen more illustrative scenarios in [`examples/`](examples) cover agent
+systems, software engineering, business operations, finance and risk,
+healthcare, manufacturing, logistics, cybersecurity, education and physical
+engineering on the same core.
 
 ## What LearnWeave is not
 

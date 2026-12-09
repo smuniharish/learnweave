@@ -7,7 +7,7 @@ validity, provenance and a history of reassessment.
 import logging as _logging
 from importlib.metadata import version as _version
 
-from learnweave.api import Components, LearnWeave
+from learnweave.api import Components, LearnWeave, LifecycleState
 from learnweave.config import Deployment, LearnWeaveConfig
 from learnweave.core.models import Scope
 from learnweave.errors import (
@@ -51,6 +51,7 @@ __all__ = [
     "LearnWeaveConfig",
     "LearnWeaveError",
     "LearningNamespace",
+    "LifecycleState",
     "ModelIntegrationError",
     "NotFoundError",
     "OperationTimeoutError",

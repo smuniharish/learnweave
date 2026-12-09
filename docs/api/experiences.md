@@ -11,6 +11,8 @@ correct, verify, interpret and delete them. Import from `learnweave.experiences`
 
 ::: learnweave.experiences.requests.DeletionImpact
 
+::: learnweave.experiences.models.DeletionReason
+
 ::: learnweave.experiences.models.EvaluationMethod
 
 ::: learnweave.experiences.models.Experience
@@ -62,3 +64,7 @@ correct, verify, interpret and delete them. Import from `learnweave.experiences`
 ::: learnweave.experiences.models.VerificationStatus
 
 ::: learnweave.experiences.requests.VerifyObservationRequest
+
+::: learnweave.experiences.models.deletion_actor
+
+::: learnweave.experiences.models.SYSTEM_ACTOR

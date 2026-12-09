@@ -5,6 +5,10 @@ far outside the usual range and coincides with a safety stop. Ordinary
 patterns need repeated, independent support; a safety failure becomes a
 candidate constraint immediately, but still needs corroboration and a human
 review before agents can rely on it.
+
+Illustrative only: the data is synthetic and the scenario demonstrates
+LearnWeave's behaviour; it is not operational, medical, financial or
+safety guidance.
 """
 
 from __future__ import annotations

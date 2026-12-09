@@ -7,6 +7,10 @@ Revision B enlarges the fillet radius to 6 mm and survives the target load
 cycles. The test results become a pattern, but too few to act on alone; two
 independent test rigs then record controlled experiments with statistics,
 which lifts the evidence enough for a design authority to approve it.
+
+Illustrative only: the data is synthetic and the scenario demonstrates
+LearnWeave's behaviour; it is not operational, medical, financial or
+safety guidance.
 """
 
 from __future__ import annotations

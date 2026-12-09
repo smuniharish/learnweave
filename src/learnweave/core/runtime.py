@@ -214,7 +214,12 @@ class Runtime:
 
         Fails closed: a policy that raises, or returns anything but ``True``,
         denies the operation.
+
+        Raises:
+            ClosedError: The owning instance is closing or closed.
+            AccessDeniedError: The policy does not permit the operation.
         """
+        self.store.require_open()
         check = AccessCheck(principal=principal, scope=scope, action=action, operation=operation)
         try:
             allowed = await self.access_policy.allows(check)
