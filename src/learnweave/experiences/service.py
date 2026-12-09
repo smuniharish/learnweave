@@ -478,7 +478,9 @@ class ExperienceService:
         deleted experience is recomputed from the surviving experiences or
         retired. Knowledge derived from them is then withdrawn for review.
         Repeating the request is safe: it completes a reassessment that an
-        earlier failure interrupted and otherwise changes nothing.
+        earlier failure interrupted and otherwise changes nothing. Each newly
+        deleted experience then publishes a content-free ``experience.deleted``
+        event, so copies outside LearnWeave can be erased by identifier.
         """
         runtime = self._runtime
         scope = request.scope
@@ -561,6 +563,9 @@ class ExperienceService:
             ]
         )
         patterns = {ref for tombstone, _ in pending for ref in tombstone.affected_patterns}
+        for experience_id in deleted:
+            # Content-free, so downstream copies can be erased by identifier.
+            await runtime.emit("experience.deleted", scope, experience_id, reason=reason)
         return DeletionImpact(
             deleted=tuple(deleted),
             not_found=tuple(missing),

@@ -41,6 +41,10 @@ npm install --global --allow-scripts=puppeteer @mermaid-js/mermaid-cli@12.2.0
 node scripts/render-diagrams.mjs
 ```
 
+Only diagrams whose source, theme, renderer version or image changed are
+re-rendered, because different browser builds produce slightly different PNG
+bytes for the same diagram. Pass `--force` to re-render every diagram.
+
 To render with a browser you already have instead of the one Puppeteer
 downloads, set `PUPPETEER_EXECUTABLE_PATH` to its executable. Commit the
 source, the image and the updated `docs/assets/diagrams/manifest.json`

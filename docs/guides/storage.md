@@ -138,9 +138,15 @@ A deletion keeps only what is needed to make it permanent and accountable:
   account or service identifier. A principal that looks like an e-mail address
   is stored only as a stable pseudonym (`pseudonym:` followed by a SHA-256
   prefix), and a request without a principal is attributed to `learnweave`.
-- **The audit trail** gets one `experience.deleted` event per experience, with
-  the same reason code and actor and no content. Log messages contain
-  identifiers and counts only.
+- **The audit trail** gets one `experience.deleted` audit event per
+  experience, with the same reason code and actor and no content, and event
+  sinks receive one `experience.deleted` event carrying only the reason code.
+  Log messages contain identifiers and counts only.
+- **The database file.** SQLite overwrites deleted rows (`secure_delete`) and
+  truncates the write-ahead log after each deletion, so erased content does
+  not linger in free pages or log frames. While another connection is reading,
+  the log cannot be truncated; LearnWeave logs a warning and retries on later
+  writes and on close.
 
 Knowledge versions and the audit trail are kept so that past decisions remain
 explainable. Their claims are written from patterns and evidence, not copied
@@ -152,6 +158,11 @@ it: database backups, event sinks, logs of your own application, a model
 provider that already received the text, or skills already registered in
 AGSkillManager. Expire backups according to your retention policy and handle
 those systems separately.
+
+Restoring a backup taken before a deletion brings the deleted experiences
+back. Keep the deleted identifiers, for example from `experience.deleted`
+events, and repeat the deletions after a restore; deletion is idempotent, so
+repeating one that the backup already contains only reports `already_deleted`.
 
 ## Another database
 

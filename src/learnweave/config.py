@@ -298,6 +298,9 @@ class ModelConfig(FrozenModel):
         max_output_tokens: Token limit for one response.
         max_input_chars: Characters of untrusted content placed in one prompt.
         temperature: Sampling temperature.
+        min_claim_entailment: Confidence an NLI judgement needs before a
+            model-reworded claim counts as meaning the same as the detected
+            claim. Used only with ``Components(claim_entailment=...)``.
     """
 
     base_url: HttpUrl
@@ -307,6 +310,7 @@ class ModelConfig(FrozenModel):
     max_output_tokens: Annotated[int, Field(ge=16, le=32_000)] = 1_200
     max_input_chars: Annotated[int, Field(ge=500, le=200_000)] = 12_000
     temperature: Annotated[float, Field(ge=0.0, le=2.0)] = 0.0
+    min_claim_entailment: Annotated[float, Field(gt=0.5, le=1.0)] = 0.9
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> Self | None:

@@ -7,6 +7,9 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from retrievalloom.contracts.component import make_info
+from retrievalloom.contracts.models import NLIABC, NLIPair
+from retrievalloom.domain.retrieval import NLIJudgement, NLILabel
 
 from learnweave.config import ModelConfig, OperationLimits, RetryPolicy
 from learnweave.core.models import (
@@ -49,6 +52,10 @@ from tests.support import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from retrievalloom.contracts.component import ComponentInfo
+
     from learnweave import LearnWeave
     from learnweave.intelligence.models import Pattern
     from learnweave.knowledge.models import KnowledgeArtifact
@@ -633,6 +640,145 @@ async def test_claim_falls_back_on_failure(provider: ScriptedProvider, pattern: 
 
     assert drafted.claim == pattern.claim
     assert drafted.fallback_reason == "model call failed (ModelIntegrationError)"
+
+
+class ScriptedNLI(NLIABC):
+    """Answers each pair with a scripted label and confidence."""
+
+    def __init__(self, *answers: tuple[NLILabel, float], fail: bool = False) -> None:
+        self.answers = answers
+        self.fail = fail
+        self.pairs: list[NLIPair] = []
+
+    @property
+    def info(self) -> ComponentInfo:
+        return make_info(component="nli", implementation="scripted", version="1")
+
+    async def judge(self, pairs: Sequence[NLIPair]) -> Sequence[NLIJudgement]:
+        self.pairs.extend(pairs)
+        if self.fail:
+            raise RuntimeError("nli unavailable")
+        return [
+            NLIJudgement(
+                label=label,
+                confidence=confidence,
+                scores={label: confidence},
+                model_identity="scripted-nli",
+                hypothesis_ref=pair.hypothesis_ref,
+            )
+            for pair, (label, confidence) in zip(pairs, self.answers, strict=False)
+        ]
+
+
+REWORDED = (
+    "When error_code = 503, wait for 2 seconds, retry the request with exponential "
+    "backoff and verify the health endpoint; this worked in 13 of 14 recorded attempts (93%)."
+)
+ENTAILS = (NLILabel.ENTAILMENT, 0.97)
+
+
+def entailment_assistant(provider: ScriptedProvider, nli: NLIABC) -> ModelAssistant:
+    return ModelAssistant(
+        provider, MODEL, ExternalCaller(FAST), clock=lambda: START, entailment=nli
+    )
+
+
+async def test_claim_wording_confirmed_by_mutual_entailment_is_accepted(
+    provider: ScriptedProvider, pattern: Pattern
+) -> None:
+    nli = ScriptedNLI(ENTAILS, ENTAILS)
+    provider.script("draft_claim", {"claim": REWORDED})
+
+    drafted = await entailment_assistant(provider, nli).draft_claim(pattern)
+
+    assert drafted.claim == REWORDED
+    assert drafted.fallback_reason is None
+    assert drafted.model is not None
+    assert drafted.model.verified_by == "scripted-nli"
+    assert [(p.premise, p.hypothesis) for p in nli.pairs] == [
+        (pattern.claim, REWORDED),
+        (REWORDED, pattern.claim),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("answers", "problem"),
+    [
+        (
+            (ENTAILS, (NLILabel.NEUTRAL, 0.95)),
+            "meaning not confirmed: the wording drops meaning (neutral, 0.95)",
+        ),
+        (
+            ((NLILabel.CONTRADICTION, 0.99), ENTAILS),
+            "meaning not confirmed: the wording adds meaning (contradiction, 0.99)",
+        ),
+        (
+            ((NLILabel.ENTAILMENT, 0.6), ENTAILS),
+            "meaning not confirmed: the wording adds meaning (entailment, 0.60)",
+        ),
+        ((ENTAILS,), "meaning not confirmed: entailment check returned an invalid answer"),
+    ],
+)
+async def test_claim_wording_not_confirmed_by_entailment_is_rejected(
+    provider: ScriptedProvider,
+    pattern: Pattern,
+    answers: tuple[tuple[NLILabel, float], ...],
+    problem: str,
+) -> None:
+    provider.script("draft_claim", {"claim": REWORDED})
+
+    drafted = await entailment_assistant(provider, ScriptedNLI(*answers)).draft_claim(pattern)
+
+    assert drafted.claim == pattern.claim
+    assert drafted.model is None
+    assert drafted.fallback_reason == f"model wording rejected: {problem}"
+    assert drafted.rejected is not None
+    assert drafted.rejected.validation is ModelValidation.REJECTED
+
+
+async def test_claim_wording_with_mismatched_entailment_refs_is_rejected(
+    provider: ScriptedProvider, pattern: Pattern
+) -> None:
+    class Swapped(ScriptedNLI):
+        async def judge(self, pairs: Sequence[NLIPair]) -> Sequence[NLIJudgement]:
+            return list(reversed(await super().judge(pairs)))
+
+    provider.script("draft_claim", {"claim": REWORDED})
+
+    drafted = await entailment_assistant(provider, Swapped(ENTAILS, ENTAILS)).draft_claim(pattern)
+
+    assert drafted.claim == pattern.claim
+    assert drafted.fallback_reason == (
+        "model wording rejected: meaning not confirmed: entailment check returned an invalid answer"
+    )
+
+
+async def test_claim_wording_is_rejected_when_the_entailment_check_fails(
+    provider: ScriptedProvider, pattern: Pattern
+) -> None:
+    provider.script("draft_claim", {"claim": REWORDED})
+    nli = ScriptedNLI(fail=True)
+
+    drafted = await entailment_assistant(provider, nli).draft_claim(pattern)
+
+    assert drafted.claim == pattern.claim
+    assert drafted.fallback_reason == (
+        "model wording rejected: meaning not confirmed: entailment check failed (IntegrationError)"
+    )
+    assert drafted.rejected is not None
+    assert drafted.rejected.verified_by is None
+
+
+async def test_entailment_is_not_consulted_when_facts_already_differ(
+    provider: ScriptedProvider, pattern: Pattern
+) -> None:
+    nli = ScriptedNLI(ENTAILS, ENTAILS)
+    provider.script("draft_claim", {"claim": "Waiting and retrying fixes 503 errors."})
+
+    drafted = await entailment_assistant(provider, nli).draft_claim(pattern)
+
+    assert drafted.claim == pattern.claim
+    assert nli.pairs == []
 
 
 # --- review_summary -------------------------------------------------------------------------

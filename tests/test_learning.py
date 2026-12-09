@@ -39,6 +39,7 @@ from learnweave.learning import (
 )
 from tests.conftest import MODEL
 from tests.support import SCOPE, START, provenance
+from tests.test_assistant import ENTAILS, ScriptedNLI
 from tests.test_patterns import Scripted, draft, support
 
 if TYPE_CHECKING:
@@ -361,6 +362,27 @@ async def test_model_wording_is_used_only_when_it_preserves_the_numbers(
     plain = await harness.only(draft("y", type=PatternType.RECOVERY))
     assert plain.claim == "Claim y held in 6 of 8 cases."
     assert plain.model is None
+
+
+async def test_model_wording_checked_by_entailment_records_the_verifier(
+    make: Factory, clock: Clock, provider: ScriptedProvider
+) -> None:
+    detector = Scripted()
+    nli = ScriptedNLI(ENTAILS, ENTAILS)
+    lw = await make(
+        LearnWeaveConfig(model=MODEL, governance=GovernanceConfig(policies=POLICIES)),
+        model_provider=provider,
+        claim_entailment=nli,
+        detectors=(detector,),
+    )
+    provider.script("draft_claim", {"claim": "In 6 of 8 recorded cases claim x held."})
+
+    worded = await Harness(lw, detector, clock).only(draft("x"), model_wording=True)
+
+    assert worded.claim == "In 6 of 8 recorded cases claim x held."
+    assert worded.model is not None
+    assert worded.model.verified_by == "scripted-nli"
+    assert len(nli.pairs) == 2
 
 
 @pytest.mark.parametrize(

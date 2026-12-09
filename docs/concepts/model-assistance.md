@@ -50,8 +50,9 @@ eligibility, is deterministic.
 ## Claim validation
 
 When a model rewords a synthesized claim, the new wording is kept only if it
-preserves every fact of the original. The check is deterministic; it does not
-ask another model. Both texts are reduced to normalized facts, and quantities
+preserves every fact of the original. This check is deterministic and asks no
+other model (an optional [meaning check](#checking-meaning-with-an-nli-model)
+can be added). Both texts are reduced to normalized facts, and quantities
 are compared as multisets, so a repeated number must stay repeated and an added
 number is caught:
 
@@ -82,9 +83,32 @@ problem found, never the claim or the model's wording.
 
 The check is lexical and deliberately conservative. It rejects many valid
 paraphrases (such as "failed" for "did not succeed") rather than accept a
-changed fact, and it cannot establish that two sentences mean the same thing.
-Model-worded knowledge therefore still goes through governance and review like
-any other claim, and the wording never changes its evidence.
+changed fact, and on its own it cannot establish that two sentences mean the
+same thing.
+
+### Checking meaning with an NLI model
+
+To also check meaning, pass a RetrievalLoom NLI component (any `NLIABC`
+implementation, such as a local cross-encoder) as
+`Components(claim_entailment=...)`. After the lexical check passes, the
+rewording is judged in both directions: the original must entail the
+rewording (nothing added) and the rewording must entail the original (nothing
+dropped), each with at least `ModelConfig.min_claim_entailment` confidence
+(default 0.9). A neutral or contradicting judgement, low confidence, an invalid
+answer or a failed call all keep the deterministic claim. Accepted wording
+records the NLI model in `ModelProvenance.verified_by`.
+
+```python
+lw = LearnWeave(
+    LearnWeaveConfig(model=model_config),
+    components=Components(claim_entailment=my_nli),  # you own and initialize it
+)
+```
+
+An NLI model is itself a model: it lowers the chance that a changed meaning is
+accepted, but it does not prove equivalence. Model-worded knowledge therefore
+still goes through governance and review like any other claim, and the wording
+never changes its evidence.
 
 ## Provider boundary
 

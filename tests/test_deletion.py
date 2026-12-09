@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, override
 import pytest
 from pydantic import ValidationError
 
+from learnweave.core.runtime import EventSink
 from learnweave.errors import InvalidRequestError, StorageError
 from learnweave.evidence import AssessEvidenceRequest
 from learnweave.experiences import (
@@ -37,6 +38,7 @@ from learnweave.learning import SynthesizeKnowledgeRequest
 from learnweave.orchestration import RunLearningRequest
 from learnweave.repositories.base import Store
 from learnweave.repositories.memory import InMemoryRepository
+from learnweave.repositories.sqlite import SQLiteRepository
 from learnweave.temporal import ReassessmentHistoryRequest, ReassessmentTrigger
 from tests.support import (
     GOOD_STEPS,
@@ -51,8 +53,10 @@ from tests.support import (
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from pathlib import Path
 
     from learnweave import LearnWeave
+    from learnweave.core.runtime import LearnWeaveEvent
     from learnweave.experiences import DeletionImpact
     from learnweave.intelligence import DetectionContext, Pattern
     from learnweave.repositories.base import Operation
@@ -453,6 +457,44 @@ async def test_deletion_records_keep_no_erased_content_or_personal_identifiers(
         "affected_artifacts",
         "resolved",
     }
+
+
+class Events(EventSink):
+    def __init__(self) -> None:
+        self.published: list[LearnWeaveEvent] = []
+
+    @override
+    async def publish(self, event: LearnWeaveEvent) -> None:
+        self.published.append(event)
+
+
+async def test_sqlite_deletion_erases_content_and_announces_it_without_content(
+    make: Factory, tmp_path: Path
+) -> None:
+    path = tmp_path / "lw.db"
+    events = Events()
+    lw = await make(repository=SQLiteRepository(path), event_sink=events)
+    personal = recovery(900).model_copy(
+        update={"description": f"Recovered for {SENSITIVE}", "external_id": "run-900"}
+    )
+    (ingested,) = (
+        await lw.experiences.ingest(IngestExperiencesRequest(scope=SCOPE, experiences=(personal,)))
+    ).items
+
+    def on_disk() -> bytes:
+        return b"".join(file.read_bytes() for file in tmp_path.glob("lw.db*"))
+
+    assert SENSITIVE.encode() in on_disk()
+
+    await delete(lw, ingested.experience_id)
+    await delete(lw, ingested.experience_id)
+
+    assert SENSITIVE.encode() not in on_disk()
+    assert b"Recovered for" not in on_disk()
+    (event,) = [e for e in events.published if e.type == "experience.deleted"]
+    assert (event.scope, event.subject_id) == (SCOPE, ingested.experience_id)
+    assert event.data == {"reason": "data_subject_request"}
+    assert "Recovered" not in event.model_dump_json()
 
 
 @pytest.mark.parametrize("reason", ["Jane Roe asked us to forget her diagnosis", "", "gdpr"])

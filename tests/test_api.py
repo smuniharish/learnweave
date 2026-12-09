@@ -47,6 +47,7 @@ from learnweave.repositories import InMemoryRepository, SQLiteRepository
 from learnweave.skills import SkillCapabilityStatusRequest
 from tests.conftest import MODEL
 from tests.support import SCOPE, FakeGateway, ScriptedProvider, learn, provenance
+from tests.test_assistant import ScriptedNLI
 from tests.test_consumption import CLAIM, QUERY, propose_active
 
 if TYPE_CHECKING:
@@ -540,6 +541,8 @@ async def test_caller_provided_engine_stays_open(clock: Clock) -> None:
 async def test_model_configuration_selects_the_assistant(provider: ScriptedProvider) -> None:
     with pytest.raises(ConfigurationError, match=r"requires config\.model"):
         LearnWeave(components=Components(model_provider=provider))
+    with pytest.raises(ConfigurationError, match=r"entailment component requires config\.model"):
+        LearnWeave(components=Components(claim_entailment=ScriptedNLI()))
 
     lw = LearnWeave(LearnWeaveConfig(model=MODEL))
     assistant = lw._assistant

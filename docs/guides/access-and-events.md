@@ -143,6 +143,7 @@ The event types are:
 | --- | --- |
 | `experience.ingested` | An experience is accepted |
 | `experience.corrected` | An experience is corrected or superseded |
+| `experience.deleted` | An experience is deleted (details hold only the reason code) |
 | `knowledge.changed` | A knowledge artifact gains a version or changes status |
 | `learning.run_finished` | A learning run completes, fails or is cancelled |
 | `skill.proposed` | A skill promotion proposal is created |

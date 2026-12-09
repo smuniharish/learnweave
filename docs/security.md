@@ -79,8 +79,11 @@ outcomes, and records tombstones and audit events that do not copy the deleted
 content. The request takes a reason code, not free text, and the actor is kept
 as a pseudonymous identifier. In the same transaction, derived patterns are
 recomputed from the surviving experiences or retired, and derived knowledge is
-withdrawn for review. Evidence from deleted experiences stops counting.
-Deletion does not reach backups or systems outside LearnWeave's repository. See
+withdrawn for review. Evidence from deleted experiences stops counting. SQLite
+overwrites the deleted rows and truncates its write-ahead log, so the content
+does not remain in the database files.
+Deletion does not reach backups or systems outside LearnWeave's repository;
+repeat deletions after restoring an older backup. See
 [Durable storage](guides/storage.md#what-a-deletion-keeps).
 
 ## Operational guidance

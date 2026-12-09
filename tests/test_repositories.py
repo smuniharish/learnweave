@@ -393,11 +393,78 @@ async def test_sqlite_uses_wal_and_foreign_keys(tmp_path: Path) -> None:
         assert await texts(repository, field="tag", value="x") == []
 
 
+def database_bytes(path: Path) -> bytes:
+    return b"".join(file.read_bytes() for file in path.parent.glob(f"{path.name}*"))
+
+
+async def test_sqlite_deletion_leaves_no_copy_in_the_database_files(tmp_path: Path) -> None:
+    path = tmp_path / "lw.db"
+    async with SQLiteRepository(path) as repository:
+        await repository.commit([insert("a", "erase-me-7731", tag=("erase-me-tag",))])
+        await repository.commit([put("a", "erase-me-7731 revised", 1), insert("b", "kept")])
+        assert b"erase-me-7731" in database_bytes(path)
+
+        await repository.commit([Delete(kind="note", scope="t/n", id="a")])
+
+        assert b"erase-me" not in database_bytes(path)
+        assert (tmp_path / "lw.db-wal").stat().st_size == 0
+        assert await texts(repository) == ["kept"]
+    assert b"kept" in database_bytes(path)
+
+
+def test_clearing_the_log_reports_a_concurrent_reader(tmp_path: Path) -> None:
+    path = tmp_path / "lw.db"
+    with (
+        closing(sqlite3.connect(path, isolation_level=None, timeout=0)) as writer,
+        closing(sqlite3.connect(path, isolation_level=None, timeout=0)) as reader,
+    ):
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("CREATE TABLE t (x)")
+        reader.execute("BEGIN")
+        reader.execute("SELECT * FROM t").fetchall()
+        writer.execute("INSERT INTO t VALUES (1)")
+
+        assert sqlite_module._erase_log(writer) is False
+        reader.execute("COMMIT")
+        assert sqlite_module._erase_log(writer) is True
+
+
+async def test_sqlite_retries_clearing_the_log_until_it_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    results = iter([False, True, False, True])
+    calls: list[bool] = []
+
+    def flaky(connection: sqlite3.Connection) -> bool:
+        calls.append(next(results))
+        return calls[-1]
+
+    monkeypatch.setattr(sqlite_module, "_erase_log", flaky)
+    repository = SQLiteRepository(tmp_path / "lw.db")
+    await repository.initialize()
+    await repository.commit([insert("a"), insert("b")])
+    assert calls == []
+
+    await repository.commit([Delete(kind="note", scope="t/n", id="a")])
+    assert calls == [False]
+    assert "clearing deleted rows later" in caplog.text
+    await repository.commit([insert("c")])
+    assert calls == [False, True]
+    await repository.commit([insert("d")])
+    assert calls == [False, True]
+
+    await repository.commit([Delete(kind="note", scope="t/n", id="b")])
+    await repository.close()
+    assert calls == [False, True, False, True]
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX permissions")
 async def test_sqlite_creates_private_files(tmp_path: Path) -> None:
     path = tmp_path / "private" / "lw.db"
-    async with SQLiteRepository(path):
-        pass
+    async with SQLiteRepository(path) as repository:
+        await repository.commit([insert("a")])
+        sidecars = [path.with_name(f"lw.db{suffix}") for suffix in ("-wal", "-shm")]
+        assert {stat.S_IMODE(p.stat().st_mode) for p in sidecars} == {0o600}
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
 

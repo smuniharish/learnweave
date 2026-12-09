@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -55,6 +56,8 @@ _MIGRATIONS: tuple[tuple[int, str], ...] = (
 SCHEMA_VERSION = _MIGRATIONS[-1][0]
 """Schema version this release writes."""
 
+logger = logging.getLogger("learnweave")
+
 
 class _ConflictError(Exception):
     pass
@@ -83,6 +86,7 @@ class SQLiteRepository(Repository):
         self._connection: sqlite3.Connection | None = None
         self._lock = asyncio.Lock()
         self._mutex = threading.Lock()
+        self._erase_pending = False
 
     @property
     @override
@@ -114,6 +118,8 @@ class SQLiteRepository(Repository):
             if str(mode).lower() != "wal":
                 raise StorageError(f"SQLite could not enable write-ahead logging (mode {mode})")
             connection.execute("PRAGMA synchronous=FULL")
+            # Deleted and overwritten rows are zeroed instead of lingering in free pages.
+            connection.execute("PRAGMA secure_delete=ON")
             connection.execute("PRAGMA foreign_keys=ON")
             connection.execute("PRAGMA busy_timeout=5000")
             connection.execute(
@@ -151,6 +157,9 @@ class SQLiteRepository(Repository):
     def _close(self) -> None:
         with self._mutex:
             if self._connection is not None:
+                if self._erase_pending:
+                    # Best effort: SQLite also checkpoints the log when the last connection closes.
+                    self._erase_pending = not _erase_log(self._connection)
                 self._connection.close()
                 self._connection = None
 
@@ -235,6 +244,10 @@ class SQLiteRepository(Repository):
             except BaseException:
                 connection.rollback()
                 raise
+            if self._erase_pending or any(isinstance(op, Delete) for op in operations):
+                self._erase_pending = not _erase_log(connection)
+                if self._erase_pending:
+                    logger.warning("write-ahead log is in use; clearing deleted rows later")
 
         try:
             await self._run(work)
@@ -244,6 +257,16 @@ class SQLiteRepository(Repository):
 
 def _applied(connection: sqlite3.Connection) -> set[int]:
     return {row[0] for row in connection.execute("SELECT version FROM schema_migrations")}
+
+
+def _erase_log(connection: sqlite3.Connection) -> bool:
+    """Move committed pages into the database and empty the write-ahead log.
+
+    The log still holds earlier images of deleted rows until it is reset.
+    Returns whether it was reset; a concurrent reader can prevent it.
+    """
+    (busy, _, _) = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    return not busy
 
 
 def _create_private(path: Path) -> None:

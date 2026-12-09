@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     from types import TracebackType
 
     from retrievalloom import RetrievalEngine
+    from retrievalloom.contracts.models import NLIABC
     from skill_manager import SkillManager
 
     from learnweave.core.runtime import AccessPolicy, EventSink
@@ -111,6 +112,11 @@ class Components:
         model_provider: Model provider. Defaults to the chat-completions
             provider when ``config.model`` is set. Requires ``config.model``.
             LearnWeave closes it; a provider closes only clients it created.
+        claim_entailment: A RetrievalLoom NLI component (`NLIABC`). When set,
+            a model-reworded claim is used only if it and the detected claim
+            entail each other with at least
+            ``config.model.min_claim_entailment`` confidence. Requires
+            ``config.model``. The caller owns and initializes it.
         clock: Returns the current aware time.
         access_policy: Decides whether a principal may perform an operation.
             Defaults to `AllowAllPolicy`, which production deployments reject.
@@ -123,6 +129,7 @@ class Components:
     skill_gateway: SkillGateway | None = None
     skill_manager: SkillManager | None = None
     model_provider: ModelProvider | None = None
+    claim_entailment: NLIABC | None = None
     clock: Callable[[], datetime] = utc_now
     access_policy: AccessPolicy = field(default_factory=AllowAllPolicy)
     event_sink: EventSink | None = None
@@ -169,7 +176,7 @@ class LearnWeave:
             access_policy=parts.access_policy,
             event_sink=parts.event_sink,
         )
-        self._assistant = _assistant(self.config, parts.model_provider, caller, parts.clock)
+        self._assistant = _assistant(self.config, parts, caller)
         ledger = KnowledgeLedger(runtime)
         assessor = Assessor(runtime)
         self._index = RetrievalLoomIndex(
@@ -388,18 +395,21 @@ def _require_production_ready(config: LearnWeaveConfig, parts: Components) -> No
 
 
 def _assistant(
-    config: LearnWeaveConfig,
-    provider: ModelProvider | None,
-    caller: ExternalCaller,
-    clock: Callable[[], datetime],
+    config: LearnWeaveConfig, parts: Components, caller: ExternalCaller
 ) -> ModelAssistant | None:
     if config.model is None:
-        if provider is not None:
+        if parts.model_provider is not None:
             raise ConfigurationError("a model provider requires config.model")
+        if parts.claim_entailment is not None:
+            raise ConfigurationError("a claim entailment component requires config.model")
         return None
     from learnweave.integrations.assistant import ModelAssistant
     from learnweave.integrations.llm import ChatCompletionsProvider
 
     return ModelAssistant(
-        provider or ChatCompletionsProvider(config.model), config.model, caller, clock
+        parts.model_provider or ChatCompletionsProvider(config.model),
+        config.model,
+        caller,
+        parts.clock,
+        entailment=parts.claim_entailment,
     )

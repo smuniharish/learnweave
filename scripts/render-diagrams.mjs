@@ -184,10 +184,34 @@ if (checkOnly) {
   console.log(`${files.length} diagrams are current.`);
 } else {
   await Promise.all(orphanImages.map((name) => fs.rm(join(outputDirectory, name))));
-  const cli = await installedCli();
+  // Re-render only what changed: Chrome builds differ in PNG bytes, so re-rendering
+  // unchanged diagrams would churn images that are already correct.
+  const force = process.argv.includes("--force");
+  const previous = existsSync(manifestPath) ? JSON.parse(await fs.readFile(manifestPath, "utf8")) : {};
+  const settingsChanged =
+    previous.mermaidVersion !== requiredMermaidVersion ||
+    JSON.stringify(previous.renderOptions) !== JSON.stringify(renderOptions) ||
+    previous.configChecksum !== (await checksum(configPath));
+  const stale = [];
   for (const source of files) {
-    await render(cli, source, join(outputDirectory, imageName(source)));
+    const output = join(outputDirectory, imageName(source));
+    const recorded = previous.diagrams?.[relative(sourceDirectory, source).replace(/\\/g, "/")];
+    const current =
+      !force &&
+      !settingsChanged &&
+      recorded &&
+      existsSync(output) &&
+      recorded.source === (await checksum(source)) &&
+      recorded.output === (await imageChecksum(output));
+    if (!current) stale.push(source);
+  }
+  if (stale.length > 0) {
+    const cli = await installedCli();
+    for (const source of stale) {
+      await render(cli, source, join(outputDirectory, imageName(source)));
+    }
   }
   const manifest = await manifestFor(await renderedChecksums());
   await fs.writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+  console.log(`Rendered ${stale.length} of ${files.length} diagrams.`);
 }

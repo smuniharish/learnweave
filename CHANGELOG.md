@@ -85,23 +85,32 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   direction, polarity, outcome, exclusivity, alternatives and vocabulary, and
   rejects hidden or control characters.
 - Tests that every exported name resolves, is unique and is documented.
+- `Components(claim_entailment=...)`: an optional RetrievalLoom NLI component.
+  A model-reworded claim is then used only when it and the detected claim
+  entail each other with at least `ModelConfig.min_claim_entailment`
+  confidence (default 0.9); otherwise, or when the check fails, the detected
+  claim is kept. `ModelProvenance.verified_by` records the NLI model.
+- SQLite deletes with `secure_delete` and truncates the write-ahead log after a
+  deletion, so erased content does not linger in free pages or log frames. If a
+  reader holds the log open, truncation is retried on later writes and on
+  close.
+- A content-free `experience.deleted` event for each newly deleted experience,
+  carrying only the reason code.
+- `node scripts/render-diagrams.mjs` re-renders only diagrams whose source,
+  theme, renderer version or image changed; `--force` re-renders all of them.
 
 ### Changed
 
-- **Breaking:** the last `GovernanceConfig` policy must select every artifact
-  (no `knowledge_types`, no `namespaces`, `min_risk` `low`). Previously an
-  artifact no policy selected was governed by the last policy even when it was
-  written for other knowledge. Append a catch-all policy to custom
-  configurations.
+- The last `GovernanceConfig` policy must select every artifact (no
+  `knowledge_types`, no `namespaces`, `min_risk` `low`), so an artifact is never
+  governed by a policy written for other knowledge.
 - Authorization fails closed: a policy that raises or returns anything other
   than `True` denies the operation.
-- **Breaking:** `DeleteExperiencesRequest.reason` is a `DeletionReason` code
-  instead of free text, and deletion records keep the actor as given only when
-  it is not an e-mail address, which is stored as a pseudonym. Free-text
+- `DeleteExperiencesRequest.reason` is a `DeletionReason` code rather than free
+  text, and deletion records store an e-mail actor as a pseudonym. Free-text
   justifications tended to repeat the content being erased.
-- **Breaking:** `Deployment.PRODUCTION` requires a repository whose
-  `durability` is `Durability.DURABLE`. Custom repositories must declare it;
-  previously any custom repository was accepted.
+- `Deployment.PRODUCTION` requires a repository whose `durability` is
+  `Durability.DURABLE`; custom repositories must declare it.
 - Learning-run stages are authorized with the principal that started the run,
   including automatic skill promotion.
 - SQLite requires write-ahead logging with `synchronous=FULL`, creates new

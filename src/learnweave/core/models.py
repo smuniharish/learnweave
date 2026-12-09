@@ -232,6 +232,8 @@ class ModelProvenance(FrozenModel):
         generated_at: When the output was received.
         validation: Whether the output passed local validation.
         validation_detail: Why the output was rejected.
+        verified_by: Model that confirmed the output means the same as its
+            source, such as an NLI model; ``None`` when no such check ran.
     """
 
     model: Label
@@ -244,6 +246,7 @@ class ModelProvenance(FrozenModel):
     generated_at: AwareDatetime | None = None
     validation: ModelValidation = ModelValidation.ACCEPTED
     validation_detail: Annotated[str, StringConstraints(max_length=2000)] | None = None
+    verified_by: Label | None = None
 
 
 class Provenance(FrozenModel):
