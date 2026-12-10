@@ -182,9 +182,7 @@ pending across failures and restarts:
 ```python
 from learnweave.experiences import DeliverDeletionEventsRequest
 
-report = await lw.experiences.deliver_deletion_events(
-    DeliverDeletionEventsRequest(scope=scope)
-)
+report = await lw.experiences.deliver_deletion_events(DeliverDeletionEventsRequest(scope=scope))
 ```
 
 Run this periodically, for example from the same scheduler that runs learning.
