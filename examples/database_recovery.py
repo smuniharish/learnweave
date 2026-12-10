@@ -89,7 +89,7 @@ async def main() -> None:
                 artifact_id=proposed.id,
                 expected_version=proposed.version,
                 decision=ReviewDecision.APPROVE,
-                reviewer="head-of-data",
+                principal="head-of-data",
                 reason="drills confirm the runbook",
             )
         )

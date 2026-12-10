@@ -1,7 +1,9 @@
 """User preference: learned, governed knowledge that is not a skill.
 
 Repeated feedback from one customer becomes preference knowledge that agents
-can retrieve for that customer. Preferences describe what someone wants, not
+can retrieve for that customer. Each statement is recorded as a verified,
+first-person observation: the customer is the authority on their own
+preference. Without that, the pattern stays unverified and is not proposed. Preferences describe what someone wants, not
 how to do something, so skill eligibility reports why it is not a skill.
 
 Illustrative only: the data is synthetic and the scenario demonstrates
@@ -18,7 +20,14 @@ from learnweave import Components, LearnWeave, LearnWeaveConfig, Scope
 from learnweave.config import SkillsConfig
 from learnweave.consumption import RetrieveKnowledgeRequest
 from learnweave.core import Provenance, SourceKind
-from learnweave.experiences import ExperienceInput, ExperienceType, IngestExperiencesRequest
+from learnweave.experiences import (
+    ExperienceInput,
+    ExperienceType,
+    IngestExperiencesRequest,
+    ObservationCategory,
+    ObservationInput,
+    VerificationStatus,
+)
 from learnweave.governance import ReviewDecision, ReviewKnowledgeRequest, ReviewQueueRequest
 from learnweave.knowledge import KnowledgeType
 from learnweave.orchestration import RunLearningRequest
@@ -40,6 +49,14 @@ def feedback(index: int, preference: str) -> ExperienceInput:
         context={"preference": preference},
         actor_ref="customer-42",
         provenance=Provenance(source_id=f"feedback-{channel}", source_kind=SourceKind.HUMAN),
+        observations=(
+            ObservationInput(
+                category=ObservationCategory.FEEDBACK,
+                description=f"The customer stated they prefer {preference}",
+                values={"preference": preference},
+                verification=VerificationStatus.VERIFIED,
+            ),
+        ),
         external_id=f"feedback-{index}",
     )
 
@@ -64,7 +81,7 @@ async def main() -> None:
                 artifact_id=pending.id,
                 expected_version=pending.version,
                 decision=ReviewDecision.APPROVE,
-                reviewer="account-manager",
+                principal="account-manager",
                 reason="confirmed with the customer",
             )
         )

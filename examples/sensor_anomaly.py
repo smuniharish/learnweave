@@ -58,6 +58,7 @@ def reading(index: int, value: float, *, safety_stop: bool = False) -> Experienc
         outcome=OutcomeInput(
             status=OutcomeStatus.FAILURE if safety_stop else OutcomeStatus.SUCCESS,
             evaluator="plc-monitor",
+            provenance=Provenance(source_id="plc-monitor", source_kind=SourceKind.SENSOR),
             metrics=(Metric(name="vibration_mm_s", value=value, unit="mm/s"),),
         ),
     )
@@ -125,7 +126,7 @@ async def main() -> None:
                 artifact_id=constraint.id,
                 expected_version=constraint.version,
                 decision=ReviewDecision.APPROVE,
-                reviewer="plant-safety-manager",
+                principal="plant-safety-manager",
                 reason="lock out press-line-3 above 10 mm/s",
             )
         )

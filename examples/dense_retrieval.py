@@ -184,6 +184,7 @@ def attempt(index: int, *, certificate: bool = False) -> ExperienceInput:
         outcome=OutcomeInput(
             status=OutcomeStatus.SUCCESS if index != 3 else OutcomeStatus.FAILURE,
             evaluator="http-monitor",
+            provenance=Provenance(source_id="http-monitor", source_kind=SourceKind.TOOL),
         ),
     )
 
@@ -202,7 +203,7 @@ async def learn_and_ask(components: Components) -> RetrievedKnowledge:
                     artifact_id=candidate.id,
                     expected_version=candidate.version,
                     decision=ReviewDecision.APPROVE,
-                    reviewer="sre-lead",
+                    principal="sre-lead",
                     reason="matches the runbook",
                 )
             )

@@ -13,7 +13,7 @@ from learnweave.evaluation import (
     RecordUsageRequest,
     UsageRecorded,
 )
-from learnweave.evidence import RecordEvidenceRequest
+from learnweave.evidence import EffectDirection, RecordEvidenceRequest
 from learnweave.evidence.models import difference_confidence, wilson_interval
 from learnweave.governance import LifecycleAction
 from learnweave.knowledge import KnowledgeStatus, UsageOutcome
@@ -103,6 +103,7 @@ async def test_effectiveness_compares_applied_uses_with_a_baseline(
     low, high = wilson_interval(4, 5)
     assert measured.applied_success_interval == (round(low, 6), round(high, 6))
     assert measured.lift_confidence == round(difference_confidence(4, 5, 2, 4), 6)
+    assert measured.effect is EffectDirection.INSUFFICIENT_EVIDENCE, "9 uses cannot show a lift"
     assert measured.sufficient
     assert await auto.evaluation._evaluation.measure(SCOPE, active.id) == measured
 
@@ -124,6 +125,7 @@ async def test_effectiveness_without_usage_or_baseline_is_undetermined(
     assert (applied_only.applied, applied_only.applied_success_rate) == (1, 1.0)
     assert applied_only.lift is None
     assert applied_only.lift_confidence is None
+    assert applied_only.effect is unused.effect is None
     assert not applied_only.sufficient
 
 

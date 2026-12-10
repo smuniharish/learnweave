@@ -16,8 +16,21 @@ from datetime import UTC as _UTC
 from itertools import combinations
 from typing import TYPE_CHECKING, ClassVar, TypedDict, override
 
-from learnweave.core.models import Condition, ConditionOperator, RiskLevel, Volatility
-from learnweave.experiences.models import EvaluationMethod, ExperienceType, OutcomeStatus
+from learnweave.core.models import (
+    Condition,
+    ConditionOperator,
+    ProvenanceOrigin,
+    RiskLevel,
+    Volatility,
+)
+from learnweave.evidence.models import TrendDirection, TrendStatistic, fit_trend
+from learnweave.experiences.models import (
+    EvaluationMethod,
+    ExperienceType,
+    ObservationBasis,
+    OutcomeStatus,
+    VerificationStatus,
+)
 from learnweave.intelligence.models import (
     MAX_REFERENCES,
     Detection,
@@ -101,12 +114,15 @@ def _support(
     baseline_rate: float | None = None,
     rate: float | None = None,
     baseline_size: int = 0,
+    trend: TrendStatistic | None = None,
 ) -> SupportStatistics:
     observed = len(matches) / sample_size if rate is None else rate
     model_assisted = sum(
         view.outcome is not None and view.outcome.method is EvaluationMethod.MODEL_ASSISTED
         for view in matches
     )
+    model_derived = sum(_model_derived(view) for view in matches)
+    verified = sum(_verified(view) for view in matches)
     sources = {view.experience.provenance.source_id for view in matches}
     lift = None
     if baseline_rate is not None:
@@ -121,6 +137,46 @@ def _support(
         independent_sources=len(sources),
         sources=tuple(sorted(sources))[:MAX_REFERENCES],
         model_assisted_share=round(model_assisted / len(matches), 6) if matches else 0.0,
+        model_derived_share=round(model_derived / len(matches), 6) if matches else 0.0,
+        verified_share=round(verified / len(matches), 6) if matches else 0.0,
+        trend=trend,
+    )
+
+
+def _model_derived(view: ExperienceView) -> bool:
+    return view.experience.provenance.model_derived or (
+        view.outcome is not None and view.outcome.provenance.model_derived
+    )
+
+
+def _verified(view: ExperienceView) -> bool:
+    """Return whether an independent, non-model process established this experience.
+
+    An outcome reported by the experience's own producer is a claim, not a
+    verification. One of these must establish it, without model involvement:
+    a human evaluation; a direct or metric-based evaluation captured by a
+    system other than the producer; or a verified direct observation.
+    """
+    outcome = view.outcome
+    if _model_derived(view):
+        return False
+    if outcome is not None:
+        if outcome.method is EvaluationMethod.MODEL_ASSISTED:
+            return False
+        origin = outcome.provenance.origin
+        if outcome.method is EvaluationMethod.HUMAN and origin is ProvenanceOrigin.HUMAN_AUTHORED:
+            return True
+        if (
+            outcome.method in {EvaluationMethod.DIRECT, EvaluationMethod.METRIC_BASED}
+            and origin is ProvenanceOrigin.SYSTEM_OBSERVED
+            and outcome.provenance.source_id != view.experience.provenance.source_id
+        ):
+            return True
+    return any(
+        observation.verification is VerificationStatus.VERIFIED
+        and observation.basis is ObservationBasis.DIRECT
+        and not observation.provenance.model_derived
+        for observation in view.observations
     )
 
 
@@ -705,14 +761,16 @@ class TrendDetector(PatternDetector):
         ]
         values = [value for value, _ in ordered]
         mean = statistics.fmean(values)
-        if len(set(days)) < 3 or len(set(values)) < 2 or mean == 0:
+        if len(set(days)) < 3 or mean == 0:
             return None
-        slope, _ = statistics.linear_regression(days, values)
-        r_squared = statistics.correlation(days, values) ** 2
+        fit = fit_trend(days, values)
+        if fit is None or fit.direction is TrendDirection.FLAT or not fit.robust:
+            return None
+        slope, r_squared = fit.slope, fit.r_squared
         relative = slope / abs(mean)
         if abs(relative) < context.config.trend_min_relative_slope or r_squared < 0.5:
             return None
-        direction = "increasing" if slope > 0 else "decreasing"
+        direction = fit.direction.value
         where = "" if not conditions else f" when {conditions[0].describe()}"
         views = [view for _, view in ordered]
         unit = _unit(views[0], metric)
@@ -725,19 +783,21 @@ class TrendDetector(PatternDetector):
                 f"({slope:+.4g}{unit} per day)."
             ),
             explanation=(
-                f"Least-squares fit over {len(points)} measurements with coefficient of determination "
-                f"{r_squared:.2f}; the support rate reports that coefficient."
+                f"Least-squares fit over {len(points)} measurements: slope {slope:+.4g}{unit} per day "
+                f"(95% interval {fit.slope_low:+.4g} to {fit.slope_high:+.4g}), coefficient of "
+                f"determination {r_squared:.2f}; the sign holds when any one measurement is left out."
             ),
             representation={
                 "metric": metric,
                 "slope_per_day": round(slope, 9),
                 "relative_slope_per_day": round(relative, 9),
                 "r_squared": round(r_squared, 6),
+                "slope_standard_error": round(fit.slope_standard_error, 9),
                 "direction": direction,
             },
             conditions=conditions,
             experience_ids=_refs(views),
-            support=_support(views, len(views), rate=min(r_squared, 1.0)),
+            support=_support(views, len(views), trend=fit),
             stability=StabilityAssessment(early_rate=None, late_rate=None, drift=0.0, stable=True),
             detection=Detection(
                 detector=self.name, method="least_squares_trend", parameters={"metric": metric}

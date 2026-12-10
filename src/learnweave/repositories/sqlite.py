@@ -54,6 +54,14 @@ _MIGRATIONS: tuple[tuple[int, str], ...] = (
     ),
 )
 SCHEMA_VERSION = _MIGRATIONS[-1][0]
+_SELECT_ANY = (
+    "SELECT DISTINCT r.kind, r.scope, r.id, r.revision, r.digest, r.data "
+    "FROM records r JOIN record_index i "
+    "ON i.kind = r.kind AND i.scope = r.scope AND i.id = r.id "
+    "WHERE r.kind = ? AND r.scope = ? AND i.field = ?"
+)
+_BATCH = 500
+"""Index values per ``IN`` query, well below SQLite's bound-parameter limit."""
 """Schema version this release writes."""
 
 logger = logging.getLogger("learnweave")
@@ -217,6 +225,59 @@ class SQLiteRepository(Repository):
         if limit is not None:
             sql += " LIMIT ?"
             params = (*params, limit)
+
+        def work(connection: sqlite3.Connection) -> list[StoredRecord]:
+            return [_row(row) for row in connection.execute(sql, params)]
+
+        return await self._run(work)
+
+    @override
+    async def find_any(
+        self, kind: str, scope: str, *, field: str, values: Sequence[str]
+    ) -> list[StoredRecord]:
+        wanted = sorted(set(values))
+
+        def work(connection: sqlite3.Connection) -> list[StoredRecord]:
+            found: dict[str, StoredRecord] = {}
+            for start in range(0, len(wanted), _BATCH):
+                chunk = wanted[start : start + _BATCH]
+                marks = ", ".join("?" * len(chunk))
+                # Only "?" placeholders are interpolated; every value is bound.
+                query = f"{_SELECT_ANY} AND i.value IN ({marks})"
+                rows = connection.execute(query, (kind, scope, field, *chunk))
+                for row in rows:
+                    record = _row(row)
+                    found[record.id] = record
+            return [found[key] for key in sorted(found)]
+
+        return await self._run(work)
+
+    @override
+    async def page(
+        self,
+        kind: str,
+        scope: str,
+        *,
+        field: str,
+        limit: int,
+        lower: str | None = None,
+        below: tuple[str, str] | None = None,
+    ) -> list[StoredRecord]:
+        # Served by the record_index primary key (kind, scope, field, value, id).
+        sql = (
+            "SELECT r.kind, r.scope, r.id, r.revision, r.digest, r.data FROM record_index i "
+            "JOIN records r ON r.kind = i.kind AND r.scope = i.scope AND r.id = i.id "
+            "WHERE i.kind = ? AND i.scope = ? AND i.field = ?"
+        )
+        params: tuple[object, ...] = (kind, scope, field)
+        if lower is not None:
+            sql += " AND i.value >= ?"
+            params = (*params, lower)
+        if below is not None:
+            sql += " AND (i.value < ? OR (i.value = ? AND i.id < ?))"
+            params = (*params, below[0], below[0], below[1])
+        sql += " ORDER BY i.value DESC, i.id DESC LIMIT ?"
+        params = (*params, limit)
 
         def work(connection: sqlite3.Connection) -> list[StoredRecord]:
             return [_row(row) for row in connection.execute(sql, params)]

@@ -43,6 +43,7 @@ from skill_manager import (
 
 from learnweave.errors import OptionalDependencyError, SkillIntegrationError
 from learnweave.skills.gateway import SkillGateway, SkillState
+from learnweave.skills.models import MAX_SKILL_INSTRUCTIONS
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -53,7 +54,6 @@ if TYPE_CHECKING:
 COMPONENT = "agskillmanager"
 PROPOSAL_KEY = "learnweave_proposal_id"
 SUPPORTED_MAJOR = 3
-_MAX_INSTRUCTIONS = 100
 _PERMANENT = (
     SkillApprovalError,
     SkillConflictError,
@@ -82,7 +82,14 @@ def require_supported_version() -> None:
 
 
 def skill_content(proposal: SkillPromotionProposal) -> Skill:
-    """Return the AGSkillManager skill content for a proposal."""
+    """Return the AGSkillManager skill content for a proposal.
+
+    Every precondition, step, postcondition and safety constraint is kept.
+
+    Raises:
+        SkillIntegrationError: The content does not fit a skill; it is never
+            truncated, and the failure is permanent.
+    """
     instructions = [
         *(f"Precondition: {item}" for item in proposal.preconditions),
         *proposal.steps,
@@ -92,14 +99,20 @@ def skill_content(proposal: SkillPromotionProposal) -> Skill:
     applies = "; ".join(condition.describe() for condition in proposal.conditions)
     if applies:
         instructions.insert(0, f"Applies only when: {applies}")
+    if len(instructions) > MAX_SKILL_INSTRUCTIONS:
+        raise SkillIntegrationError(
+            COMPONENT,
+            f"skill needs {len(instructions)} instructions, more than {MAX_SKILL_INSTRUCTIONS}",
+            retryable=False,
+        )
     return Skill(
         metadata=SkillMetadata(
             name=proposal.name,
             version=f"{proposal.artifact_version}.0.0",
-            description=proposal.description[:1_000],
+            description=proposal.description,
             tags=("learnweave", proposal.risk.value),
         ),
-        instructions=tuple(instructions[:_MAX_INSTRUCTIONS]),
+        instructions=tuple(instructions),
         capabilities=tuple(SkillCapability(name=name) for name in proposal.required_capabilities),
         provenance=SkillProvenance(
             origin=SkillOrigin.SYSTEM,
@@ -240,7 +253,7 @@ class AGSkillManagerGateway(SkillGateway):
             lambda: ApproveSkillRequest(
                 skill_id=skill_id,
                 reviewer=reviewer,
-                reason=reason[:1_000],
+                reason=reason,
                 idempotency_key=idempotency_key,
             ),
         )
@@ -256,7 +269,7 @@ class AGSkillManagerGateway(SkillGateway):
             lambda: RejectSkillRequest(
                 skill_id=skill_id,
                 reviewer=reviewer,
-                feedback=reason[:1_000],
+                feedback=reason,
                 idempotency_key=idempotency_key,
             ),
         )

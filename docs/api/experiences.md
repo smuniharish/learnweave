@@ -9,9 +9,19 @@ correct, verify, interpret and delete them. Import from `learnweave.experiences`
 
 ::: learnweave.experiences.models.DeletedExperience
 
+::: learnweave.experiences.requests.DeliverDeletionEventsRequest
+
+::: learnweave.experiences.models.DeletionEvent
+
+::: learnweave.experiences.requests.DeletionEventsRequest
+
 ::: learnweave.experiences.requests.DeletionImpact
 
 ::: learnweave.experiences.models.DeletionReason
+
+::: learnweave.experiences.requests.DeliveryReport
+
+::: learnweave.experiences.models.DeliveryState
 
 ::: learnweave.experiences.models.EvaluationMethod
 

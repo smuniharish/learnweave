@@ -9,14 +9,23 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import UTC, timedelta
 from enum import StrEnum
 from typing import TYPE_CHECKING, Annotated, ClassVar, override
 
 from pydantic import AwareDatetime, Field
 
-from learnweave.core.models import FrozenModel, Identifier, Request, Scope, new_id, stable_id
+from learnweave.core.models import (
+    FrozenModel,
+    Identifier,
+    Request,
+    Scope,
+    fingerprint,
+    new_id,
+    stable_id,
+)
 from learnweave.core.runtime import Action
-from learnweave.errors import LearnWeaveError, NotFoundError
+from learnweave.errors import ConflictError, LearnWeaveError, NotFoundError
 from learnweave.intelligence.service import DiscoverPatternsRequest
 from learnweave.learning.service import SynthesizeKnowledgeRequest
 from learnweave.repositories.base import IndexValues, Record, Store, index_of
@@ -24,6 +33,7 @@ from learnweave.temporal.service import ReassessmentTrigger
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
+    from datetime import datetime
 
     from learnweave.consumption.service import ConsumptionService
     from learnweave.core.runtime import Runtime
@@ -99,10 +109,14 @@ class LearningRun(Record):
         status: Processing state.
         stages: Stage results so far.
         idempotency_key: Key that makes repeated submissions return this run.
+        request_fingerprint: Canonical hash of the request a key was first used
+            with; reusing the key for a different request is a conflict.
         actor: Who started it.
         started_at: Start time.
         finished_at: End time.
         attempts: Number of times the run was started; above 1 after a resume.
+        lease_expires_at: While running, when the current attempt is presumed
+            dead and may be resumed; until then another caller gets the run back.
         revision: Number of changes.
     """
 
@@ -111,10 +125,12 @@ class LearningRun(Record):
     status: RunStatus
     stages: tuple[StageResult, ...] = ()
     idempotency_key: str | None = None
+    request_fingerprint: str | None = None
     actor: str
     started_at: AwareDatetime
     finished_at: AwareDatetime | None = None
     attempts: int = 1
+    lease_expires_at: AwareDatetime | None = None
     revision: int = 1
 
     @override
@@ -131,8 +147,9 @@ class RunLearningRequest(Request):
         since: Window start for incremental discovery.
         until: Window end for incremental discovery.
         model_wording: Let the configured model reword synthesized claims.
-        idempotency_key: Repeating a key returns the finished run, or resumes
-            one that was interrupted.
+        idempotency_key: Repeating a key with the same request returns the
+            finished run, or resumes one that was interrupted. Reusing it for a
+            different request raises `ConflictError`.
         actor: Who starts the run.
     """
 
@@ -162,6 +179,8 @@ class ListRunsRequest(Request):
 
 _Stage = tuple[str, "Callable[[], Awaitable[dict[str, int]]]", tuple[str, ...]]
 _FINISHED = frozenset({RunStatus.COMPLETED, RunStatus.PARTIAL})
+# Margin past the run timeout for the owner to record its result.
+_LEASE_GRACE = timedelta(seconds=30)
 
 
 class OrchestrationService:
@@ -196,8 +215,8 @@ class OrchestrationService:
         await runtime.authorize(request.principal, request.scope, Action.LEARN, "learning.run")
         lock = self._locks.setdefault(request.scope.key, asyncio.Lock())
         async with lock:
-            run, revision = await self._open(request)
-            if run.status in _FINISHED and revision > 0:
+            run, execute = await self._open(request)
+            if not execute:
                 return run
             stages: list[StageResult] = []
             try:
@@ -245,27 +264,16 @@ class OrchestrationService:
         runs.sort(key=lambda run: (run.started_at, run.id), reverse=True)
         return runs[: request.limit]
 
-    async def _open(self, request: RunLearningRequest) -> tuple[LearningRun, int]:
-        """Return the run to execute and its stored revision (0 when new)."""
+    async def _open(self, request: RunLearningRequest) -> tuple[LearningRun, bool]:
+        """Return the run and whether this call should execute its stages."""
         store = self._runtime.store
-        now = self._runtime.clock()
         actor = request.principal or request.actor
+        identity = None if request.idempotency_key is None else _identity(request, actor)
         if request.idempotency_key is not None:
             run_id = stable_id("run", request.scope.key, request.idempotency_key)
             found = await store.get_with_revision(LearningRun, request.scope, run_id)
             if found is not None:
-                run, revision = found
-                if run.status in _FINISHED:
-                    return run, revision
-                resumed = run.evolve(
-                    status=RunStatus.RUNNING,
-                    stages=(),
-                    attempts=run.attempts + 1,
-                    revision=revision + 1,
-                    finished_at=None,
-                )
-                await store.commit([Store.put(resumed, expected_revision=revision)])
-                return resumed, 0
+                return await self._resume(*found, identity)
         else:
             run_id = new_id("run")
         run = LearningRun(
@@ -274,23 +282,62 @@ class OrchestrationService:
             kind=request.kind,
             status=RunStatus.RUNNING,
             idempotency_key=request.idempotency_key,
+            request_fingerprint=identity,
             actor=actor,
-            started_at=now,
+            started_at=self._runtime.clock(),
+            lease_expires_at=self._lease(),
         )
-        await store.commit(
-            [
-                Store.put(run, expected_revision=0),
-                self._runtime.audit(
-                    request.scope,
-                    subject_kind="learning_run",
-                    subject_id=run.id,
-                    action="run.started",
-                    actor=actor,
-                    details={"kind": request.kind.value},
-                ),
-            ]
+        try:
+            await store.commit(
+                [
+                    Store.put(run, expected_revision=0),
+                    self._runtime.audit(
+                        request.scope,
+                        subject_kind="learning_run",
+                        subject_id=run.id,
+                        action="run.started",
+                        actor=actor,
+                        details={"kind": request.kind.value},
+                    ),
+                ]
+            )
+        except ConflictError:
+            # Another process started the same key first; never run it twice.
+            found = await store.get_with_revision(LearningRun, request.scope, run_id)
+            assert found is not None
+            _require_same(found[0], identity)
+            return found[0], False
+        return run, True
+
+    async def _resume(
+        self, run: LearningRun, revision: int, identity: str | None
+    ) -> tuple[LearningRun, bool]:
+        _require_same(run, identity)
+        if run.status in _FINISHED:
+            return run, False
+        live = run.lease_expires_at is not None and self._runtime.clock() < run.lease_expires_at
+        if run.status is RunStatus.RUNNING and live:
+            return run, False
+        resumed = run.evolve(
+            status=RunStatus.RUNNING,
+            stages=(),
+            attempts=run.attempts + 1,
+            revision=revision + 1,
+            finished_at=None,
+            lease_expires_at=self._lease(),
         )
-        return run, 0
+        try:
+            await self._runtime.store.commit([Store.put(resumed, expected_revision=revision)])
+        except ConflictError:
+            # Another caller resumed it first.
+            found = await self._runtime.store.get_with_revision(LearningRun, run.scope, run.id)
+            assert found is not None
+            return found[0], False
+        return resumed, True
+
+    def _lease(self) -> datetime:
+        timeout = timedelta(seconds=self._runtime.config.limits.run_timeout)
+        return self._runtime.clock() + timeout + _LEASE_GRACE
 
     async def _finish(
         self, run: LearningRun, stages: list[StageResult], status: RunStatus
@@ -300,6 +347,7 @@ class OrchestrationService:
             status=status,
             stages=tuple(stages),
             finished_at=runtime.clock(),
+            lease_expires_at=None,
             revision=run.revision + 1,
         )
         await runtime.store.commit(
@@ -474,6 +522,27 @@ class OrchestrationService:
         }
         plans[RunKind.HISTORICAL] = plans[RunKind.INCREMENTAL]
         return plans[request.kind]
+
+
+def _identity(request: RunLearningRequest, actor: str) -> str:
+    """Fingerprint everything that determines what a run does and on whose behalf."""
+    return fingerprint(
+        {
+            "scope": request.scope.key,
+            "kind": request.kind.value,
+            "since": None if request.since is None else request.since.astimezone(UTC).isoformat(),
+            "until": None if request.until is None else request.until.astimezone(UTC).isoformat(),
+            "model_wording": request.model_wording,
+            "actor": actor,
+        }
+    )
+
+
+def _require_same(run: LearningRun, identity: str | None) -> None:
+    if run.request_fingerprint != identity:
+        raise ConflictError(
+            f"idempotency key {run.idempotency_key!r} was already used for a different request"
+        )
 
 
 def _status(stages: list[StageResult]) -> RunStatus:

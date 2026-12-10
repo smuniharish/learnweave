@@ -18,7 +18,7 @@ model explanation or a retrieval score.
 | `severity` | For contradictions: how serious the conflict is. `high` and `critical` contradictions can suspend knowledge. |
 | `experience_refs` | Experiences the evidence was drawn from. |
 
-Recording is idempotent: the same content fingerprint is stored once.
+Recording is idempotent: submitting the same input twice stores one record.
 
 ## Assessment
 
@@ -34,8 +34,31 @@ Recording is idempotent: the same content fingerprint is stored once.
 - The components are reported individually: supporting and contradicting
   counts, independent sources, verified share, mean credibility, recency,
   reproducible share, contradiction share and critical contradictions.
-- **Duplicates are ignored.** Ten copies of the same report from the same
-  origin count once, and `duplicates_ignored` says how many were dropped.
+- **Copies count once.** Records with the same relation, summary, statistic,
+  origin sources, context and observation time are copies of one piece of
+  evidence, whoever forwarded them and whichever subjects they were recorded
+  under. Copies are merged rather than dropped: the latest verification
+  decision applies (a later rejection removes the evidence), the highest
+  contradiction severity is kept, and the lowest credibility applies, so a
+  later critical report is never lost and repeating a record cannot raise
+  confidence. Distinct observations, for example the same summary from another
+  origin, under other conditions or at another time, are never merged.
+- **One canonical set.** Strength, independent sources, contradictions and
+  claim confidence are all computed from the same merged records. The report
+  from `evidence.assess` lists exactly those records in `evidence` and every
+  other record in `excluded` with its reason: `duplicate` (with the record it
+  was merged into), `rejected` or `withdrawn` (recorded before an experience
+  it refers to was deleted).
+
+## Comparisons with a baseline
+
+Statistical evidence with a baseline population, and usage measured with
+`evaluation.effectiveness`, are compared with a one-sided test: the confidence
+is that the rate is *higher* than the baseline, so a harmful difference gives
+low confidence rather than high. The result also reports an `EffectDirection`:
+`improvement` or `deterioration` when the difference is credible at 95%,
+`no_difference` when the 95% interval of the difference lies within five
+percentage points of zero, and `insufficient_evidence` otherwise.
 
 ## Six separate signals
 

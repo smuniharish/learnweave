@@ -94,7 +94,7 @@ async def main() -> None:
                     artifact_id=candidate.id,
                     expected_version=candidate.version,
                     decision=ReviewDecision.APPROVE,
-                    reviewer="sre-lead",
+                    principal="sre-lead",
                     reason="matches the runbook",
                 )
             )

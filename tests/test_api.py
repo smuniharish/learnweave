@@ -21,7 +21,7 @@ from learnweave import (
     StorageError,
 )
 from learnweave.consumption import ReconcileIndexRequest, RetrieveKnowledgeRequest
-from learnweave.core import AccessCheck, AccessPolicy, Action, EventSink, LearnWeaveEvent
+from learnweave.core import AccessCheck, Action, AllowAllPolicy, EventSink, LearnWeaveEvent
 from learnweave.experiences import InterpretExperienceRequest
 from learnweave.integrations.llm import ChatCompletionsProvider
 from learnweave.integrations.retrievalloom import RetrievalLoomIndex
@@ -58,8 +58,8 @@ if TYPE_CHECKING:
     from tests.support import Clock
 
 
-class DenyPrincipal(AccessPolicy):
-    """Denies one principal and records every check."""
+class DenyPrincipal(AllowAllPolicy):
+    """Denies one principal, identifies others as humans, and records every check."""
 
     def __init__(self, denied: str) -> None:
         self.denied = denied

@@ -52,7 +52,7 @@ missing.
 | `tool_reliability.py` | AI agents | A recurring tool failure becomes a reliability warning that agents can retrieve. It is knowledge, not a skill. |
 | `sensor_anomaly.py` | Manufacturing | One critical reading is meaningful from a single occurrence, but still needs corroboration and human review. |
 | `supplier_performance.py` | Supply chain | A performance pattern is later contradicted by an audit. The contradiction is kept, lowers evidence strength, and is shown to consumers. |
-| `customer_support.py` | Support | Model-assisted interpretation of free text, validated against a schema and never ingested or activated on its own. Uses a scripted model, not a network call. |
+| `customer_support.py` | Support | Model-assisted interpretation of free text, validated against a schema and never ingested or activated on its own. With `LEARNWEAVE_LLM_*` set, every model step, including tickets that tell the model to verify and approve, uses that live endpoint; without it, a scripted model keeps the run offline. |
 | `process_bottleneck.py` | Business operations | Knowledge becomes due for review, then stale. It stays usable with warnings, consumers can require freshness, and new evidence renews it. |
 | `safety_incident.py` | Safety | A critical contradicting incident report suspends active knowledge immediately, and it cannot be reactivated while the contradiction stands. |
 | `defect_resolution.py` | Software engineering | A flaky-test fix is learned from CI defect resolutions. A mis-recorded outcome is corrected without altering the original, and retries are learned as a failing remedy. |

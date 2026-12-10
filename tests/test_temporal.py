@@ -95,7 +95,6 @@ async def test_schedule_renews_review_on_validation(auto: LearnWeave, clock: Clo
         ({}, 31, FreshnessState.REVIEW_DUE, True),
         ({}, 100, FreshnessState.STALE, True),
         ({"review_after": None}, 100, FreshnessState.STALE, False),
-        ({"last_validated_at": None, "recorded_at": -100}, 0, FreshnessState.STALE, False),
         ({"expires_at": 10}, 11, FreshnessState.EXPIRED, False),
         ({"expires_at": 10}, 40, FreshnessState.EXPIRED, True),
         ({"valid_from": 5}, 1, FreshnessState.NOT_YET_VALID, False),
@@ -130,6 +129,22 @@ async def test_review_expiry_validity_and_decay_are_independent(
         review_due and state is not FreshnessState.REVIEW_DUE
     )
     assert len(freshness.reasons) == expected
+
+
+async def test_unvalidated_freshness_ages_from_creation_not_latest_version(
+    auto: LearnWeave, clock: Clock
+) -> None:
+    created = clock()
+    artifact = await propose(auto, created)
+    now = clock.advance(days=100)
+    revised = artifact.evolve(
+        temporal=TemporalValidity(recorded_at=now, last_validated_at=None, review_after=None)
+    )
+
+    freshness = assess_freshness(auto.config.temporal, revised, at=now)
+
+    assert artifact.created_at == created
+    assert freshness.state is FreshnessState.STALE
 
 
 async def test_freshness_reports_decay_and_evidence_age(auto: LearnWeave, clock: Clock) -> None:

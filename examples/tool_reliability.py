@@ -47,6 +47,7 @@ def call(index: int, tool: str, *, ok: bool) -> ExperienceInput:
         outcome=OutcomeInput(
             status=OutcomeStatus.SUCCESS if ok else OutcomeStatus.FAILURE,
             evaluator="address-validator",
+            provenance=Provenance(source_id="address-validator", source_kind=SourceKind.TOOL),
         ),
     )
 
@@ -75,7 +76,7 @@ async def main() -> None:
                 artifact_id=warning.id,
                 expected_version=warning.version,
                 decision=ReviewDecision.APPROVE,
-                reviewer="platform-owner",
+                principal="platform-owner",
                 reason="matches the vendor status history",
             )
         )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from enum import StrEnum
 from typing import TYPE_CHECKING, Annotated, ClassVar, override
@@ -197,6 +198,17 @@ class ReconcileIndexRequest(Request):
     scope: Scope
 
 
+class ReconciliationStatus(StrEnum):
+    """Overall state of a reconciliation pass."""
+
+    RECONCILED = "reconciled"
+    """Every required entry is synchronized with the current index generation."""
+    PARTIAL = "partial"
+    """Some entries were synchronized and others failed; they are retried."""
+    FAILED = "failed"
+    """Nothing that needed synchronizing could be synchronized; retried later."""
+
+
 class ReconcileReport(FrozenModel):
     """Result of reconciling the retrieval index.
 
@@ -204,11 +216,22 @@ class ReconcileReport(FrozenModel):
         indexed: Artifacts indexed or re-indexed.
         removed: Artifacts removed from the index.
         failed: Artifacts that could not be synchronized and will be retried.
+        generation: Index generation the pass reconciled against.
     """
 
     indexed: tuple[str, ...] = ()
     removed: tuple[str, ...] = ()
     failed: tuple[str, ...] = ()
+    generation: str | None = None
+
+    @property
+    def status(self) -> ReconciliationStatus:
+        """Return whether the pass fully, partially or not at all reconciled the scope."""
+        if not self.failed:
+            return ReconciliationStatus.RECONCILED
+        if self.indexed or self.removed:
+            return ReconciliationStatus.PARTIAL
+        return ReconciliationStatus.FAILED
 
 
 class ConsumptionService:
@@ -220,7 +243,9 @@ class ConsumptionService:
         self._runtime = runtime
         self._ledger = ledger
         self._index = index
-        self._reconciled: set[str] = set()
+        # Scope key -> index generation it was last fully reconciled against.
+        self._reconciled: dict[str, str] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
 
     async def on_change(
         self, previous: KnowledgeArtifact | None, current: KnowledgeArtifact
@@ -238,35 +263,45 @@ class ConsumptionService:
         return await self.reconcile_scope(request.scope)
 
     async def reconcile_scope(self, scope: Scope) -> ReconcileReport:
-        """Reconcile one scope; used by maintenance and lazily before retrieval."""
-        store = self._runtime.store
-        artifacts = {artifact.id: artifact for artifact in await self._ledger.find(scope)}
-        entries = {entry.artifact_id: entry for entry in await store.find(IndexEntry, scope)}
-        generation = self._index.generation
-        stale = [
-            artifact
-            for artifact in artifacts.values()
-            if _desired(artifact) != _indexed(entries.get(artifact.id), generation)
-            or (
-                entries.get(artifact.id) is not None
-                and entries[artifact.id].state is IndexState.FAILED
-            )
-        ]
-        orphans = [
-            entry.artifact_id
-            for entry in entries.values()
-            if entry.artifact_id not in artifacts and entry.indexed_version is not None
-        ]
-        report = await self._sync(scope, stale, orphans=orphans)
-        self._reconciled.add(scope.key)
-        return report
+        """Reconcile one scope; used by maintenance and lazily before retrieval.
+
+        The scope counts as reconciled only when every required entry was
+        synchronized with the current index generation; otherwise the next
+        retrieval reconciles again and retries the failed entries, which
+        are also persisted as failed so a restarted process retries them.
+        """
+        lock = self._locks.setdefault(scope.key, asyncio.Lock())
+        async with lock:
+            store = self._runtime.store
+            artifacts = {artifact.id: artifact for artifact in await self._ledger.find(scope)}
+            entries = {entry.artifact_id: entry for entry in await store.find(IndexEntry, scope)}
+            generation = self._index.generation
+            stale = [
+                artifact
+                for artifact in artifacts.values()
+                if _desired(artifact) != _indexed(entries.get(artifact.id), generation)
+                or (
+                    entries.get(artifact.id) is not None
+                    and entries[artifact.id].state is IndexState.FAILED
+                )
+            ]
+            orphans = [
+                entry.artifact_id
+                for entry in entries.values()
+                if entry.artifact_id not in artifacts
+                and (entry.indexed_version is not None or entry.state is IndexState.FAILED)
+            ]
+            report = await self._sync(scope, stale, orphans=orphans)
+            if report.status is ReconciliationStatus.RECONCILED:
+                self._reconciled[scope.key] = generation
+            return report.model_copy(update={"generation": generation})
 
     async def retrieve(self, request: RetrieveKnowledgeRequest) -> RetrievedKnowledge:
         """Retrieve through RetrievalLoom and return only authoritatively qualified knowledge."""
         runtime = self._runtime
         await runtime.authorize(request.principal, request.scope, Action.READ, "knowledge.retrieve")
         warnings: list[str] = []
-        if request.scope.key not in self._reconciled:
+        if self._reconciled.get(request.scope.key) != self._index.generation:
             report = await self.reconcile_scope(request.scope)
             if report.failed:
                 warnings.append(
@@ -455,6 +490,9 @@ class ConsumptionService:
                 )
             operations.append(Store.put(new, expected_revision=revision))
         await store.commit(operations)
+        if any(error is not None for error in errors.values()):
+            # A later retrieval must reconcile again and retry the failures.
+            self._reconciled.pop(scope.key, None)
         return ReconcileReport(
             indexed=tuple(
                 aid for aid, error in errors.items() if error is None and desired[aid] is not None
@@ -500,6 +538,7 @@ __all__ = [
     "QualifiedKnowledge",
     "ReconcileIndexRequest",
     "ReconcileReport",
+    "ReconciliationStatus",
     "RetrieveKnowledgeRequest",
     "RetrievedKnowledge",
 ]

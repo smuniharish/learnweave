@@ -22,10 +22,14 @@ from learnweave.governance import ReviewDecision, ReviewKnowledgeRequest, Review
 from learnweave.integrations.llm import ModelProvider, ModelRequest, ModelResponse
 from learnweave.knowledge import GetKnowledgeRequest, KnowledgeType
 from learnweave.orchestration import RunLearningRequest
+from learnweave.repositories import InMemoryRepository
 from learnweave.skills import SkillGateway, SkillState
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Sequence
+
     from learnweave.knowledge import KnowledgeArtifact
+    from learnweave.repositories.base import Operation
     from learnweave.skills import SkillPromotionProposal
 
 START = datetime(2026, 1, 5, 8, 0, tzinfo=UTC)
@@ -38,6 +42,21 @@ GOOD_STEPS = (
 )
 BAD_STEPS = ("restart the client", "retry immediately")
 RECOVERY_CONTEXT = {"error_code": 503, "service": "payments-api"}
+
+
+class RacingRepository(InMemoryRepository):
+    """Lets a competitor commit first, just before the next commit writing ``kind``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.race: tuple[str, Callable[[], Awaitable[object]]] | None = None
+
+    @override
+    async def commit(self, operations: Sequence[Operation]) -> None:
+        if self.race is not None and any(op.kind == self.race[0] for op in operations):
+            competitor, self.race = self.race[1], None
+            await competitor()
+        await super().commit(operations)
 
 
 class Clock:
@@ -80,6 +99,7 @@ def recovery(
         outcome=OutcomeInput(
             status=OutcomeStatus.SUCCESS if ok else OutcomeStatus.FAILURE,
             evaluator="http-monitor",
+            provenance=provenance("http-monitor", SourceKind.TOOL),
         ),
     )
 
@@ -134,7 +154,7 @@ async def approve(lw: LearnWeave, artifact: KnowledgeArtifact) -> KnowledgeArtif
             artifact_id=artifact.id,
             expected_version=artifact.version,
             decision=ReviewDecision.APPROVE,
-            reviewer="sre-lead",
+            principal="sre-lead",
             reason="matches the runbook",
         )
     )
@@ -164,6 +184,8 @@ class FakeGateway(SkillGateway):
     calls: list[str] = field(default_factory=list)
     started: bool = False
     closed: bool = False
+    ignored_removals: int = 0
+    """Removals that report success without removing anything."""
 
     def fail(self, operation: str, *errors: Exception) -> None:
         self.failures.setdefault(operation, []).extend(errors)
@@ -231,6 +253,9 @@ class FakeGateway(SkillGateway):
     @override
     async def remove(self, skill_id: str) -> None:
         self._check("remove")
+        if self.ignored_removals:
+            self.ignored_removals -= 1
+            return
         self.skills.pop(skill_id, None)
 
 

@@ -13,7 +13,10 @@ from learnweave.evidence.models import (
     Evidence,
     EvidenceAssessment,
     EvidenceInput,
+    ExcludedEvidence,
+    ExclusionReason,
     assess_evidence,
+    canonical_evidence,
     claim_confidence,
 )
 from learnweave.experiences.models import deleted_experiences, withdrawn
@@ -72,18 +75,21 @@ class EvidenceReport(FrozenModel):
 
     Attributes:
         subject_id: Assessed subject.
-        evidence: Evidence that counts towards the assessment.
+        evidence: Exactly the evidence the assessment and confidence count:
+            one record per piece of evidence, with its copies merged in (see
+            `canonical_evidence`).
         assessment: Assessment of ``evidence``.
         confidence: Claim confidence derived from ``evidence``.
-        withdrawn: Evidence recorded before an experience it refers to was
-            deleted; it is excluded from the assessment.
+        excluded: Every other record about the subject and why it does not
+            count: a duplicate, rejected, or withdrawn because it was recorded
+            before an experience it refers to was deleted.
     """
 
     subject_id: str
     evidence: tuple[Evidence, ...]
     assessment: EvidenceAssessment
     confidence: ClaimConfidence
-    withdrawn: tuple[str, ...] = ()
+    excluded: tuple[ExcludedEvidence, ...] = ()
 
 
 type EvidenceListener = Callable[[Scope, tuple[str, ...], str | None], Awaitable[tuple[str, ...]]]
@@ -125,12 +131,18 @@ class EvidenceService:
         evidence = [e for e in found if not withdrawn(e.experience_refs, e.recorded_at, deleted)]
         half_life = self._runtime.config.temporal.profiles[request.volatility].half_life
         assessment = assess_evidence(evidence, now=self._runtime.clock(), half_life=half_life)
+        canonical = canonical_evidence(evidence)
+        gone = tuple(
+            ExcludedEvidence(evidence_id=e.id, reason=ExclusionReason.WITHDRAWN)
+            for e in found
+            if e not in evidence
+        )
         return EvidenceReport(
             subject_id=request.subject_id,
-            evidence=tuple(evidence),
+            evidence=canonical.counted,
             assessment=assessment,
             confidence=claim_confidence(evidence, assessment),
-            withdrawn=tuple(e.id for e in found if e not in evidence),
+            excluded=gone + canonical.excluded,
         )
 
     async def for_subject(self, scope: Scope, subject_id: str) -> list[Evidence]:

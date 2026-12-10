@@ -135,6 +135,72 @@ class Assessor:
         )
 
 
+def governance_changes(before: KnowledgeArtifact, after: KnowledgeArtifact) -> tuple[str, ...]:
+    """Return the governance-significant fields that differ between two versions.
+
+    These are every field that can change the applicable policy, the
+    evidence or review it requires, skill eligibility, operational safety
+    or temporal usability: the claim and its representation, conditions,
+    dependencies, type, risk, volatility, policy and temporal validity.
+    Evidence and confidence are re-checked against policy separately.
+    """
+    fields = {
+        "claim": (before.claim, after.claim),
+        "representation": (before.representation, after.representation),
+        "conditions": (before.conditions, after.conditions),
+        "dependencies": (before.dependencies, after.dependencies),
+        "knowledge_type": (before.knowledge_type, after.knowledge_type),
+        "risk": (before.risk, after.risk),
+        "volatility": (before.volatility, after.volatility),
+        "policy": (before.policy, after.policy),
+        "valid_from": (before.temporal.valid_from, after.temporal.valid_from),
+        "valid_until": (before.temporal.valid_until, after.temporal.valid_until),
+        "expires_at": (before.temporal.expires_at, after.temporal.expires_at),
+    }
+    return tuple(name for name, (old, new) in fields.items() if old != new)
+
+
+def revised_status(
+    current: KnowledgeArtifact,
+    revised: KnowledgeArtifact,
+    check: PolicyCheck,
+    *,
+    source: str = "revised",
+) -> tuple[KnowledgeStatus, str]:
+    """Return the status of a revision of ``current`` checked against policy.
+
+    Usable knowledge keeps its status only if the revision changes nothing
+    governance-significant, or the policy that now applies validates it
+    without human review. Any other material change, such
+    as a risk escalation into a policy that requires review, returns it to
+    review; textual equality alone never keeps knowledge active. ``source``
+    describes the revision in the recorded reason.
+    """
+    usable = current.status in {KnowledgeStatus.ACTIVE, KnowledgeStatus.VALIDATED}
+    changes = governance_changes(current, revised)
+    if check.critical_contradiction and usable:
+        return KnowledgeStatus.SUSPENDED, "critical contradicting evidence"
+    if usable and check.met and (not changes or not check.policy.require_human_review):
+        return current.status, f"{source}; still meets policy"
+    if usable or current.status is KnowledgeStatus.SUSPENDED:
+        if not check.met:
+            # Usable knowledge leaves use only through review, which records the failures.
+            status = (
+                KnowledgeStatus.SUSPENDED
+                if current.status is KnowledgeStatus.SUSPENDED
+                else KnowledgeStatus.PENDING_REVIEW
+                if current.status is KnowledgeStatus.ACTIVE
+                else KnowledgeStatus.ASSESSED
+            )
+            return status, "; ".join(check.failures)
+        return KnowledgeStatus.PENDING_REVIEW, (
+            f"revision changed {', '.join(changes)}; review required"
+            if changes
+            else "revised knowledge requires review"
+        )
+    return routed_status(check)
+
+
 def routed_status(check: PolicyCheck) -> tuple[KnowledgeStatus, str]:
     """Return the status an assessed, not yet validated claim should move to."""
     if not check.met:

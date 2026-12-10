@@ -8,6 +8,7 @@ never collapsed into one score.
 from __future__ import annotations
 
 import math
+import statistics
 from enum import StrEnum
 from statistics import NormalDist
 from typing import TYPE_CHECKING, Annotated, ClassVar, Self, override
@@ -15,13 +16,12 @@ from typing import TYPE_CHECKING, Annotated, ClassVar, Self, override
 from pydantic import AwareDatetime, Field, model_validator
 
 from learnweave.core.models import (
-    CollectionMethod,
     Context,
     FrozenModel,
     Identifier,
     Provenance,
+    ProvenanceOrigin,
     RiskLevel,
-    SourceKind,
     Text,
     fingerprint,
 )
@@ -29,7 +29,7 @@ from learnweave.experiences.models import VerificationStatus
 from learnweave.repositories.base import IndexValues, Record, index_of
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Sequence
     from datetime import datetime, timedelta
 
 Fraction = Annotated[float, Field(ge=0.0, le=1.0)]
@@ -87,6 +87,49 @@ class Statistic(FrozenModel):
         return self.successes / self.sample_size
 
 
+class TrendDirection(StrEnum):
+    """Direction of a fitted trend."""
+
+    INCREASING = "increasing"
+    DECREASING = "decreasing"
+    FLAT = "flat"
+    """The confidence interval of the slope includes zero."""
+
+
+class TrendStatistic(FrozenModel):
+    """A least-squares trend, kept separate from success-rate statistics.
+
+    A trend has no successes: its goodness of fit is never a proportion of
+    consistent observations, and its confidence comes from the slope's
+    t-statistic, not from a binomial interval.
+
+    Attributes:
+        points: Measurements fitted.
+        slope: Change per unit of time.
+        slope_standard_error: Standard error of the slope.
+        slope_low: Lower bound of the 95% confidence interval of the slope.
+        slope_high: Upper bound of that interval.
+        r_squared: Share of the variance the line explains (goodness of fit).
+        residual_std: Standard deviation of the residuals.
+        direction: Increasing or decreasing when the interval excludes zero, otherwise flat.
+        confidence: One-sided confidence that the slope has the sign of the
+            fitted slope (Student's t with ``points - 2`` degrees of freedom).
+        robust: Whether leaving out any one measurement keeps the slope's sign,
+            so a single outlier does not create the trend.
+    """
+
+    points: Annotated[int, Field(ge=3)]
+    slope: Annotated[float, Field(allow_inf_nan=False)]
+    slope_standard_error: Annotated[float, Field(ge=0.0, allow_inf_nan=False)]
+    slope_low: Annotated[float, Field(allow_inf_nan=False)]
+    slope_high: Annotated[float, Field(allow_inf_nan=False)]
+    r_squared: Fraction
+    residual_std: Annotated[float, Field(ge=0.0, allow_inf_nan=False)]
+    direction: TrendDirection
+    confidence: Fraction
+    robust: bool
+
+
 class EvidenceInput(FrozenModel):
     """Evidence to record about a knowledge artifact, candidate or pattern.
 
@@ -107,7 +150,9 @@ class EvidenceInput(FrozenModel):
         observed_at: When the evidence was produced.
         context: Conditions under which it was produced.
         reproducible: Whether it was reproduced, if known.
-        statistic: Sample information for statistical evidence.
+        statistic: Sample information for statistical evidence about a rate.
+        trend: Fitted trend for statistical evidence about a change over time;
+            mutually exclusive with ``statistic``.
         severity: Impact if a contradiction is right.
         experience_refs: Experiences the evidence is based on.
     """
@@ -124,15 +169,19 @@ class EvidenceInput(FrozenModel):
     context: Context = {}
     reproducible: bool | None = None
     statistic: Statistic | None = None
+    trend: TrendStatistic | None = None
     severity: RiskLevel = RiskLevel.LOW
     experience_refs: Annotated[tuple[Identifier, ...], Field(max_length=10_000)] = ()
 
     @model_validator(mode="after")
     def _not_model_output(self) -> Self:
-        if self.provenance.source_kind is SourceKind.MODEL or self.provenance.model is not None:
-            raise ValueError("model-generated content cannot be recorded as evidence")
-        if self.provenance.method is CollectionMethod.MODEL_EXTRACTION:
-            raise ValueError("model-extracted content cannot be recorded as evidence")
+        if self.statistic is not None and self.trend is not None:
+            raise ValueError("evidence is about a rate or a trend, not both")
+        origin = self.provenance.origin
+        if origin.model_derived:
+            raise ValueError(f"{origin.value} content cannot be recorded as evidence")
+        if self.type is EvidenceType.HUMAN_REVIEW and origin is not ProvenanceOrigin.HUMAN_AUTHORED:
+            raise ValueError(f"human review evidence cannot have {origin.value} provenance")
         return self
 
 
@@ -140,8 +189,10 @@ class Evidence(Record):
     """An immutable evidence record.
 
     Attributes:
-        content_fingerprint: Fingerprint of the evidence content; copies of the
-            same content from the same origin are not independent.
+        content_fingerprint: Identity of the underlying observation: the
+            relation, summary, statistic or trend, origin sources, context and
+            observation time. Records sharing it are copies of one piece of
+            evidence, whoever forwarded them and however they were classified.
         recorded_at: When LearnWeave recorded it.
     """
 
@@ -159,6 +210,7 @@ class Evidence(Record):
     context: Context
     reproducible: bool | None
     statistic: Statistic | None
+    trend: TrendStatistic | None = None
     severity: RiskLevel
     experience_refs: tuple[str, ...]
     content_fingerprint: str
@@ -173,8 +225,17 @@ class Evidence(Record):
     ) -> Evidence:
         """Build a record from an input."""
         origins = item.origin_sources or (item.provenance.source_id,)
+        dumped = item.model_dump(mode="json")
         content = fingerprint(
-            [item.summary, item.statistic and item.statistic.model_dump(), sorted(origins)]
+            [
+                dumped["relation"],
+                dumped["summary"],
+                dumped["statistic"],
+                dumped["trend"],
+                sorted(set(origins)),
+                dumped["context"],
+                dumped["observed_at"],
+            ]
         )
         return cls.model_validate(
             {
@@ -203,9 +264,9 @@ class EvidenceAssessment(FrozenModel):
     Attributes:
         strength: Combined evidence strength from 0 to 1.
         grade: Strength band.
-        supporting: Supporting evidence records considered.
-        contradicting: Contradicting evidence records considered.
-        duplicates_ignored: Records ignored as copies of other records.
+        supporting: Supporting evidence counted, after merging copies.
+        contradicting: Contradicting evidence counted, after merging copies.
+        duplicates_ignored: Records merged into another copy of the same evidence.
         independent_sources: Distinct origin sources behind supporting evidence.
         sample_size: Observations behind supporting evidence.
         verified_share: Share of supporting evidence that is verified.
@@ -235,6 +296,19 @@ class EvidenceAssessment(FrozenModel):
     assessed_at: AwareDatetime
 
 
+class EffectDirection(StrEnum):
+    """What a comparison with a baseline shows."""
+
+    IMPROVEMENT = "improvement"
+    """The rate is credibly higher than the baseline."""
+    DETERIORATION = "deterioration"
+    """The rate is credibly lower than the baseline."""
+    NO_DIFFERENCE = "no_difference"
+    """The difference is credibly within the equivalence margin."""
+    INSUFFICIENT_EVIDENCE = "insufficient_evidence"
+    """The samples cannot distinguish any of the above."""
+
+
 class ClaimConfidence(FrozenModel):
     """Confidence that a claim is true, separate from evidence strength.
 
@@ -242,11 +316,50 @@ class ClaimConfidence(FrozenModel):
         value: Conservative confidence from 0 to 1.
         uncertainty: Width of the plausible range, from 0 to 1.
         method: How the confidence was computed.
+        direction: For a baseline comparison, what the comparison shows.
     """
 
     value: Fraction
     uncertainty: Fraction
     method: str
+    direction: EffectDirection | None = None
+
+
+class ExclusionReason(StrEnum):
+    """Why an evidence record does not count."""
+
+    DUPLICATE = "duplicate"
+    """A copy of another record of the same evidence, merged into it."""
+    REJECTED = "rejected"
+    """The latest verification decision about the evidence rejected it."""
+    WITHDRAWN = "withdrawn"
+    """Recorded before an experience it refers to was deleted."""
+
+
+class ExcludedEvidence(FrozenModel):
+    """An evidence record that does not count, and why.
+
+    Attributes:
+        evidence_id: The excluded record.
+        reason: Why it does not count.
+        duplicate_of: For duplicates, the record it was merged into.
+    """
+
+    evidence_id: str
+    reason: ExclusionReason
+    duplicate_of: str | None = None
+
+
+class CanonicalEvidence(FrozenModel):
+    """The evidence that counts, one record per piece of evidence.
+
+    Attributes:
+        counted: Records that count, each merged with its copies.
+        excluded: Records that do not count, with the reason.
+    """
+
+    counted: tuple[Evidence, ...]
+    excluded: tuple[ExcludedEvidence, ...]
 
 
 _VERIFICATION_WEIGHT = {
@@ -258,17 +371,59 @@ _VERIFICATION_WEIGHT = {
 _SEVERE = frozenset({RiskLevel.HIGH, RiskLevel.CRITICAL})
 
 
-def _dedupe(records: Iterable[Evidence]) -> tuple[list[Evidence], int]:
-    unique: dict[str, Evidence] = {}
-    duplicates = 0
-    for record in sorted(records, key=lambda item: (item.recorded_at, item.id)):
-        if record.verification is VerificationStatus.REJECTED:
+_SEVERITY_ORDER = (RiskLevel.LOW, RiskLevel.MEDIUM, RiskLevel.HIGH, RiskLevel.CRITICAL)
+
+
+def canonical_evidence(evidence: Iterable[Evidence]) -> CanonicalEvidence:
+    """Merge copies of the same evidence and drop rejected evidence.
+
+    Records with the same `Evidence.content_fingerprint` are copies of one
+    piece of evidence, so they count once however often, by whom or under
+    which subjects they were recorded. The merged record keeps the identifier
+    and content of the earliest copy and combines what the copies add:
+
+    * verification: the latest copy that carries a decision (verified,
+      disputed or rejected) wins; unverified copies add no information;
+    * severity: the highest, so a later critical report is never lost;
+    * source credibility: the lowest, so copies cannot raise it;
+    * reproducibility: the latest known result.
+
+    Evidence whose merged verification is rejected does not count. Distinct
+    observations, for example the same summary from other origins, under
+    other conditions or at another time, are never merged.
+    """
+    groups: dict[str, list[Evidence]] = {}
+    for record in sorted(evidence, key=lambda item: (item.recorded_at, item.id)):
+        groups.setdefault(record.content_fingerprint, []).append(record)
+    counted: list[Evidence] = []
+    excluded: list[ExcludedEvidence] = []
+    for copies in groups.values():
+        first, *rest = copies
+        decisions = [
+            c.verification for c in copies if c.verification is not VerificationStatus.UNVERIFIED
+        ]
+        known = [c.reproducible for c in copies if c.reproducible is not None]
+        merged = first.model_copy(
+            update={
+                "verification": decisions[-1] if decisions else VerificationStatus.UNVERIFIED,
+                "severity": max((c.severity for c in copies), key=_SEVERITY_ORDER.index),
+                "source_credibility": min(c.source_credibility for c in copies),
+                "reproducible": known[-1] if known else None,
+            }
+        )
+        if merged.verification is VerificationStatus.REJECTED:
+            excluded.extend(
+                ExcludedEvidence(evidence_id=c.id, reason=ExclusionReason.REJECTED) for c in copies
+            )
             continue
-        if record.content_fingerprint in unique:
-            duplicates += 1
-            continue
-        unique[record.content_fingerprint] = record
-    return list(unique.values()), duplicates
+        counted.append(merged)
+        excluded.extend(
+            ExcludedEvidence(
+                evidence_id=c.id, reason=ExclusionReason.DUPLICATE, duplicate_of=first.id
+            )
+            for c in rest
+        )
+    return CanonicalEvidence(counted=tuple(counted), excluded=tuple(excluded))
 
 
 def assess_evidence(
@@ -276,26 +431,24 @@ def assess_evidence(
 ) -> EvidenceAssessment:
     """Assess the evidence about one subject.
 
-    Copies of the same content count once, rejected evidence is ignored,
-    independence counts distinct origin sources, and contradicting evidence
-    is retained and reduces strength instead of being discarded.
+    The assessment uses `canonical_evidence`: copies count once, rejected
+    evidence is ignored, independence counts distinct origin sources, and
+    contradicting evidence is retained and reduces strength instead of being
+    discarded.
     """
-    items = list(evidence)
-    supporting, duplicates_s = _dedupe(e for e in items if e.relation is EvidenceRelation.SUPPORTS)
-    contradicting, duplicates_c = _dedupe(
-        e for e in items if e.relation is EvidenceRelation.CONTRADICTS
-    )
+    canonical = canonical_evidence(evidence)
+    supporting = [e for e in canonical.counted if e.relation is EvidenceRelation.SUPPORTS]
+    contradicting = [e for e in canonical.counted if e.relation is EvidenceRelation.CONTRADICTS]
 
     def weight(record: Evidence) -> float:
-        size = record.statistic.sample_size if record.statistic else 1
-        return size * record.source_credibility * _VERIFICATION_WEIGHT[record.verification]
+        return _size(record) * record.source_credibility * _VERIFICATION_WEIGHT[record.verification]
 
     def recency(record: Evidence) -> float:
         age = max((now - record.observed_at).total_seconds(), 0.0)
         return 0.5 ** (age / half_life.total_seconds())
 
     sources = {source for record in supporting for source in record.origin_sources}
-    sample = sum(record.statistic.sample_size if record.statistic else 1 for record in supporting)
+    sample = sum(_size(record) for record in supporting)
     support_weight = sum(weight(record) for record in supporting)
     contradiction_weight = sum(weight(record) for record in contradicting)
     total = support_weight + contradiction_weight
@@ -321,7 +474,7 @@ def assess_evidence(
         grade=_grade(strength),
         supporting=len(supporting),
         contradicting=len(contradicting),
-        duplicates_ignored=duplicates_s + duplicates_c,
+        duplicates_ignored=sum(e.reason is ExclusionReason.DUPLICATE for e in canonical.excluded),
         independent_sources=len(sources),
         sample_size=sample,
         verified_share=round(verified, 6),
@@ -333,6 +486,14 @@ def assess_evidence(
         newest_evidence_at=max((r.observed_at for r in supporting), default=None),
         assessed_at=now,
     )
+
+
+def _size(record: Evidence) -> int:
+    if record.statistic is not None:
+        return record.statistic.sample_size
+    if record.trend is not None:
+        return record.trend.points
+    return 1
 
 
 def _grade(strength: float) -> EvidenceGrade:
@@ -361,19 +522,22 @@ def claim_confidence(
 ) -> ClaimConfidence:
     """Return the confidence of a claim given its evidence.
 
-    Statistical evidence with a comparison population yields the one-sided
-    two-proportion z-test confidence that the observed rate really differs
-    from the baseline. Statistical evidence without one yields the Wilson
-    lower bound of the pooled rate. Other evidence yields a
+    The evidence is reduced with `canonical_evidence`, exactly as for
+    `assess_evidence`, so copies never add statistical weight. Statistical
+    evidence with a comparison population yields the one-sided
+    two-proportion z-test confidence that the observed rate is higher than
+    the baseline, so a deterioration gives low confidence, and reports the
+    `EffectDirection`. Statistical evidence without one yields the Wilson
+    lower bound of the pooled rate. Trend evidence yields the lowest one-sided
+    t-test confidence in the direction of its slope. Other evidence yields a
     credibility-weighted estimate. Contradicting evidence always lowers
     confidence; the uncertainty reports the width of the plausible range.
     """
-    items = [e for e in evidence if e.verification is not VerificationStatus.REJECTED]
-    stats = [
-        e.statistic
-        for e in items
-        if e.statistic is not None and e.relation is EvidenceRelation.SUPPORTS
+    supporting = [
+        e for e in canonical_evidence(evidence).counted if e.relation is EvidenceRelation.SUPPORTS
     ]
+    stats = [e.statistic for e in supporting if e.statistic is not None]
+    trends = [e.trend for e in supporting if e.trend is not None]
     penalty = 1 - assessment.contradiction_share
     if stats:
         successes = sum(s.successes for s in stats)
@@ -383,11 +547,21 @@ def claim_confidence(
         if base_size:
             base_successes = sum(s.baseline_successes for s in stats)
             value = difference_confidence(successes, total, base_successes, base_size)
+            direction = effect_direction(successes, total, base_successes, base_size)
             method = "two_proportion_z_test"
         else:
-            value, method = low, "wilson_lower_bound"
+            value, direction, method = low, None, "wilson_lower_bound"
         return ClaimConfidence(
-            value=round(value * penalty, 6), uncertainty=round(high - low, 6), method=method
+            value=round(value * penalty, 6),
+            uncertainty=round(high - low, 6),
+            method=method,
+            direction=direction,
+        )
+    if trends:
+        return ClaimConfidence(
+            value=round(min(trend.confidence for trend in trends) * penalty, 6),
+            uncertainty=round(1 - assessment.strength, 6),
+            method="trend_t_test",
         )
     value = assessment.mean_credibility * (0.5 + 0.5 * assessment.verified_share) * penalty
     return ClaimConfidence(
@@ -400,28 +574,183 @@ def claim_confidence(
 def difference_confidence(
     successes: int, total: int, base_successes: int, base_total: int
 ) -> float:
-    """Return the one-sided two-proportion z-test confidence that two success rates differ."""
+    """Return the one-sided confidence that the success rate is higher than the baseline.
+
+    This is the two-proportion z-test with a pooled standard error. Equal
+    rates give 0.5, and a rate below the baseline gives less than 0.5, so a
+    deterioration is never reported as confidence in an improvement.
+    """
     rate, base = successes / total, base_successes / base_total
     pooled = (successes + base_successes) / (total + base_total)
     spread = math.sqrt(pooled * (1 - pooled) * (1 / total + 1 / base_total))
     if spread == 0:
         # Pooled rate is 0 or 1, so both rates are equal.
         return 0.5
-    return NormalDist().cdf(abs(rate - base) / spread)
+    return NormalDist().cdf((rate - base) / spread)
+
+
+def student_t_cdf(t: float, df: float) -> float:
+    """Return the cumulative distribution function of Student's t at ``t``."""
+    tail = 0.5 * _incomplete_beta(df / 2, 0.5, df / (df + t * t))
+    return 1 - tail if t > 0 else tail
+
+
+def student_t_quantile(p: float, df: float) -> float:
+    """Return the ``p`` quantile of Student's t, for ``p`` of at least 0.5."""
+    low, high = 0.0, 1.0
+    while student_t_cdf(high, df) < p:
+        low, high = high, high * 2
+    for _ in range(100):
+        middle = (low + high) / 2
+        low, high = (middle, high) if student_t_cdf(middle, df) < p else (low, middle)
+    return (low + high) / 2
+
+
+def _incomplete_beta(a: float, b: float, x: float) -> float:
+    """Regularized incomplete beta function for 0 < x <= 1 (continued fraction)."""
+    if x >= 1:
+        return 1.0
+    front = math.exp(
+        math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b) + a * math.log(x) + b * math.log1p(-x)
+    )
+    if x < (a + 1) / (a + b + 2):
+        return front * _beta_fraction(a, b, x) / a
+    return 1 - front * _beta_fraction(b, a, 1 - x) / b
+
+
+def _beta_fraction(a: float, b: float, x: float) -> float:
+    tiny = 1e-300
+    c, d = 1.0, 1 - (a + b) * x / (a + 1)
+    d = 1 / (d if abs(d) > tiny else tiny)
+    result = d
+    m = 1
+    while True:
+        for numerator in (
+            m * (b - m) * x / ((a + 2 * m - 1) * (a + 2 * m)),
+            -(a + m) * (a + b + m) * x / ((a + 2 * m) * (a + 2 * m + 1)),
+        ):
+            d = 1 + numerator * d
+            d = 1 / (d if abs(d) > tiny else tiny)
+            c = 1 + numerator / c
+            c = c if abs(c) > tiny else tiny
+            result *= c * d
+        if abs(c * d - 1) < 1e-15 or m >= 300:
+            return result
+        m += 1
+
+
+def fit_trend(
+    xs: Sequence[float], ys: Sequence[float], level: float = 0.95
+) -> TrendStatistic | None:
+    """Fit a least-squares line and describe its uncertainty.
+
+    Returns ``None`` when no line can be fitted: fewer than three points,
+    fewer than two distinct ``xs``, or constant ``ys``.
+    """
+    n = len(xs)
+    if n < 3 or len(set(xs)) < 2 or len(set(ys)) < 2:
+        return None
+    slope, intercept = statistics.linear_regression(xs, ys)
+    mean_x, mean_y = statistics.fmean(xs), statistics.fmean(ys)
+    sxx = sum((x - mean_x) ** 2 for x in xs)
+    syy = sum((y - mean_y) ** 2 for y in ys)
+    sse = sum((y - intercept - slope * x) ** 2 for x, y in zip(xs, ys, strict=True))
+    df = n - 2
+    residual_std = math.sqrt(sse / df)
+    error = residual_std / math.sqrt(sxx)
+    if error == 0:
+        confidence, margin = 1.0, 0.0
+    else:
+        confidence = student_t_cdf(abs(slope) / error, df)
+        margin = student_t_quantile((1 + level) / 2, df) * error
+    low, high = slope - margin, slope + margin
+    if low > 0:
+        direction = TrendDirection.INCREASING
+    elif high < 0:
+        direction = TrendDirection.DECREASING
+    else:
+        direction = TrendDirection.FLAT
+    return TrendStatistic(
+        points=n,
+        slope=slope,
+        slope_standard_error=error,
+        slope_low=low,
+        slope_high=high,
+        r_squared=min(max(1 - sse / syy, 0.0), 1.0),
+        residual_std=residual_std,
+        direction=direction,
+        confidence=confidence,
+        robust=_robust(xs, ys, slope),
+    )
+
+
+def _robust(xs: Sequence[float], ys: Sequence[float], slope: float) -> bool:
+    """Return whether every leave-one-out fit keeps the slope's sign."""
+    for index in range(len(xs)):
+        rest_x = [x for i, x in enumerate(xs) if i != index]
+        rest_y = [y for i, y in enumerate(ys) if i != index]
+        if len(set(rest_x)) < 2:
+            return False
+        if statistics.linear_regression(rest_x, rest_y).slope * slope <= 0:
+            return False
+    return True
+
+
+def effect_direction(
+    successes: int,
+    total: int,
+    base_successes: int,
+    base_total: int,
+    *,
+    level: float = 0.95,
+    margin: float = 0.05,
+) -> EffectDirection:
+    """Classify a success rate against a baseline.
+
+    An improvement or deterioration requires one-sided confidence of at least
+    ``level`` in that direction. No difference requires the two one-sided
+    tests of equivalence: the ``level`` confidence interval of the difference
+    (unpooled standard error) lies within ``margin`` of zero. Anything else
+    is insufficient evidence.
+    """
+    if total <= 0 or base_total <= 0:
+        return EffectDirection.INSUFFICIENT_EVIDENCE
+    higher = difference_confidence(successes, total, base_successes, base_total)
+    if higher >= level:
+        return EffectDirection.IMPROVEMENT
+    if 1 - higher >= level:
+        return EffectDirection.DETERIORATION
+    rate, base = successes / total, base_successes / base_total
+    error = math.sqrt(rate * (1 - rate) / total + base * (1 - base) / base_total)
+    reach = abs(rate - base) + NormalDist().inv_cdf(level) * error
+    if reach < margin:
+        return EffectDirection.NO_DIFFERENCE
+    return EffectDirection.INSUFFICIENT_EVIDENCE
 
 
 __all__ = [
     "ANALYSIS_SOURCE",
+    "CanonicalEvidence",
     "ClaimConfidence",
+    "EffectDirection",
     "Evidence",
     "EvidenceAssessment",
     "EvidenceGrade",
     "EvidenceInput",
     "EvidenceRelation",
     "EvidenceType",
+    "ExcludedEvidence",
+    "ExclusionReason",
     "Statistic",
+    "TrendDirection",
+    "TrendStatistic",
     "assess_evidence",
+    "canonical_evidence",
     "claim_confidence",
     "difference_confidence",
+    "effect_direction",
+    "fit_trend",
+    "student_t_cdf",
+    "student_t_quantile",
     "wilson_interval",
 ]

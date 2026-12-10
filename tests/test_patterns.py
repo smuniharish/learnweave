@@ -11,7 +11,7 @@ from pydantic import ValidationError
 from learnweave import Components, LearnWeave
 from learnweave.errors import InvalidRequestError, NotFoundError
 from learnweave.evidence import AssessEvidenceRequest
-from learnweave.evidence.models import ANALYSIS_SOURCE
+from learnweave.evidence.models import ANALYSIS_SOURCE, fit_trend
 from learnweave.experiences import (
     ExperienceInput,
     ExperienceType,
@@ -115,6 +115,7 @@ async def test_analysis_assigns_lifecycle_status_from_support_and_stability(
             stability=StabilityAssessment(early_rate=0.2, late_rate=0.9, drift=0.7, stable=False),
         ),
         draft("model", support=support(model_assisted_share=0.6)),
+        draft("generated", support=support(model_derived_share=0.6)),
         draft("informative", knowledge_type=None),
     )
     lw = await make(detectors=(detector,))
@@ -131,20 +132,26 @@ async def test_analysis_assigns_lifecycle_status_from_support_and_stability(
         "lonely": PatternStatus.ANALYZED,
         "drifting": PatternStatus.ANALYZED,
         "model": PatternStatus.ANALYZED,
+        "generated": PatternStatus.ANALYZED,
         "informative": PatternStatus.ACCEPTED,
     }
     assert found["subject few"].status_reason == "needs 5 matching experiences, has 2"
     assert "independent sources" in found["subject lonely"].status_reason
     assert "drift 0.70" in found["subject drifting"].status_reason
     assert "evaluated by a model" in found["subject model"].status_reason
+    assert "produced by a model" in found["subject generated"].status_reason
     assert all(not p.causal for p in found.values())
 
 
 async def test_every_pattern_version_records_derived_analysis_evidence(make: Factory) -> None:
+    trend = fit_trend([0, 1, 2, 3], [1.0, 2.1, 2.9, 4.2])
+    assert trend is not None
     detector = Scripted(
         draft("good"),
-        draft("model", support=support(model_assisted_share=0.3)),
+        draft("verified", support=support(verified_share=1.0)),
+        draft("mostly", support=support(verified_share=0.95, model_assisted_share=0.05)),
         draft("sourceless", support=support(sources=())),
+        draft("trend", support=support(trend=trend)),
     )
     lw = await make(detectors=(detector,))
     await discover(lw)
@@ -156,13 +163,18 @@ async def test_every_pattern_version_records_derived_analysis_evidence(make: Fac
         (record,) = report.evidence
         assert record.id == f"{pattern.id}@v1:analysis"
         assert record.provenance.source_id == ANALYSIS_SOURCE
-        return [record.verification, record.origin_sources, record.statistic]
+        return [record.verification, record.origin_sources, record.statistic, record.trend]
 
     good = await evidence("good")
-    assert good[0] is VerificationStatus.VERIFIED
+    assert good[0] is VerificationStatus.UNVERIFIED
     assert good[1] == ("a", "b", "c")
-    assert (await evidence("model"))[0] is VerificationStatus.UNVERIFIED
+    assert good[3] is None
+    assert (await evidence("verified"))[0] is VerificationStatus.VERIFIED
+    assert (await evidence("mostly"))[0] is VerificationStatus.UNVERIFIED
     assert (await evidence("sourceless"))[1] == (ANALYSIS_SOURCE,)
+    trended = await evidence("trend")
+    assert trended[2] is None
+    assert trended[3] == trend
 
 
 async def test_rediscovery_versions_changes_and_retires_unsupported_patterns(

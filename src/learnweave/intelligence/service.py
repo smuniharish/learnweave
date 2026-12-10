@@ -261,6 +261,8 @@ class PatternWriter:
             return PatternStatus.ANALYZED, f"unstable over time (drift {draft.stability.drift:.2f})"
         if support.model_assisted_share > 0.5:
             return PatternStatus.ANALYZED, "most supporting outcomes were evaluated by a model"
+        if support.model_derived_share > 0.5:
+            return PatternStatus.ANALYZED, "most supporting experiences were produced by a model"
         if not eligible:
             return (
                 PatternStatus.ACCEPTED,
@@ -320,19 +322,22 @@ class PatternWriter:
             origin_sources=pattern.support.sources or (ANALYSIS_SOURCE,),
             verification=(
                 VerificationStatus.VERIFIED
-                if support.model_assisted_share < 0.2
+                if support.verified_share == 1.0
                 else VerificationStatus.UNVERIFIED
             ),
             observed_at=pattern.last_observed,
             recorded_at=pattern.updated_at,
             context={},
             reproducible=pattern.stability.stable and support.matches >= 2,
-            statistic=Statistic(
+            statistic=None
+            if support.trend is not None
+            else Statistic(
                 sample_size=support.sample_size,
                 successes=min(round(support.rate * support.sample_size), support.sample_size),
                 baseline_size=support.baseline_size,
                 baseline_successes=min(baseline_successes, support.baseline_size),
             ),
+            trend=support.trend,
             severity=pattern.risk,
             experience_refs=pattern.experience_ids,
             content_fingerprint=fingerprint([pattern.id, pattern.version]),

@@ -12,6 +12,7 @@ from learnweave.core import Provenance, SourceKind
 from learnweave.core.models import CollectionMethod, ModelProvenance, RiskLevel, Volatility
 from learnweave.evidence import (
     AssessEvidenceRequest,
+    EffectDirection,
     Evidence,
     EvidenceGrade,
     EvidenceInput,
@@ -21,9 +22,15 @@ from learnweave.evidence import (
     Statistic,
 )
 from learnweave.evidence.models import (
+    ExclusionReason,
     assess_evidence,
+    canonical_evidence,
     claim_confidence,
     difference_confidence,
+    effect_direction,
+    fit_trend,
+    student_t_cdf,
+    student_t_quantile,
     wilson_interval,
 )
 from learnweave.experiences import VerificationStatus
@@ -117,6 +124,78 @@ def test_copies_are_not_independent_and_rejected_evidence_is_ignored() -> None:
     assert with_copies.independent_sources == 3
 
 
+def test_the_same_evidence_with_a_later_verification_decision_counts_once_with_it() -> None:
+    unverified = record(1, verification=VerificationStatus.UNVERIFIED, reproducible=True)
+    verified = record(2, verification=VerificationStatus.VERIFIED, source_credibility=0.95)
+    resubmitted = record(3, verification=VerificationStatus.UNVERIFIED, reproducible=False)
+
+    canonical = canonical_evidence([resubmitted, verified, unverified])
+
+    (merged,) = canonical.counted
+    assert merged.id == "evd-1"
+    assert merged.verification is VerificationStatus.VERIFIED
+    assert merged.source_credibility == 0.9
+    assert merged.reproducible is False
+    assert {(e.evidence_id, e.duplicate_of) for e in canonical.excluded} == {
+        ("evd-2", "evd-1"),
+        ("evd-3", "evd-1"),
+    }
+    assert assess(unverified, verified, resubmitted).verified_share == 1
+
+
+def test_a_later_rejection_of_the_same_evidence_removes_it() -> None:
+    accepted = record(1)
+    rejected = record(2, verification=VerificationStatus.REJECTED)
+
+    canonical = canonical_evidence([accepted, rejected])
+
+    assert canonical.counted == ()
+    assert {(e.evidence_id, e.reason) for e in canonical.excluded} == {
+        ("evd-1", ExclusionReason.REJECTED),
+        ("evd-2", ExclusionReason.REJECTED),
+    }
+    assert assess(accepted, rejected).supporting == 0
+
+
+def test_a_later_critical_report_of_the_same_contradiction_is_not_lost() -> None:
+    against: dict[str, Any] = {"relation": EvidenceRelation.CONTRADICTS, "statistic": None}
+    minor = record(1, **against, severity=RiskLevel.LOW)
+    critical = record(2, **against, severity=RiskLevel.CRITICAL)
+
+    contradicted = assess(record(3, summary="support"), minor, critical)
+
+    assert contradicted.contradicting == 1
+    assert contradicted.duplicates_ignored == 1
+    assert contradicted.critical_contradictions == 1
+    assert canonical_evidence([minor, critical]).counted[0].severity is RiskLevel.CRITICAL
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"origin_sources": ("lab-z",)},
+        {"context": {"region": "eu-west-1"}},
+        {"observed_at": NOW - timedelta(days=1)},
+        {"statistic": Statistic(sample_size=40, successes=30)},
+        {"relation": EvidenceRelation.CONTRADICTS},
+    ],
+)
+def test_distinct_observations_are_never_merged(change: dict[str, Any]) -> None:
+    assert len(canonical_evidence([record(1), record(2, **change)]).counted) == 2
+
+
+def test_duplicate_statistics_do_not_inflate_confidence() -> None:
+    small = Statistic(sample_size=8, successes=7)
+    once = [record(1, statistic=small)]
+    copies = [record(i, statistic=small, subject_ids=(f"kn-{i}", "kn-1")) for i in range(1, 6)]
+
+    alone = claim_confidence(once, assess(*once))
+    repeated = claim_confidence(copies, assess(*copies))
+
+    assert repeated == alone
+    assert assess(*copies).sample_size == 8
+
+
 def test_independent_origins_strengthen_evidence() -> None:
     single = assess(record(1, origin_sources=("lab-a",)))
     independent = assess(
@@ -207,12 +286,53 @@ def test_wilson_interval() -> None:
     assert wilson_interval(10, 10)[1] == pytest.approx(1)
 
 
-def test_difference_confidence() -> None:
+def test_difference_confidence_is_one_sided() -> None:
     assert difference_confidence(10, 10, 10, 10) == 0.5
     assert difference_confidence(0, 10, 0, 10) == 0.5
-    assert difference_confidence(39, 40, 5, 40) > 0.99
     assert difference_confidence(5, 10, 5, 10) == 0.5
-    assert difference_confidence(5, 40, 39, 40) == difference_confidence(39, 40, 5, 40)
+    better = difference_confidence(39, 40, 5, 40)
+    worse = difference_confidence(5, 40, 39, 40)
+    assert better > 0.99
+    assert worse < 0.01
+    assert better + worse == pytest.approx(1)
+
+
+@pytest.mark.parametrize(
+    ("counts", "direction"),
+    [
+        ((39, 40, 5, 40), EffectDirection.IMPROVEMENT),
+        ((5, 40, 39, 40), EffectDirection.DETERIORATION),
+        ((180, 200, 30, 50), EffectDirection.IMPROVEMENT),
+        ((30, 50, 180, 200), EffectDirection.DETERIORATION),
+        ((900, 1000, 3605, 4000), EffectDirection.NO_DIFFERENCE),
+        ((4, 5, 3, 5), EffectDirection.INSUFFICIENT_EVIDENCE),
+        ((9, 10, 1, 1), EffectDirection.INSUFFICIENT_EVIDENCE),
+        ((1, 1, 0, 0), EffectDirection.INSUFFICIENT_EVIDENCE),
+    ],
+)
+def test_effect_direction(counts: tuple[int, int, int, int], direction: EffectDirection) -> None:
+    assert effect_direction(*counts) is direction
+
+
+@pytest.mark.parametrize(
+    ("successes", "baseline", "direction"),
+    [(38, 10, EffectDirection.IMPROVEMENT), (10, 38, EffectDirection.DETERIORATION)],
+)
+def test_a_harmful_difference_is_not_confidence_in_improvement(
+    successes: int, baseline: int, direction: EffectDirection
+) -> None:
+    evidence = [
+        record(
+            1,
+            statistic=Statistic(
+                sample_size=40, successes=successes, baseline_size=40, baseline_successes=baseline
+            ),
+        )
+    ]
+    confidence = claim_confidence(evidence, assess(*evidence))
+    assert confidence.direction is direction
+    assert (confidence.value > 0.99) is (direction is EffectDirection.IMPROVEMENT)
+    assert (confidence.value < 0.01) is (direction is EffectDirection.DETERIORATION)
 
 
 def test_claim_confidence_from_a_baseline_comparison() -> None:
@@ -282,6 +402,39 @@ async def test_recording_is_idempotent_and_triggers_reassessment(
     assert [e.id for e in report.evidence] == [first.evidence[0].id]
 
 
+async def test_a_report_shows_exactly_the_evidence_it_counted(lw: LearnWeave) -> None:
+    copy = {"subject_ids": ("kn-9",), "statistic": None, "origin_sources": ("lab-a",)}
+    recorded = await lw.evidence.record(
+        RecordEvidenceRequest(
+            scope=SCOPE,
+            evidence=(
+                item(**copy, verification=VerificationStatus.UNVERIFIED),
+                item(**copy, verification=VerificationStatus.VERIFIED),
+                item(**copy, summary="fabricated", verification=VerificationStatus.REJECTED),
+                item(**copy | {"summary": "replicated", "origin_sources": ("lab-b",)}),
+            ),
+        )
+    )
+    first, second, rejected, replicated = (e.id for e in recorded.evidence)
+
+    report = await lw.evidence.assess(AssessEvidenceRequest(scope=SCOPE, subject_id="kn-9"))
+
+    assert {e.id for e in report.evidence} == {min(first, second), replicated}
+    (merged,) = (e for e in report.evidence if e.id != replicated)
+    assert merged.verification is VerificationStatus.VERIFIED
+    assert report.assessment.supporting == len(report.evidence)
+    assert report.assessment.independent_sources == len(
+        {source for e in report.evidence for source in e.origin_sources}
+    )
+    assert report.assessment.verified_share == 1
+    assert report.confidence == claim_confidence(report.evidence, report.assessment)
+    reasons = {e.evidence_id: (e.reason, e.duplicate_of) for e in report.excluded}
+    assert reasons[rejected] == (ExclusionReason.REJECTED, None)
+    duplicate = ({first, second} - {merged.id}).pop()
+    assert reasons[duplicate] == (ExclusionReason.DUPLICATE, merged.id)
+    assert len(report.excluded) == 2
+
+
 async def test_assessment_uses_the_volatility_half_life(lw: LearnWeave, clock: Clock) -> None:
     old = item(observed_at=clock() - timedelta(days=30))
     result = await lw.evidence.record(RecordEvidenceRequest(scope=SCOPE, evidence=(old,)))
@@ -311,3 +464,55 @@ def test_recorded_evidence_must_name_its_subjects() -> None:
 
     with pytest.raises(ValidationError, match="at least one subject id"):
         RecordEvidenceRequest(scope=SCOPE, evidence=(item,))
+
+
+@pytest.mark.parametrize(
+    ("t", "df", "expected"),
+    [
+        (0.0, 4, 0.5),
+        (2.0, 10, 0.963306),
+        (-1.5, 3, 0.115292),
+        (12.706205, 1, 0.975),
+        (40.0, 30, 1.0),
+    ],
+)
+def test_student_t_cdf_matches_reference_values(t: float, df: int, expected: float) -> None:
+    assert student_t_cdf(t, df) == pytest.approx(expected, abs=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("p", "df", "expected"), [(0.975, 1, 12.706205), (0.975, 5, 2.570582), (0.95, 30, 1.697261)]
+)
+def test_student_t_quantile_matches_reference_values(p: float, df: int, expected: float) -> None:
+    assert student_t_quantile(p, df) == pytest.approx(expected, abs=1e-5)
+
+
+def test_trend_evidence_confidence_is_a_t_test_never_a_binomial_interval() -> None:
+    trend = fit_trend([0, 1, 2, 3, 4, 5], [1.0, 2.6, 2.4, 4.4, 4.6, 6.4])
+    assert trend is not None
+    evidence = record(1, statistic=None, trend=trend)
+
+    confidence = claim_confidence([evidence], assess(evidence))
+
+    assert confidence.method == "trend_t_test"
+    assert confidence.value == pytest.approx(trend.confidence, abs=1e-6)
+    assert assess(evidence).sample_size == 6
+    noisy = fit_trend([0, 1, 2, 3, 4, 5], [5.0, 5.2, 4.9, 5.1, 4.8, 5.1])
+    assert noisy is not None
+    flat = record(2, statistic=None, trend=noisy)
+    weak = claim_confidence([flat], assess(flat))
+    assert weak.value < 0.9 < confidence.value
+
+
+def test_evidence_is_about_a_rate_or_a_trend_not_both() -> None:
+    trend = fit_trend([0, 1, 2], [1.0, 2.0, 3.5])
+
+    with pytest.raises(ValidationError, match="not both"):
+        item(trend=trend)
+
+
+def test_a_trend_whose_every_reduced_fit_is_degenerate_is_not_robust() -> None:
+    fit = fit_trend([0, 1, 1], [1.0, 2.0, 2.5])
+
+    assert fit is not None
+    assert not fit.robust

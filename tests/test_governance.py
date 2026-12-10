@@ -2,15 +2,32 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar, override
 
 import pytest
 from pydantic import ValidationError
 
-from learnweave import ConflictError, GovernanceError, LearnWeaveConfig
+from learnweave import (
+    AccessDeniedError,
+    ConflictError,
+    GovernanceError,
+    InvalidRequestError,
+    LearnWeaveConfig,
+    NotFoundError,
+)
 from learnweave.config import GovernanceConfig, GovernancePolicy
-from learnweave.core import AllowAllPolicy, RiskLevel, SourceKind, Volatility
+from learnweave.core import (
+    AccessCheck,
+    AccessPolicy,
+    Action,
+    AllowAllPolicy,
+    Identity,
+    RiskLevel,
+    SourceKind,
+    Volatility,
+)
 from learnweave.core.resilience import ExternalCaller
 from learnweave.core.runtime import Runtime
 from learnweave.evidence import (
@@ -34,11 +51,12 @@ from learnweave.governance import (
     SupersedeKnowledgeRequest,
 )
 from learnweave.governance.policy import Assessor
-from learnweave.knowledge import KnowledgeStatus, KnowledgeType
+from learnweave.knowledge import KnowledgeArtifact, KnowledgeStatus, KnowledgeType
 from learnweave.learning import ProposeKnowledgeRequest
 from learnweave.repositories.base import Store
 from learnweave.repositories.memory import InMemoryRepository
 from tests.support import (
+    OTHER_SCOPE,
     SCOPE,
     active_procedure,
     approve,
@@ -51,7 +69,6 @@ if TYPE_CHECKING:
     from datetime import datetime
 
     from learnweave import LearnWeave
-    from learnweave.knowledge import KnowledgeArtifact
     from tests.conftest import Factory
     from tests.support import Clock, ScriptedProvider
 
@@ -140,7 +157,7 @@ def review(
             "artifact_id": artifact.id,
             "expected_version": artifact.version,
             "decision": decision,
-            "reviewer": "sre-lead",
+            "principal": "sre-lead",
             "reason": f"{decision.value} after review",
         }
         | fields
@@ -150,13 +167,15 @@ def review(
 def change(
     artifact: KnowledgeArtifact, action: LifecycleAction, **fields: Any
 ) -> ChangeLifecycleRequest:
-    return ChangeLifecycleRequest(
-        scope=artifact.scope,
-        artifact_id=artifact.id,
-        action=action,
-        actor="governor",
-        reason=f"{action.value} requested",
-        **fields,
+    return ChangeLifecycleRequest.model_validate(
+        {
+            "scope": artifact.scope,
+            "artifact_id": artifact.id,
+            "action": action,
+            "actor": "governor",
+            "reason": f"{action.value} requested",
+        }
+        | fields
     )
 
 
@@ -221,7 +240,7 @@ async def test_reject_and_return(
 ) -> None:
     pending = await pending_procedure(lw)
 
-    decided = await lw.governance.review(review(pending, decision, reviewer="auditor"))
+    decided = await lw.governance.review(review(pending, decision, principal="auditor"))
 
     assert decided.status is status
     assert decided.status_reason == f"{decision.value} after review"
@@ -250,17 +269,112 @@ async def test_only_pending_knowledge_can_be_reviewed(lw: LearnWeave, clock: Clo
         await lw.governance.review(review(active, ReviewDecision.REJECT))
 
 
-def test_a_model_cannot_review() -> None:
-    with pytest.raises(ValidationError, match="cannot review"):
-        ReviewKnowledgeRequest(
-            scope=SCOPE,
-            artifact_id="kn-1",
-            expected_version=1,
-            decision=ReviewDecision.APPROVE,
-            reviewer="gpt",
-            reviewer_kind=SourceKind.MODEL,
-            reason="looks right",
-        )
+class Directory(AccessPolicy):
+    """Grants everything except governance to ``viewer``; knows each principal's kind."""
+
+    KINDS: ClassVar[dict[str, SourceKind]] = {
+        "alice": SourceKind.HUMAN,
+        "viewer": SourceKind.HUMAN,
+        "bot": SourceKind.AGENT,
+        "cron": SourceKind.AUTOMATION,
+        "gpt": SourceKind.MODEL,
+    }
+
+    @override
+    async def allows(self, check: AccessCheck) -> bool:
+        return not (check.action is Action.GOVERN and check.principal == "viewer")
+
+    @override
+    async def identify(self, principal: str | None) -> Identity | None:
+        if principal == "flaky":
+            raise RuntimeError("directory unavailable")
+        if principal == "imposter":
+            return Identity(principal="alice", kind=SourceKind.HUMAN)
+        if principal not in self.KINDS:
+            return None
+        return Identity(principal=principal, kind=self.KINDS[principal])
+
+
+@pytest.mark.parametrize(
+    ("principal", "reason"),
+    [
+        ("bot", "a agent principal cannot"),
+        ("cron", "a automation principal cannot"),
+        ("gpt", "a model principal cannot"),
+        ("viewer", "not permitted"),
+        ("stranger", "requires an authenticated human"),
+        ("flaky", "requires an authenticated human"),
+        ("imposter", "requires an authenticated human"),
+        (None, "requires an authenticated human"),
+    ],
+)
+async def test_only_authenticated_human_governors_review(
+    make: Factory, principal: str | None, reason: str
+) -> None:
+    lw = await make(access_policy=Directory())
+    pending = await pending_procedure(lw)
+
+    for decision in ReviewDecision:
+        with pytest.raises(AccessDeniedError, match=reason):
+            await lw.governance.review(review(pending, decision, principal=principal))
+    assert await current(lw, pending.id) == pending
+
+
+async def test_the_recorded_reviewer_is_the_authenticated_principal(make: Factory) -> None:
+    lw = await make(access_policy=Directory())
+    pending = await pending_procedure(lw)
+    with pytest.raises(ValidationError, match="reviewer"):
+        review(pending, ReviewDecision.APPROVE, principal="bot", reviewer="alice")
+
+    approved = await lw.governance.review(
+        review(pending, ReviewDecision.APPROVE, principal="alice")
+    )
+
+    assert (approved.status, approved.changed_by) == (KnowledgeStatus.ACTIVE, "alice")
+    trail = await lw.governance.audit_trail(AuditTrailRequest(scope=SCOPE, subject_id=pending.id))
+    decisions = [
+        event for event in trail if event.action in {"knowledge.approved", "knowledge.activated"}
+    ]
+    assert [(event.action, event.actor) for event in decisions] == [
+        ("knowledge.approved", "alice"),
+        ("knowledge.activated", "alice"),
+    ]
+
+
+async def test_approval_and_activation_commit_together(
+    lw: LearnWeave, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pending = await pending_procedure(lw)
+    store = lw._store
+    commit = store.commit
+
+    async def failing(operations: Any) -> None:
+        raise RuntimeError("storage unavailable")
+
+    monkeypatch.setattr(store, "commit", failing)
+    with pytest.raises(RuntimeError):
+        await lw.governance.review(review(pending, ReviewDecision.APPROVE))
+    monkeypatch.setattr(store, "commit", commit)
+
+    assert await current(lw, pending.id) == pending
+    active = await lw.governance.review(review(pending, ReviewDecision.APPROVE))
+    assert (active.status, active.version) == (KnowledgeStatus.ACTIVE, pending.version + 2)
+
+
+async def test_lifecycle_actor_is_the_authenticated_principal(lw: LearnWeave, clock: Clock) -> None:
+    active = await active_procedure(lw, clock, evidence=False)
+
+    with pytest.raises(AccessDeniedError, match="actor must be the authenticated principal"):
+        await lw.governance.change(change(active, LifecycleAction.SUSPEND, principal="ops"))
+    with pytest.raises(InvalidRequestError, match="requires an actor"):
+        await lw.governance.change(change(active, LifecycleAction.SUSPEND, actor=None))
+    suspended = await lw.governance.change(
+        change(active, LifecycleAction.SUSPEND, actor=None, principal="ops")
+    )
+
+    assert suspended.changed_by == "ops"
+    trail = await lw.governance.audit_trail(AuditTrailRequest(scope=SCOPE, subject_id=active.id))
+    assert (trail[-1].action, trail[-1].actor) == ("knowledge.suspended", "ops")
 
 
 async def test_approval_rechecks_evidence(lw: LearnWeave, clock: Clock) -> None:
@@ -400,6 +514,152 @@ async def test_supersession_requires_usable_replacement_and_supersedable_knowled
         await lw.governance.supersede(request(pending, replacement))
     with pytest.raises(ValidationError, match="cannot supersede itself"):
         request(pending, pending)
+
+
+def supersede(old: KnowledgeArtifact, replacement: KnowledgeArtifact) -> SupersedeKnowledgeRequest:
+    return SupersedeKnowledgeRequest(
+        scope=SCOPE,
+        artifact_id=old.id,
+        replacement_id=replacement.id,
+        actor="governor",
+        reason="replace",
+    )
+
+
+async def two_active(lw: LearnWeave, clock: Clock) -> tuple[KnowledgeArtifact, KnowledgeArtifact]:
+    old = await active_procedure(lw, clock, evidence=False)
+    return old, await approve(lw, await propose(lw, clock()))
+
+
+async def test_supersession_retries_are_idempotent(lw: LearnWeave, clock: Clock) -> None:
+    old, replacement = await two_active(lw, clock)
+    first = await lw.governance.supersede(supersede(old, replacement))
+    trail = await actions(lw, old.id)
+
+    again = await lw.governance.supersede(supersede(old, replacement))
+
+    assert again == first
+    assert await actions(lw, old.id) == trail
+    assert (await current(lw, replacement.id)).version == replacement.version + 1
+
+
+async def test_a_failed_supersession_changes_neither_artifact(
+    lw: LearnWeave, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old, replacement = await two_active(lw, clock)
+    store = lw._store
+    commit = store.commit
+
+    async def failing(operations: Any) -> None:
+        raise RuntimeError("storage unavailable")
+
+    monkeypatch.setattr(store, "commit", failing)
+    with pytest.raises(RuntimeError):
+        await lw.governance.supersede(supersede(old, replacement))
+    monkeypatch.setattr(store, "commit", commit)
+
+    assert await current(lw, old.id) == old
+    assert await current(lw, replacement.id) == replacement
+    superseded = await lw.governance.supersede(supersede(old, replacement))
+    assert superseded.superseded_by == replacement.id
+    assert (await current(lw, replacement.id)).supersedes == old.id
+
+
+async def test_a_concurrent_replacement_change_aborts_the_supersession(
+    lw: LearnWeave, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old, replacement = await two_active(lw, clock)
+    store = lw._store
+    commit = store.commit
+
+    async def interleaved(operations: Any) -> None:
+        monkeypatch.setattr(store, "commit", commit)
+        await lw.governance.change(change(replacement, LifecycleAction.SUSPEND))
+        await commit(operations)
+
+    monkeypatch.setattr(store, "commit", interleaved)
+    with pytest.raises(ConflictError):
+        await lw.governance.supersede(supersede(old, replacement))
+
+    assert await current(lw, old.id) == old
+    changed = await current(lw, replacement.id)
+    assert (changed.status, changed.supersedes) == (KnowledgeStatus.SUSPENDED, None)
+
+
+async def test_concurrent_supersessions_link_exactly_one_replacement(
+    lw: LearnWeave, clock: Clock
+) -> None:
+    old, first = await two_active(lw, clock)
+    second = await approve(lw, await propose(lw, clock(), claim="Rotate keys ten days early"))
+
+    results = await asyncio.gather(
+        lw.governance.supersede(supersede(old, first)),
+        lw.governance.supersede(supersede(old, second)),
+        return_exceptions=True,
+    )
+
+    (winner,) = [result for result in results if not isinstance(result, BaseException)]
+    (loser,) = [result for result in results if isinstance(result, BaseException)]
+    assert isinstance(loser, ConflictError | GovernanceError)
+    assert isinstance(winner, KnowledgeArtifact)
+    linked = {first.id: first, second.id: second}
+    assert winner.superseded_by in linked
+    assert (await current(lw, winner.superseded_by)).supersedes == old.id
+    (other,) = set(linked) - {winner.superseded_by}
+    assert (await current(lw, other)).supersedes is None
+    with pytest.raises(GovernanceError, match="already superseded by"):
+        await lw.governance.supersede(supersede(old, linked[other]))
+
+
+async def test_supersession_refuses_inconsistent_relationships(
+    lw: LearnWeave, clock: Clock
+) -> None:
+    old, replacement = await two_active(lw, clock)
+    third = await approve(lw, await propose(lw, clock(), claim="Rotate keys ten days early"))
+    ledger = lw._skills._ledger
+    await lw.governance.supersede(supersede(old, replacement))
+    replacement = await current(lw, replacement.id)
+
+    with pytest.raises(GovernanceError, match=f"already supersedes {old.id}"):
+        await lw.governance.supersede(supersede(third, replacement))
+    with pytest.raises(NotFoundError):
+        await lw.governance.supersede(
+            SupersedeKnowledgeRequest(
+                scope=OTHER_SCOPE,
+                artifact_id=third.id,
+                replacement_id=replacement.id,
+                actor="governor",
+                reason="replace",
+            )
+        )
+    # Relationships written outside supersession, for example by an import, are still checked.
+    fourth = await approve(lw, await propose(lw, clock(), claim="Rotate keys a month early"))
+    third = await ledger.write(
+        third.evolve(supersedes=fourth.id), third, action="test.linked", actor="test"
+    )
+    with pytest.raises(GovernanceError, match="would form a cycle"):
+        await lw.governance.supersede(supersede(third, fourth))
+
+
+async def test_cycle_checks_stop_at_loops_and_missing_links(lw: LearnWeave, clock: Clock) -> None:
+    old, replacement = await two_active(lw, clock)
+    third = await approve(lw, await propose(lw, clock(), claim="Rotate keys ten days early"))
+    ledger = lw._skills._ledger
+    await ledger.write(old.evolve(supersedes=third.id), old, action="test.linked", actor="test")
+    await ledger.write(third.evolve(supersedes=old.id), third, action="test.linked", actor="test")
+    looped = await current(lw, old.id)
+
+    superseded = await lw.governance.supersede(supersede(looped, replacement))
+    assert superseded.superseded_by == replacement.id
+
+    dangling = await ledger.write(
+        replacement.evolve(supersedes="kn_missing"),
+        await current(lw, replacement.id),
+        action="test.linked",
+        actor="test",
+    )
+    newest = await approve(lw, await propose(lw, clock(), claim="Rotate keys a month early"))
+    assert (await lw.governance.supersede(supersede(dangling, newest))).superseded_by == newest.id
 
 
 def test_policy_selection_by_type_namespace_and_risk() -> None:

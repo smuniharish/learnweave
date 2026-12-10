@@ -63,6 +63,7 @@ def delivery(supplier: str, number: int) -> ExperienceInput:
         outcome=OutcomeInput(
             status=OutcomeStatus.SUCCESS,
             evaluator="receiving",
+            provenance=Provenance(source_id="receiving", source_kind=SourceKind.APPLICATION),
             metrics=(
                 Metric(
                     name="lead_time_days", value=lead_times[number % len(lead_times)], unit="days"
@@ -110,7 +111,7 @@ async def main() -> None:
                 artifact_id=pending.id,
                 expected_version=pending.version,
                 decision=ReviewDecision.APPROVE,
-                reviewer="category-manager",
+                principal="category-manager",
                 reason="consistent with supplier scorecards",
             )
         )

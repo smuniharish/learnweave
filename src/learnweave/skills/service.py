@@ -20,27 +20,25 @@ from learnweave.core.models import (
     FrozenModel,
     Identifier,
     Request,
-    RiskLevel,
     Scope,
-    SourceKind,
-    Text,
     fingerprint,
     stable_id,
 )
 from learnweave.core.runtime import Action
 from learnweave.errors import (
     ClosedError,
+    ConflictError,
     GovernanceError,
     IntegrationError,
-    InvalidRequestError,
     NotFoundError,
     OperationTimeoutError,
     OptionalDependencyError,
+    SkillIntegrationError,
     SkillManagementDisabledError,
 )
-from learnweave.knowledge.types import WITHDRAWN, KnowledgeStatus
+from learnweave.knowledge.types import KnowledgeStatus
 from learnweave.repositories.base import Operation, Store
-from learnweave.skills.eligibility import assess_eligibility, procedure_steps
+from learnweave.skills.eligibility import assess_eligibility, skill_outline
 from learnweave.skills.models import (
     ApprovalState,
     OpportunityState,
@@ -48,6 +46,7 @@ from learnweave.skills.models import (
     SkillEligibility,
     SkillLink,
     SkillOpportunity,
+    SkillParagraph,
     SkillPromotionProposal,
     SyncStatus,
 )
@@ -70,6 +69,9 @@ _MISSING_DEPENDENCY = (
     "install 'learnweave[skills]' or set skills.enabled=False"
 )
 _LIVE_LIFECYCLES = frozenset({"PENDING_APPROVAL", "ACTIVE"})
+_PUBLISHING = frozenset({SkillAction.REGISTER, SkillAction.APPROVE})
+_WITHDRAWING = frozenset({SkillAction.REJECT, SkillAction.REMOVE})
+_OPEN = frozenset({ApprovalState.PENDING_APPROVAL, ApprovalState.APPROVED})
 _REMOVED = "REMOVED"
 _MAX_NOTES = 50
 
@@ -147,21 +149,21 @@ class ProposeSkillRequest(Request):
 class DecideProposalRequest(Request):
     """Approve or reject a promotion proposal.
 
+    The decision is made by the authenticated ``principal``, which the access
+    policy must identify as a human; agents, automations and models cannot
+    decide.
+
     Attributes:
         scope: Scope of the proposal.
         proposal_id: Proposal decided.
         approve: ``True`` to approve, ``False`` to reject.
-        reviewer: Person deciding.
-        reviewer_kind: Kind of reviewer; models cannot decide.
         reason: Recorded reason.
     """
 
     scope: Scope
     proposal_id: Identifier
     approve: bool
-    reviewer: Identifier
-    reviewer_kind: SourceKind = SourceKind.HUMAN
-    reason: Text
+    reason: SkillParagraph
 
 
 class ListProposalsRequest(Request):
@@ -409,31 +411,29 @@ class SkillService:
         """Approve or reject a proposal waiting for approval.
 
         Raises:
-            InvalidRequestError: A model attempted to decide.
+            AccessDeniedError: The principal lacks governance permission or
+                is not an authenticated human.
             GovernanceError: The proposal is not waiting for approval.
         """
         runtime = self._runtime
         await runtime.authorize(request.principal, request.scope, Action.GOVERN, "skills.decide")
-        if request.reviewer_kind is SourceKind.MODEL:
-            raise InvalidRequestError("a model cannot approve or reject skill proposals")
+        reviewer = await runtime.human(request.principal, "skills.decide")
         self._require_enabled()
         proposal = await self._proposal(request.scope, request.proposal_id)
         target = ApprovalState.APPROVED if request.approve else ApprovalState.REJECTED
-        if proposal.approval is target and proposal.approved_by == request.reviewer:
+        if proposal.approval is target and proposal.approved_by == reviewer:
             return proposal
         if proposal.approval is not ApprovalState.PENDING_APPROVAL:
             raise GovernanceError(f"proposal is {proposal.approval.value}")
         if request.approve:
-            artifact = await self._ledger.require(request.scope, proposal.artifact_id)
-            if (
-                artifact.status is not KnowledgeStatus.ACTIVE
-                or artifact.version != proposal.artifact_version
-            ):
-                await self._withdraw_proposal(proposal, "source knowledge changed before approval")
-                raise GovernanceError("source knowledge changed since the proposal; propose again")
+            artifact = await self._ledger.get(request.scope, proposal.artifact_id)
+            problem = await self._problem(proposal, None, artifact, human=True)
+            if problem is not None:
+                await self._withdraw_proposal(proposal, f"{problem} before approval")
+                raise GovernanceError(f"{problem}; propose again")
         decided = proposal.evolve(
             approval=target,
-            approved_by=request.reviewer,
+            approved_by=reviewer,
             decision_reason=request.reason,
             revision=proposal.revision + 1,
             updated_at=runtime.clock(),
@@ -446,7 +446,7 @@ class SkillService:
                     subject_kind="skill_proposal",
                     subject_id=proposal.id,
                     action="approve" if request.approve else "reject",
-                    actor=request.reviewer,
+                    actor=reviewer,
                     reason=request.reason,
                 ),
             ]
@@ -472,14 +472,16 @@ class SkillService:
             raise GovernanceError(f"proposal is {proposal.approval.value}, not approved")
         gateway = await self._gateway()
         found = await runtime.store.get_with_revision(SkillLink, request.scope, proposal.id)
+        # Every attempt revalidates the source; a pending link never authorizes publication.
+        artifact = await self._ledger.get(request.scope, proposal.artifact_id)
+        problem = await self._problem(proposal, None if found is None else found[0], artifact)
+        if problem is not None:
+            await self._withdraw_proposal(proposal, f"{problem} before promotion")
+            if found is not None:
+                await self._withdraw_link(found[0], problem, apply=True)
+            raise GovernanceError(f"{problem}; propose again")
         if found is None:
-            artifact = await self._ledger.require(request.scope, proposal.artifact_id)
-            if (
-                artifact.status is not KnowledgeStatus.ACTIVE
-                or artifact.version != proposal.artifact_version
-            ):
-                await self._withdraw_proposal(proposal, "source knowledge changed before promotion")
-                raise GovernanceError("source knowledge changed since the proposal; propose again")
+            assert artifact is not None
             link = SkillLink(
                 id=proposal.id,
                 scope=request.scope,
@@ -516,21 +518,19 @@ class SkillService:
         failed: list[str] = []
         flagged: list[str] = []
         for link in await self._runtime.store.find(SkillLink, request.scope):
-            artifact = await self._ledger.get(request.scope, link.artifact_id)
+            proposal = await self._proposal(request.scope, link.proposal_id)
+            if _tracked(link):
+                # Repairs anything a failed ledger listener missed: expiry,
+                # erasure, status, content and eligibility changes.
+                artifact = await self._ledger.get(request.scope, link.artifact_id)
+                link = await self._refresh(proposal, link, artifact)
             if (
-                artifact is not None
-                and artifact.status in WITHDRAWN
-                and link.lifecycle in _LIVE_LIFECYCLES
-            ):
-                link = await self._withdraw_link(link, f"knowledge is {artifact.status.value}")
-            elif (
                 link.pending is None
                 and link.lifecycle in _LIVE_LIFECYCLES
                 and link.skill_id is not None
             ):
                 link = await self._verify(gateway, link)
             if link.pending is not None:
-                proposal = await self._proposal(request.scope, link.proposal_id)
                 link = await self._advance(gateway, proposal, link)
             target = {SyncStatus.FAILED: failed, SyncStatus.FLAGGED: flagged}.get(link.sync, synced)
             target.append(link.id)
@@ -605,6 +605,7 @@ class SkillService:
         links = await self._runtime.store.find(
             SkillLink, current.scope, field="artifact", value=current.id
         )
+        linked = {link.id for link in links}
         for proposal in await self._runtime.store.find(
             SkillPromotionProposal, current.scope, field="artifact", value=current.id
         ):
@@ -612,41 +613,14 @@ class SkillService:
                 current.status is not KnowledgeStatus.ACTIVE
                 or current.version != proposal.artifact_version
             )
-            open_states = {ApprovalState.PENDING_APPROVAL, ApprovalState.APPROVED}
-            if (
-                stale
-                and proposal.approval in open_states
-                and all(link.id != proposal.id for link in links)
-            ):
+            if stale and proposal.approval in _OPEN and proposal.id not in linked:
                 await self._withdraw_proposal(
                     proposal, f"source knowledge became {current.status.value} v{current.version}"
                 )
         for link in links:
-            if link.lifecycle not in _LIVE_LIFECYCLES and link.pending is None:
-                continue
-            if current.status in WITHDRAWN:
-                await self._withdraw_link(link, f"knowledge is {current.status.value}", apply=True)
-            elif current.status is not KnowledgeStatus.ACTIVE:
-                await self._save(
-                    link,
-                    sync=SyncStatus.FLAGGED,
-                    note=f"knowledge is {current.status.value}; review the skill",
-                )
-            elif _digest(current) != link.content_digest:
-                await self._save(
-                    link,
-                    sync=SyncStatus.OUTDATED,
-                    note=f"knowledge v{current.version} changed the claim",
-                )
-            elif link.sync in {SyncStatus.FLAGGED, SyncStatus.OUTDATED}:
-                await self._save(
-                    link,
-                    sync=SyncStatus.SYNCED,
-                    artifact_version=current.version,
-                    note=f"confirmed by v{current.version}",
-                )
-            else:
-                await self._save(link, artifact_version=current.version)
+            if _tracked(link):
+                proposal = await self._proposal(current.scope, link.proposal_id)
+                await self._refresh(proposal, link, current, apply=True)
 
     # -- internals -------------------------------------------------------
 
@@ -751,20 +725,12 @@ class SkillService:
                 eligibility = eligibility.evolve(requires_human_approval=True)
         needs_person = self._config.require_proposal_approval or eligibility.requires_human_approval
         now = self._runtime.clock()
-        constraints = [
-            f"Use only within scope {artifact.scope.key}.",
-            "Stop and escalate if any applicability condition no longer holds.",
-            "Report each use and its outcome so LearnWeave can reassess the knowledge.",
-        ]
-        if artifact.risk in {RiskLevel.HIGH, RiskLevel.CRITICAL}:
-            constraints.append(f"{artifact.risk.value} risk: run only with human oversight.")
-        if artifact.temporal.expires_at is not None:
-            constraints.append(f"Do not use after {artifact.temporal.expires_at.isoformat()}.")
+        # Eligibility already rejected knowledge whose outline does not fit.
+        outline = skill_outline(artifact)
         reassessment = ["whenever the source knowledge changes version or status"]
         if artifact.temporal.review_after is not None:
             reassessment.append(f"review after {artifact.temporal.review_after.isoformat()}")
         capabilities = artifact.representation.get("capabilities")
-        goal = artifact.representation.get("goal_attribute")
         return SkillPromotionProposal(
             id=proposal_id,
             scope=artifact.scope,
@@ -778,14 +744,12 @@ class SkillService:
             required_capabilities=tuple(str(item) for item in capabilities[:20])
             if isinstance(capabilities, list)
             else (),
-            preconditions=tuple(condition.describe() for condition in artifact.conditions),
-            steps=procedure_steps(artifact)[:90],
-            postconditions=(f"{goal} is resolved and the outcome is verified.",)
-            if isinstance(goal, str)
-            else ("The expected outcome is verified.",),
+            preconditions=outline.preconditions,
+            steps=outline.steps,
+            postconditions=outline.postconditions,
             inputs={"context": [condition.attribute for condition in artifact.conditions]},
             outputs={"outcome": "success or failure, reported as knowledge usage"},
-            safety_constraints=tuple(constraints),
+            safety_constraints=outline.safety_constraints,
             risk=artifact.risk,
             temporal=artifact.temporal,
             reassessment=tuple(reassessment),
@@ -802,8 +766,72 @@ class SkillService:
             updated_at=now,
         )
 
+    async def _problem(
+        self,
+        proposal: SkillPromotionProposal,
+        link: SkillLink | None,
+        artifact: KnowledgeArtifact | None,
+        *,
+        exact: bool = True,
+        human: bool = False,
+    ) -> str | None:
+        """Return why the source no longer supports the skill, or ``None``.
+
+        ``exact`` requires the version the link (or proposal) reflects;
+        otherwise a new version with the same skill content is acceptable.
+        ``human`` means a person is deciding now, so policy approval is moot.
+        """
+        if artifact is None:
+            return "source knowledge no longer exists"
+        if artifact.status is not KnowledgeStatus.ACTIVE:
+            return f"knowledge is {artifact.status.value}"
+        if link is not None and _digest(artifact) != link.content_digest:
+            return f"source knowledge v{artifact.version} changed what the skill reflects"
+        version = proposal.artifact_version if link is None else link.artifact_version
+        if exact and artifact.version != version:
+            return f"source knowledge moved from v{version} to v{artifact.version}"
+        eligibility = await self._assess(artifact)
+        if not eligibility.eligible:
+            return "source knowledge is no longer eligible: " + "; ".join(eligibility.unmet)
+        needs_person = eligibility.requires_human_approval or self._config.require_proposal_approval
+        if not human and needs_person and proposal.approved_by in {None, "policy"}:
+            return "promotion now requires human approval"
+        return None
+
+    async def _refresh(
+        self,
+        proposal: SkillPromotionProposal,
+        link: SkillLink,
+        artifact: KnowledgeArtifact | None,
+        *,
+        apply: bool = False,
+    ) -> SkillLink:
+        """Reassess a link against its source and withdraw the skill if it is no longer supported."""
+        if link.pending in _WITHDRAWING:
+            return await self._run(link) if apply else link
+        problem = await self._problem(proposal, link, artifact, exact=False)
+        if problem is None:
+            assert artifact is not None
+            if link.sync in {SyncStatus.FLAGGED, SyncStatus.OUTDATED}:
+                return await self._save(
+                    link,
+                    sync=SyncStatus.SYNCED,
+                    artifact_version=artifact.version,
+                    note=f"confirmed by v{artifact.version}",
+                )
+            if link.artifact_version != artifact.version:
+                return await self._save(link, artifact_version=artifact.version)
+            return link
+        if proposal.approval in _OPEN:
+            await self._withdraw_proposal(proposal, problem)
+        changed = artifact is not None and _digest(artifact) != link.content_digest
+        return await self._withdraw_link(link, problem, apply=apply, outdated=changed)
+
     async def _withdraw_proposal(self, proposal: SkillPromotionProposal, reason: str) -> None:
         runtime = self._runtime
+        proposal = await self._proposal(proposal.scope, proposal.id)
+        if proposal.approval not in _OPEN:
+            return
         withdrawn = proposal.evolve(
             approval=ApprovalState.WITHDRAWN,
             decision_reason=reason,
@@ -825,28 +853,33 @@ class SkillService:
         )
 
     async def _withdraw_link(
-        self, link: SkillLink, reason: str, *, apply: bool = False
+        self, link: SkillLink, reason: str, *, apply: bool = False, outdated: bool = False
     ) -> SkillLink:
-        """Decide the withdrawal action for a link; ``apply`` performs it now."""
+        """Decide the withdrawal action for a link; ``apply`` performs it now.
+
+        An unpublished skill is always stopped. A published one is removed,
+        or only flagged when configuration or a disabled capability says so.
+        """
         config = self._config
-        if not config.enabled or config.on_knowledge_withdrawn.value == "flag":
+        published = link.lifecycle == "ACTIVE" and link.pending not in _PUBLISHING
+        if published and (not config.enabled or config.on_knowledge_withdrawn.value == "flag"):
+            target = SyncStatus.OUTDATED if outdated else SyncStatus.FLAGGED
+            if link.sync is target:
+                return link
             return await self._save(
-                link, sync=SyncStatus.FLAGGED, note=f"{reason}; skill left unchanged by policy"
+                link, sync=target, note=f"{reason}; skill left unchanged by policy"
             )
-        if link.skill_id is None:
-            return await self._save(
-                link,
-                sync=SyncStatus.SYNCED,
-                pending=None,
-                lifecycle=None,
-                note=f"{reason}; never registered",
-            )
+        # Without a recorded skill id a registration may still have reached
+        # AGSkillManager (in flight, or confirmed but not saved), so removal
+        # first looks the skill up by proposal id.
         action = SkillAction.REJECT if link.lifecycle == "PENDING_APPROVAL" else SkillAction.REMOVE
         link = await self._save(
             link, sync=SyncStatus.PENDING, pending=action, attempts=0, note=reason
         )
-        if not apply:
-            return link
+        return await self._run(link) if apply else link
+
+    async def _run(self, link: SkillLink) -> SkillLink:
+        """Perform a link's pending action now; failures stay pending for reconciliation."""
         try:
             gateway = await self._gateway()
         except OptionalDependencyError:
@@ -855,6 +888,11 @@ class SkillService:
             )
         proposal = await self._proposal(link.scope, link.proposal_id)
         return await self._advance(gateway, proposal, link)
+
+    async def _link(self, link: SkillLink) -> SkillLink:
+        found = await self._runtime.store.get_with_revision(SkillLink, link.scope, link.id)
+        assert found is not None
+        return found[0]
 
     async def _verify(self, gateway: SkillGateway, link: SkillLink) -> SkillLink:
         try:
@@ -882,8 +920,18 @@ class SkillService:
             link = await self._save(link, note="promotion started")
         while link.pending is not None:
             action = link.pending
+            if action in _PUBLISHING:
+                artifact = await self._ledger.get(link.scope, link.artifact_id)
+                problem = await self._problem(proposal, link, artifact)
+                if problem is not None:
+                    await self._withdraw_proposal(proposal, problem)
+                    link = await self._withdraw_link(link, problem)
+                    continue
             try:
                 link = await self._perform(gateway, proposal, link, action)
+            except ConflictError:
+                # A concurrent ledger listener changed the link; continue from its decision.
+                link = await self._link(link)
             except (IntegrationError, OperationTimeoutError) as failure:
                 logger.warning(
                     "skill synchronization failed",
@@ -909,6 +957,28 @@ class SkillService:
             state = await gateway.find(proposal.id) or await gateway.register(proposal)
             following = SkillAction.APPROVE if state.lifecycle == "PENDING_APPROVAL" else None
             return await self._confirmed(link, state, following, f"registered as {state.skill_id}")
+        if link.skill_id is None and action in _WITHDRAWING:
+            state = await gateway.find(proposal.id)
+            if state is None or state.lifecycle not in _LIVE_LIFECYCLES:
+                return await self._save(
+                    link,
+                    sync=SyncStatus.SYNCED,
+                    pending=None,
+                    lifecycle=None if state is None else state.lifecycle,
+                    attempts=0,
+                    last_error=None,
+                    note="never registered in AGSkillManager",
+                )
+            following = (
+                SkillAction.REJECT if state.lifecycle == "PENDING_APPROVAL" else SkillAction.REMOVE
+            )
+            return await self._save(
+                link,
+                skill_id=state.skill_id,
+                lifecycle=state.lifecycle,
+                pending=following,
+                note=f"found unrecorded {state.skill_id} in AGSkillManager",
+            )
         skill_id = link.skill_id or ""
         if action is SkillAction.APPROVE:
             state = await gateway.approve(
@@ -927,6 +997,11 @@ class SkillService:
             )
             return await self._confirmed(link, state, None, "rejected in AGSkillManager")
         await gateway.remove(skill_id)
+        remaining = await gateway.find(proposal.id)
+        if remaining is not None and remaining.lifecycle in _LIVE_LIFECYCLES:
+            raise SkillIntegrationError(
+                "agskillmanager", f"skill is still {remaining.lifecycle} after removal"
+            )
         return await self._save(
             link,
             lifecycle=_REMOVED,
@@ -987,7 +1062,35 @@ class SkillService:
 
 
 def _digest(artifact: KnowledgeArtifact) -> str:
-    return fingerprint([artifact.claim, artifact.representation, artifact.conditions])
+    """Fingerprint everything that shapes a skill's content or safety.
+
+    Recording and validation timestamps are excluded: they change on every
+    version without changing what the skill tells its user.
+    """
+    temporal = artifact.temporal
+    return fingerprint(
+        {
+            "type": artifact.knowledge_type.value,
+            "subject": artifact.subject,
+            "claim": artifact.claim,
+            "representation": artifact.representation,
+            "conditions": artifact.conditions,
+            "dependencies": artifact.dependencies,
+            "risk": artifact.risk.value,
+            "volatility": artifact.volatility.value,
+            "valid_from": temporal.valid_from,
+            "valid_until": temporal.valid_until,
+            "review_after": temporal.review_after,
+            "expires_at": temporal.expires_at,
+            "policy": artifact.policy,
+            "model": artifact.model is not None,
+        }
+    )
+
+
+def _tracked(link: SkillLink) -> bool:
+    """Return whether a link still has a skill, or an action, to keep consistent."""
+    return link.lifecycle in _LIVE_LIFECYCLES or link.pending is not None
 
 
 def _slug(subject: str, artifact_id: str) -> str:

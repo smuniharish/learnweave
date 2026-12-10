@@ -3,27 +3,35 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from learnweave import LearnWeaveConfig, NotFoundError, SkillIntegrationError, StorageError
+from learnweave import (
+    ConflictError,
+    LearnWeaveConfig,
+    NotFoundError,
+    SkillIntegrationError,
+    StorageError,
+)
 from learnweave.config import OperationLimits, SkillsConfig
 from learnweave.governance import ReviewQueueRequest
 from learnweave.knowledge import KnowledgeStatus
 from learnweave.orchestration import (
     GetRunRequest,
+    LearningRun,
     ListRunsRequest,
     RunKind,
     RunLearningRequest,
     RunStatus,
     StageStatus,
 )
-from tests.support import SCOPE, active_procedure, current, pending_procedure
+from learnweave.repositories import InMemoryRepository
+from tests.support import SCOPE, RacingRepository, active_procedure, current, pending_procedure
 
 if TYPE_CHECKING:
     from learnweave import LearnWeave
-    from learnweave.orchestration import LearningRun
     from tests.conftest import Factory
     from tests.support import Clock, FakeGateway
 
@@ -170,6 +178,165 @@ async def test_run_where_every_stage_fails_is_failed_and_resumable(
     assert resumed.attempts == 2
     replay = await run(lw, RunKind.RECONCILE, idempotency_key="nightly")
     assert replay == resumed
+
+
+async def test_an_idempotency_key_replays_only_the_same_request(
+    lw: LearnWeave, clock: Clock
+) -> None:
+    since = clock() - timedelta(days=1)
+    first = await run(lw, idempotency_key="window", since=since, until=clock())
+    elsewhere = timezone(timedelta(hours=5, minutes=30))
+    again = await run(
+        lw,
+        idempotency_key="window",
+        since=since.astimezone(elsewhere),
+        until=clock().astimezone(elsewhere),
+    )
+    assert again == first
+    assert first.request_fingerprint is not None
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"kind": RunKind.HISTORICAL},
+        {"since": "earlier"},
+        {"until": "later"},
+        {"model_wording": True},
+        {"actor": "someone-else"},
+        {"principal": "operator"},
+    ],
+    ids=["kind", "since", "until", "model_wording", "actor", "principal"],
+)
+async def test_reusing_an_idempotency_key_for_a_different_request_conflicts(
+    lw: LearnWeave, clock: Clock, change: dict[str, Any]
+) -> None:
+    base: dict[str, Any] = {
+        "kind": RunKind.INCREMENTAL,
+        "since": clock() - timedelta(days=1),
+        "until": clock(),
+    }
+    first = await run(lw, idempotency_key="nightly", **base)
+    if change.get("since") == "earlier":
+        change = {"since": base["since"] - timedelta(hours=1)}
+    if change.get("until") == "later":
+        change = {"until": base["until"] + timedelta(hours=1)}
+
+    with pytest.raises(ConflictError, match="'nightly' was already used for a different request"):
+        await run(lw, idempotency_key="nightly", **{**base, **change})
+    assert await lw.learning.runs(ListRunsRequest(scope=SCOPE)) == [first]
+
+
+async def test_a_different_request_cannot_resume_an_interrupted_run(
+    lw: LearnWeave, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with monkeypatch.context() as patch:
+        patch.setattr(lw.knowledge._consumption, "reconcile_scope", fail_with(StorageError("down")))
+        patch.setattr(lw._skills, "reconcile", fail_with(StorageError("down")))
+        failed = await run(lw, RunKind.RECONCILE, idempotency_key="retry")
+    assert failed.status is RunStatus.FAILED
+    with pytest.raises(ConflictError):
+        await run(lw, RunKind.SKILLS, idempotency_key="retry")
+    resumed = await run(lw, RunKind.RECONCILE, idempotency_key="retry")
+    assert (resumed.status, resumed.attempts) == (RunStatus.COMPLETED, 2)
+
+
+async def test_concurrent_same_key_runs_execute_once(
+    make: Factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repository = InMemoryRepository()
+    first, second = await make(repository=repository), await make(repository=repository)
+    release, entered = asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    async def slow_reconcile(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        entered.set()
+        await release.wait()
+        return await reconcile(*args, **kwargs)
+
+    reconcile = first.knowledge._consumption.reconcile_scope
+    monkeypatch.setattr(first.knowledge._consumption, "reconcile_scope", slow_reconcile)
+    monkeypatch.setattr(second.knowledge._consumption, "reconcile_scope", slow_reconcile)
+
+    owner = asyncio.create_task(run(first, RunKind.RECONCILE, idempotency_key="once"))
+    await entered.wait()
+    other = await run(second, RunKind.RECONCILE, idempotency_key="once")
+    assert other.status is RunStatus.RUNNING
+    release.set()
+    finished = await owner
+
+    assert calls == 1
+    assert other.id == finished.id
+    assert finished.status is RunStatus.COMPLETED
+    assert finished.attempts == 1
+    assert await run(second, RunKind.RECONCILE, idempotency_key="once") == finished
+
+
+async def test_a_run_abandoned_by_a_crashed_owner_resumes_after_its_lease(
+    make: Factory, clock: Clock
+) -> None:
+    repository = InMemoryRepository()
+    crashed = await make(repository=repository)
+    service = crashed.learning._orchestration
+    opened, execute = await service._open(
+        RunLearningRequest(scope=SCOPE, kind=RunKind.RECONCILE, idempotency_key="orphan")
+    )
+    assert execute
+    assert opened.lease_expires_at is not None
+    survivor = await make(repository=repository)
+
+    waiting = await run(survivor, RunKind.RECONCILE, idempotency_key="orphan")
+    assert (waiting.status, waiting.attempts) == (RunStatus.RUNNING, 1)
+
+    clock.advance(seconds=601 + 30)
+    resumed = await run(survivor, RunKind.RECONCILE, idempotency_key="orphan")
+    assert (resumed.status, resumed.attempts) == (RunStatus.COMPLETED, 2)
+    assert resumed.lease_expires_at is None
+
+
+@pytest.mark.parametrize("same", [True, False], ids=["same-request", "different-request"])
+async def test_a_run_started_first_by_another_process_is_not_run_again(
+    make: Factory, same: bool
+) -> None:
+    repository = RacingRepository()
+    lw, other = await make(repository=repository), await make(repository=repository)
+    won: list[LearningRun] = []
+
+    async def competitor() -> None:
+        kind = RunKind.RECONCILE if same else RunKind.SKILLS
+        won.append(await run(other, kind, idempotency_key="race"))
+
+    repository.race = (LearningRun.KIND, competitor)
+    if same:
+        assert await run(lw, RunKind.RECONCILE, idempotency_key="race") == won[0]
+    else:
+        with pytest.raises(ConflictError, match="different request"):
+            await run(lw, RunKind.RECONCILE, idempotency_key="race")
+    assert won[0].attempts == 1
+    assert await lw.learning.runs(ListRunsRequest(scope=SCOPE)) == won
+
+
+async def test_a_run_resumed_first_by_another_process_is_not_run_again(
+    make: Factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repository = RacingRepository()
+    lw, other = await make(repository=repository), await make(repository=repository)
+    with monkeypatch.context() as patch:
+        patch.setattr(lw.knowledge._consumption, "reconcile_scope", fail_with(StorageError("down")))
+        patch.setattr(lw._skills, "reconcile", fail_with(StorageError("down")))
+        failed = await run(lw, RunKind.RECONCILE, idempotency_key="retry")
+    assert failed.status is RunStatus.FAILED
+    won: list[LearningRun] = []
+
+    async def competitor() -> None:
+        won.append(await run(other, RunKind.RECONCILE, idempotency_key="retry"))
+
+    repository.race = (LearningRun.KIND, competitor)
+    resumed = await run(lw, RunKind.RECONCILE, idempotency_key="retry")
+    assert resumed == won[0]
+    assert (resumed.status, resumed.attempts) == (RunStatus.COMPLETED, 2)
 
 
 async def test_timeout_before_any_stage_completes_fails_the_run(

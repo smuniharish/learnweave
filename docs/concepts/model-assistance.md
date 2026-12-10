@@ -27,8 +27,9 @@ eligibility, is deterministic.
   in favour of the deterministic result.
 - **No privilege escalation.** Observations extracted by a model are always
   `inferred` and `unverified`. A model cannot create evidence, set
-  provenance, validate, activate, or approve anything. `skills.decide` refuses a
-  model as the reviewer.
+  provenance, validate, activate, or approve anything. Reviews and skill decisions are
+  accepted only from a principal the access policy identifies as a human, and
+  model-derived provenance can never be presented as human-authored.
 - **Untrusted input stays data.** Experience text is redacted, stripped of
   control characters, truncated to `max_input_chars`, serialized as JSON, and
   wrapped in a delimited block that it cannot close. The system prompt tells the

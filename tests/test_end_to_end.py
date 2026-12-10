@@ -60,7 +60,7 @@ async def test_experience_becomes_governed_retrievable_skill(
     )
     await lw.skills.decide(
         DecideProposalRequest(
-            scope=SCOPE, proposal_id=proposal.id, approve=True, reviewer="sre", reason="reusable"
+            scope=SCOPE, proposal_id=proposal.id, approve=True, principal="sre", reason="reusable"
         )
     )
     result = await lw.skills.promote(PromoteSkillRequest(scope=SCOPE, proposal_id=proposal.id))

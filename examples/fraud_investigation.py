@@ -24,6 +24,7 @@ from learnweave.consumption import RetrieveKnowledgeRequest
 from learnweave.core import Provenance, RiskLevel, SourceKind
 from learnweave.evidence import EvidenceInput, EvidenceType, RecordEvidenceRequest, Statistic
 from learnweave.experiences import (
+    EvaluationMethod,
     ExperienceInput,
     ExperienceType,
     IngestExperiencesRequest,
@@ -75,6 +76,8 @@ def investigation(index: int, context: dict[str, str | bool], *, fraud: bool) ->
         outcome=OutcomeInput(
             status=OutcomeStatus.FAILURE if fraud else OutcomeStatus.SUCCESS,
             evaluator="fraud-operations",
+            method=EvaluationMethod.HUMAN,
+            provenance=Provenance(source_id="fraud-operations", source_kind=SourceKind.HUMAN),
         ),
     )
 
@@ -166,7 +169,7 @@ async def main() -> None:
                 artifact_id=control.id,
                 expected_version=control.version,
                 decision=ReviewDecision.APPROVE,
-                reviewer="head-of-fraud-strategy",
+                principal="head-of-fraud-strategy",
                 reason="step-up authentication for matching transactions",
             )
         )

@@ -59,7 +59,7 @@ from pathlib import Path
 
 from learnweave import Components, Deployment, LearnWeave, LearnWeaveConfig
 from learnweave.config import StorageConfig
-from learnweave.core import AccessGrant, Action, ScopedAccessPolicy
+from learnweave.core import AccessGrant, Action, ScopedAccessPolicy, SourceKind
 
 READ_WRITE = frozenset({Action.READ, Action.WRITE, Action.LEARN})
 
@@ -73,6 +73,8 @@ policy = ScopedAccessPolicy(
             tenant_id="acme",
             namespaces=frozenset({"ops"}),
             actions=frozenset({Action.READ, Action.GOVERN, Action.PROMOTE}),
+            # Established by your identity provider: alice is a person.
+            principal_kind=SourceKind.HUMAN,
         ),
     ]
 )
@@ -85,6 +87,17 @@ lw = LearnWeave(config, components=Components(access_policy=policy))
 
 Requests without a principal, principals without a grant, and grants for
 another tenant or namespace are all denied.
+
+### Human decisions
+
+Approving or rejecting knowledge and skill proposals, and verifying an
+observation as a person, are human decisions. Permission alone is not enough:
+`AccessPolicy.identify` must also report the principal as `SourceKind.HUMAN`.
+`ScopedAccessPolicy` reports the `principal_kind` declared on the principal's
+grants (conflicting declarations identify nobody), `AllowAllPolicy` treats every
+named principal as a human, and the base class identifies nobody, so a policy
+that does not implement `identify` refuses all human decisions. A failing
+`identify` also refuses them.
 
 ### Development configuration
 
@@ -101,7 +114,7 @@ async with LearnWeave(LearnWeaveConfig()) as lw:
 Implement `AccessPolicy` to delegate to an existing authorization service:
 
 ```python
-from learnweave.core import AccessCheck, AccessPolicy, Action
+from learnweave.core import AccessCheck, AccessPolicy, Action, Identity, SourceKind
 
 
 class TenantPolicy(AccessPolicy):
@@ -117,6 +130,12 @@ class TenantPolicy(AccessPolicy):
         if check.action in {Action.GOVERN, Action.PROMOTE, Action.DELETE}:
             return check.principal in self._governors
         return True
+
+    async def identify(self, principal: str | None) -> Identity | None:
+        # Only governors are known to be people; everyone else stays unidentified.
+        if principal is None or principal not in self._governors:
+            return None
+        return Identity(principal=principal, kind=SourceKind.HUMAN)
 ```
 
 Keep policies fast and side-effect free; they run on every operation.
@@ -150,5 +169,28 @@ The event types are:
 | `skill.proposal_decided` | A proposal is approved or rejected |
 | `skill.synchronized` | A linked skill is synchronized with its knowledge |
 
-Delivery is best effort: a failing sink is logged and never undoes state. Use
-the audit trail, not events, when you need a complete record.
+Delivery is best effort for every type except `experience.deleted`: a failing
+sink is logged and never undoes state. Use the audit trail, not events, when
+you need a complete record.
+
+`experience.deleted` is delivered at least once, because downstream systems
+may have to erase their own copies. When a sink is configured, the deletion
+commits a `DeletionEvent` in the same transaction as the deletion itself. The
+event is marked delivered only after `publish` returns; until then it stays
+pending across failures and restarts:
+
+```python
+from learnweave.experiences import DeliverDeletionEventsRequest
+
+report = await lw.experiences.deliver_deletion_events(
+    DeliverDeletionEventsRequest(scope=scope)
+)
+```
+
+Run this periodically, for example from the same scheduler that runs learning.
+`DeletionImpact.events_pending` and `report.failed` name events that are still
+pending, and `lw.experiences.deletion_events` lists them with their attempt
+count and the type of the last error. A sink may receive the same event more
+than once, for example when the acknowledgement could not be stored, so
+consumers should deduplicate by `event.id`. Fan-out to several consumers is the
+sink's responsibility: acknowledge only after every consumer has the event.

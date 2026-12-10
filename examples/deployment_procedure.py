@@ -52,7 +52,11 @@ def deployment(index: int) -> ExperienceInput:
         provenance=Provenance(source_id=f"pipeline-{index % 3}", source_kind=SourceKind.AUTOMATION),
         external_id=f"release-{index}",
         steps=STEPS,
-        outcome=OutcomeInput(status=OutcomeStatus.SUCCESS, evaluator="release-checks"),
+        outcome=OutcomeInput(
+            status=OutcomeStatus.SUCCESS,
+            evaluator="release-checks",
+            provenance=Provenance(source_id="release-checks", source_kind=SourceKind.TOOL),
+        ),
     )
 
 
@@ -86,7 +90,7 @@ async def main() -> None:
                     artifact_id=pending.id,
                     expected_version=pending.version,
                     decision=ReviewDecision.APPROVE,
-                    reviewer="release-manager",
+                    principal="release-manager",
                     reason="matches the release checklist",
                 )
             )

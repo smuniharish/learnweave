@@ -12,13 +12,14 @@ from learnweave.core.models import (
     Identifier,
     ModelProvenance,
     Provenance,
+    ProvenanceOrigin,
     Request,
     Scope,
-    SourceKind,
     Text,
 )
 from learnweave.experiences.models import (
     DeletionReason,
+    DeliveryState,
     ExperienceInput,
     ExperienceType,
     ObservationInput,
@@ -132,13 +133,14 @@ class VerifyObservationRequest(Request):
     """Change the verification state of an observation.
 
     The change is recorded as a new observation superseding the old one.
-    Models cannot verify observations.
+    Models cannot verify observations and agents cannot mark them verified.
+    A human verifier must be the authenticated human principal of the request.
 
     Attributes:
         scope: Scope of the observation.
         observation_id: Observation to update.
         verification: New state.
-        verifier: Who checked it; must not be a model.
+        verifier: Who checked it; must not be model-derived.
         reason: Justification.
     """
 
@@ -150,8 +152,13 @@ class VerifyObservationRequest(Request):
 
     @model_validator(mode="after")
     def _verifier_is_not_a_model(self) -> Self:
-        if self.verifier.source_kind is SourceKind.MODEL:
+        if self.verifier.model_derived:
             raise ValueError("a model cannot change verification status")
+        if (
+            self.verifier.origin is ProvenanceOrigin.AGENT_GENERATED
+            and self.verification is VerificationStatus.VERIFIED
+        ):
+            raise ValueError("an agent cannot verify observations")
         return self
 
 
@@ -254,6 +261,9 @@ class DeletionImpact(FrozenModel):
         retired_patterns: Patterns retired because the surviving experiences
             no longer support them.
         affected_artifacts: Knowledge flagged for reassessment.
+        events_pending: ``experience.deleted`` events of this request that the
+            event sink has not acknowledged yet; retry them with
+            ``deliver_deletion_events``.
     """
 
     deleted: tuple[str, ...]
@@ -263,3 +273,43 @@ class DeletionImpact(FrozenModel):
     already_deleted: tuple[str, ...] = ()
     revised_patterns: tuple[str, ...] = ()
     retired_patterns: tuple[str, ...] = ()
+    events_pending: tuple[str, ...] = ()
+
+
+class DeletionEventsRequest(Request):
+    """List durable ``experience.deleted`` events for monitoring delivery.
+
+    Attributes:
+        scope: Scope of the events.
+        state: Only events in this delivery state; ``None`` returns all.
+        limit: Maximum number of events returned, oldest deletion first.
+    """
+
+    scope: Scope
+    state: DeliveryState | None = DeliveryState.PENDING
+    limit: Annotated[int, Field(ge=1, le=10_000)] = 100
+
+
+class DeliverDeletionEventsRequest(Request):
+    """Retry delivery of pending ``experience.deleted`` events.
+
+    Attributes:
+        scope: Scope of the events.
+        limit: Maximum number of pending events attempted, oldest first.
+    """
+
+    scope: Scope
+    limit: Annotated[int, Field(ge=1, le=10_000)] = 100
+
+
+class DeliveryReport(FrozenModel):
+    """Result of a delivery attempt.
+
+    Attributes:
+        delivered: Events the sink acknowledged.
+        failed: Events whose delivery or acknowledgement failed; they stay
+            pending and are retried by the next attempt.
+    """
+
+    delivered: tuple[str, ...] = ()
+    failed: tuple[str, ...] = ()

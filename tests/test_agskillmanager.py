@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from pydantic import ValidationError
 from skill_manager import (
     FilesystemSkillSource,
     FilesystemSkillSourceConfig,
@@ -70,7 +71,7 @@ async def promote_through(lw: LearnWeave, clock: Clock) -> PromotionResult:
     proposal = await lw.skills.propose(ProposeSkillRequest(scope=SCOPE, artifact_id=active.id))
     await lw.skills.decide(
         DecideProposalRequest(
-            scope=SCOPE, proposal_id=proposal.id, approve=True, reviewer="sre", reason="reusable"
+            scope=SCOPE, proposal_id=proposal.id, approve=True, principal="sre", reason="reusable"
         )
     )
     return await lw.skills.promote(PromoteSkillRequest(scope=SCOPE, proposal_id=proposal.id))
@@ -290,8 +291,36 @@ async def test_skill_content_preserves_provenance_and_limits(
     assert skill.instructions == bare.steps
     assert [capability.name for capability in skill.capabilities] == ["http"]
 
-    crowded = bare.evolve(safety_constraints=tuple(f"rule {index}" for index in range(40)))
-    assert len(skill_content(crowded).instructions) == 100
+    full = bare.evolve(safety_constraints=tuple(f"rule {index}" for index in range(10)))
+    instructions = skill_content(full).instructions
+    assert len(instructions) == 100
+    assert instructions[-10:] == tuple(f"Constraint: rule {index}" for index in range(10))
+
+    with pytest.raises(ValidationError, match="needs 101 instructions"):
+        full.evolve(postconditions=("done",))
+    # Content that bypassed validation is refused, never truncated.
+    oversized = full.model_copy(update={"postconditions": ("done",)})
+    with pytest.raises(SkillIntegrationError, match="101 instructions") as raised:
+        skill_content(oversized)
+    assert not raised.value.retryable
+
+
+async def test_skill_text_is_passed_whole(
+    caller: ExternalCaller, proposal: SkillPromotionProposal, tmp_path: Path
+) -> None:
+    long = "x" * 3_999
+    gateway = AGSkillManagerGateway(caller, directory=tmp_path)
+    await gateway.start()
+    try:
+        state = await gateway.register(proposal.evolve(description=long))
+        approved = await gateway.approve(
+            state.skill_id, reviewer="sre-lead", reason=long, idempotency_key="k"
+        )
+        assert approved.lifecycle == "ACTIVE"
+    finally:
+        await gateway.close()
+    with pytest.raises(ValidationError):
+        proposal.evolve(description="x" * 4_001)
 
 
 @pytest.mark.parametrize("operation", ["approve", "reject", "remove"])
@@ -329,7 +358,7 @@ async def test_unsupported_versions_are_rejected_before_use(
     proposal = await lw.skills.propose(ProposeSkillRequest(scope=SCOPE, artifact_id=active.id))
     await lw.skills.decide(
         DecideProposalRequest(
-            scope=SCOPE, proposal_id=proposal.id, approve=True, reviewer="sre", reason="ok"
+            scope=SCOPE, proposal_id=proposal.id, approve=True, principal="sre", reason="ok"
         )
     )
     with pytest.raises(OptionalDependencyError, match=f"AGSkillManager {installed} is not"):

@@ -14,6 +14,7 @@ from learnweave.consumption import (
     ConsumerPolicy,
     ExclusionReason,
     ReconcileIndexRequest,
+    ReconciliationStatus,
     RetrieveKnowledgeRequest,
 )
 from learnweave.consumption.service import IndexEntry, IndexState
@@ -180,11 +181,12 @@ async def test_withdrawn_knowledge_left_in_the_index_is_never_resurrected(
                 scope=SCOPE, artifact_id=active.id, action=action, actor="sre", reason="unsafe"
             )
         )
-
-    first = await retrieve(lw)
+        # The removal retry also fails, so the stale hit must be excluded, not served.
+        first = await retrieve(lw)
     assert first.items == ()
     assert reasons(first) == {active.id: ExclusionReason.NOT_ACTIVE}
 
+    # Once the engine recovers, the next retrieval retries reconciliation automatically.
     second = await retrieve(lw)
     assert second.items == ()
     assert second.excluded == ()
@@ -208,10 +210,11 @@ async def test_superseded_knowledge_in_the_index_is_excluded(
                 reason="canary first",
             )
         )
+        found = await retrieve(lw)
 
-    found = await retrieve(lw)
     assert reasons(found) == {old.id: ExclusionReason.NOT_ACTIVE}
     assert "superseded" in found.excluded[0].detail
+    assert (await retrieve(lw)).excluded == ()
 
 
 async def test_expired_knowledge_is_temporally_invalid(lw: LearnWeave, clock: Clock) -> None:
@@ -292,6 +295,123 @@ async def test_first_retrieval_warns_when_synchronization_fails(
 
     assert found.items == ()
     assert "1 artifacts could not be synchronized with the index" in found.warnings
+
+
+async def test_retrieval_after_failed_reconciliation_retries_automatically(
+    make: Factory, engine: RetrievalEngine, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lw = await make(FAST, retrieval_engine=engine)
+    with monkeypatch.context() as patch:
+        break_engine(patch, engine, "ingest")
+        active = await propose_active(lw, clock)
+        assert (await retrieve(lw)).items == ()
+        # Repeated failure keeps the scope unreconciled rather than giving up.
+        again = await retrieve(lw)
+        assert "1 artifacts could not be synchronized with the index" in again.warnings
+
+    recovered = await retrieve(lw)
+    assert [item.artifact.id for item in recovered.items] == [active.id]
+    assert not any("could not be synchronized" in warning for warning in recovered.warnings)
+    entry = await lw._store.get(IndexEntry, SCOPE, active.id)
+    assert entry is not None
+    assert entry.state is IndexState.SYNCED
+
+
+async def test_partial_reconciliation_retries_only_what_failed(
+    make: Factory, engine: RetrievalEngine, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lw = await make(FAST, retrieval_engine=engine)
+    ingested: list[int] = []
+    ingest = engine.ingest
+
+    async def counting(request: Any) -> Any:
+        ingested.append(len(request.documents))
+        return await ingest(request)
+
+    monkeypatch.setattr(engine, "ingest", counting)
+    await lw._store.commit(
+        [
+            Store.put(
+                IndexEntry(
+                    id="kn_gone",
+                    scope=SCOPE,
+                    artifact_id="kn_gone",
+                    indexed_version=1,
+                    desired_version=1,
+                    state=IndexState.SYNCED,
+                    generation=lw._index.generation,
+                    updated_at=clock(),
+                ),
+                expected_revision=0,
+            )
+        ]
+    )
+    with monkeypatch.context() as patch:
+        break_engine(patch, engine, "ingest")
+        active = await propose_active(lw, clock)
+    with monkeypatch.context() as patch:
+        break_engine(patch, engine, "delete")
+        report = await lw.knowledge.reconcile_index(ReconcileIndexRequest(scope=SCOPE))
+        assert report.status is ReconciliationStatus.PARTIAL
+        assert report.indexed == (active.id,)
+        assert report.failed == ("kn_gone",)
+        assert report.generation == lw._index.generation
+        failed = await lw.knowledge.reconcile_index(ReconcileIndexRequest(scope=SCOPE))
+        assert failed.status is ReconciliationStatus.FAILED
+        assert failed.indexed == ()
+
+    done = await lw.knowledge.reconcile_index(ReconcileIndexRequest(scope=SCOPE))
+    assert done.status is ReconciliationStatus.RECONCILED
+    assert done.removed == ("kn_gone",)
+    assert done.indexed == ()
+    # The active artifact was ingested once and never re-ingested by the retries.
+    assert ingested == [1]
+    assert [item.artifact.id for item in (await retrieve(lw)).items] == [active.id]
+
+
+async def test_changed_index_generation_triggers_reconciliation(
+    lw: LearnWeave, clock: Clock
+) -> None:
+    active = await propose_active(lw, clock)
+    await retrieve(lw)
+    lw._index.generation = "idx_replaced"
+
+    found = await retrieve(lw)
+
+    assert [item.artifact.id for item in found.items] == [active.id]
+    entry = await lw._store.get(IndexEntry, SCOPE, active.id)
+    assert entry is not None
+    assert entry.generation == "idx_replaced"
+
+
+async def test_failed_synchronization_is_retried_after_restart(
+    make: Factory, engine: RetrievalEngine, clock: Clock, tmp_path: Any
+) -> None:
+    config = LearnWeaveConfig(
+        storage=StorageConfig(path=tmp_path / "learnweave.db"),
+        limits=OperationLimits(retry=RetryPolicy(max_attempts=1)),
+    )
+    first = await make(config, retrieval_engine=engine)
+    with pytest.MonkeyPatch.context() as patch:
+        break_engine(patch, engine, "ingest")
+        active = await propose_active(first, clock)
+        revoked = await propose_active(first, clock, "Restart workers after cache warming")
+        await first.governance.change(
+            ChangeLifecycleRequest(
+                scope=SCOPE,
+                artifact_id=revoked.id,
+                action=LifecycleAction.REVOKE,
+                actor="sre",
+                reason="wrong",
+            )
+        )
+    await first.close()
+
+    second = await make(config, retrieval_engine=engine)
+    found = await retrieve(second, query="cache warming workers payments deployment")
+    # The failed entry is retried; the revoked artifact is never reintroduced.
+    assert [item.artifact.id for item in found.items] == [active.id]
+    assert found.excluded == ()
 
 
 async def test_failed_removal_of_never_indexed_knowledge_is_retried(

@@ -74,6 +74,7 @@ def step_run(step: str, index: int) -> ExperienceInput:
         outcome=OutcomeInput(
             status=OutcomeStatus.SUCCESS,
             evaluator="mes",
+            provenance=Provenance(source_id="mes", source_kind=SourceKind.EXTERNAL_SYSTEM),
             metrics=(Metric(name="duration_minutes", value=minutes, unit="min"),),
         ),
     )
@@ -119,7 +120,7 @@ async def main() -> None:
                 artifact_id=pending.id,
                 expected_version=pending.version,
                 decision=ReviewDecision.APPROVE,
-                reviewer="process-engineer",
+                principal="process-engineer",
                 reason="confirmed on the shop floor",
             )
         )

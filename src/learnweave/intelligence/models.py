@@ -16,6 +16,7 @@ from learnweave.core.models import (
     Text,
     Volatility,
 )
+from learnweave.evidence.models import TrendStatistic
 from learnweave.knowledge.types import KnowledgeType
 from learnweave.repositories.base import IndexValues, Record, index_of
 
@@ -63,13 +64,20 @@ class SupportStatistics(FrozenModel):
     Attributes:
         sample_size: Experiences in the analysed population.
         matches: Experiences consistent with the pattern.
-        rate: ``matches / sample_size``.
+        rate: ``matches / sample_size``; for a trend, every fitted measurement
+            matches, and the fit itself is described by ``trend``.
         baseline_rate: Rate in the comparison population, where one exists.
         baseline_size: Experiences in the comparison population; ``0`` when there is none.
         lift: ``rate / baseline_rate``, where defined.
         independent_sources: Distinct provenance sources among matches.
         sources: Those provenance sources, at most MAX_REFERENCES.
-        model_assisted_share: Share of matches whose outcome was model-assisted.
+        model_assisted_share: Share of matches whose outcome was evaluated with model assistance.
+        model_derived_share: Share of matches whose experience or outcome was
+            produced or extracted by a model, whatever its evaluation method.
+        verified_share: Share of matches independently verified: no model
+            involvement, and a human evaluated the outcome, a system other than
+            the producer measured it directly, or a direct observation was verified.
+        trend: Least-squares fit, for trend patterns only.
     """
 
     sample_size: Annotated[int, Field(ge=1)]
@@ -81,6 +89,9 @@ class SupportStatistics(FrozenModel):
     independent_sources: Annotated[int, Field(ge=0)]
     sources: tuple[str, ...] = ()
     model_assisted_share: Fraction = 0.0
+    model_derived_share: Fraction = 0.0
+    verified_share: Fraction = 0.0
+    trend: TrendStatistic | None = None
 
 
 class StabilityAssessment(FrozenModel):

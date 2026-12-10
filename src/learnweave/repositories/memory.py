@@ -80,6 +80,42 @@ class InMemoryRepository(Repository):
         return matches if limit is None else matches[:limit]
 
     @override
+    async def find_any(
+        self, kind: str, scope: str, *, field: str, values: Sequence[str]
+    ) -> list[StoredRecord]:
+        self._require_open()
+        wanted = set(values)
+        matches = [
+            record
+            for key, record in self._records.items()
+            if key[0] == kind and key[1] == scope and wanted & set(self._index[key].get(field, ()))
+        ]
+        matches.sort(key=lambda record: record.id)
+        return matches
+
+    @override
+    async def page(
+        self,
+        kind: str,
+        scope: str,
+        *,
+        field: str,
+        limit: int,
+        lower: str | None = None,
+        below: tuple[str, str] | None = None,
+    ) -> list[StoredRecord]:
+        self._require_open()
+        entries = [
+            ((value, key[2]), record)
+            for key, record in self._records.items()
+            if key[0] == kind and key[1] == scope
+            for value in self._index[key].get(field, ())
+            if (lower is None or value >= lower) and (below is None or (value, key[2]) < below)
+        ]
+        entries.sort(key=lambda entry: entry[0], reverse=True)
+        return [record for _, record in entries[:limit]]
+
+    @override
     async def scopes(self, kind: str) -> list[str]:
         self._require_open()
         return sorted({key[1] for key in self._records if key[0] == kind})

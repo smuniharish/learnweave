@@ -115,6 +115,8 @@ class Repository(ABC):
 
     * every batch passed to `commit` is atomic: either all operations take
       effect or none does, including when the caller is cancelled;
+    * operations of a batch apply in order, so a put may expect the revision
+      an earlier put of the same batch produced;
     * a put whose expected revision differs from the stored one, or an insert
       that reuses an id for different data, raises `ConflictError`;
     * inserting identical data again is a no-op, so retries are safe;
@@ -168,6 +170,34 @@ class Repository(ABC):
         """Return records of ``kind`` in ``scope``, optionally with an index value.
 
         Results are ordered by identifier.
+        """
+
+    @abstractmethod
+    async def find_any(
+        self, kind: str, scope: str, *, field: str, values: Sequence[str]
+    ) -> list[StoredRecord]:
+        """Return records of ``kind`` having any of ``values`` for index ``field``.
+
+        Each record appears once; results are ordered by identifier.
+        """
+
+    @abstractmethod
+    async def page(
+        self,
+        kind: str,
+        scope: str,
+        *,
+        field: str,
+        limit: int,
+        lower: str | None = None,
+        below: tuple[str, str] | None = None,
+    ) -> list[StoredRecord]:
+        """Return at most ``limit`` records ordered by (``field`` value, id), descending.
+
+        Only records with a value for ``field`` are returned: values at least
+        ``lower``, and (value, id) pairs strictly below the ``below`` cursor.
+        Passing the last record's pair as ``below`` reads the next page, so a
+        caller can walk a large scope without materializing it.
         """
 
     @abstractmethod
@@ -252,6 +282,33 @@ class Store:
         self.require_open()
         stored = await self.repository.find(
             model.KIND, scope.key, field=field, value=value, limit=limit
+        )
+        return [model.model_validate(item.data) for item in stored]
+
+    async def find_any[R: Record](
+        self, model: type[R], scope: Scope, *, field: str, values: Sequence[str]
+    ) -> list[R]:
+        """Return records of ``model`` having any of ``values`` for index ``field``."""
+        self.require_open()
+        if not values:
+            return []
+        stored = await self.repository.find_any(model.KIND, scope.key, field=field, values=values)
+        return [model.model_validate(item.data) for item in stored]
+
+    async def page[R: Record](
+        self,
+        model: type[R],
+        scope: Scope,
+        *,
+        field: str,
+        limit: int,
+        lower: str | None = None,
+        below: tuple[str, str] | None = None,
+    ) -> list[R]:
+        """Return one page of records, newest ``field`` value first; see `Repository.page`."""
+        self.require_open()
+        stored = await self.repository.page(
+            model.KIND, scope.key, field=field, limit=limit, lower=lower, below=below
         )
         return [model.model_validate(item.data) for item in stored]
 

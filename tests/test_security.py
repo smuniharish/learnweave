@@ -23,7 +23,9 @@ from learnweave.core import (
     Action,
     AllowAllPolicy,
     DenyAllPolicy,
+    Identity,
     ScopedAccessPolicy,
+    SourceKind,
 )
 from learnweave.experiences import (
     CorrectExperienceRequest,
@@ -57,6 +59,10 @@ class Switchable(AccessPolicy):
     @override
     async def allows(self, check: AccessCheck) -> bool:
         return await self.inner.allows(check)
+
+    @override
+    async def identify(self, principal: str | None) -> Identity | None:
+        return await self.inner.identify(principal)
 
 
 class Broken(AccessPolicy):
@@ -99,6 +105,45 @@ async def test_scoped_policy_grants_only_what_is_listed() -> None:
     assert not await policy.allows(check(None))
     assert not await policy.allows(check("carol"))
     assert not await DenyAllPolicy().allows(check("alice"))
+
+
+async def test_policies_identify_only_principals_they_know() -> None:
+    assert await Broken().identify("alice") is None
+    policy = ScopedAccessPolicy(
+        [
+            AccessGrant(
+                principal="alice",
+                tenant_id="acme",
+                actions=EVERYTHING,
+                principal_kind=SourceKind.HUMAN,
+            ),
+            AccessGrant(
+                principal="alice",
+                tenant_id="globex",
+                actions=frozenset({Action.READ}),
+                principal_kind=SourceKind.HUMAN,
+            ),
+            AccessGrant(principal="bob", tenant_id="acme", actions=EVERYTHING),
+            AccessGrant(
+                principal="eve",
+                tenant_id="acme",
+                actions=EVERYTHING,
+                principal_kind=SourceKind.HUMAN,
+            ),
+            AccessGrant(
+                principal="eve",
+                tenant_id="globex",
+                actions=EVERYTHING,
+                principal_kind=SourceKind.AGENT,
+            ),
+        ]
+    )
+    assert await policy.identify("alice") == Identity(principal="alice", kind=SourceKind.HUMAN)
+    # Unknown kinds, unknown principals and conflicting declarations identify nobody.
+    assert await policy.identify("bob") is None
+    assert await policy.identify("carol") is None
+    assert await policy.identify("eve") is None
+    assert await policy.identify(None) is None
 
 
 @pytest.mark.parametrize(

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+import asyncio
+from datetime import timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -17,6 +18,7 @@ from learnweave.experiences import (
     CorrectExperienceRequest,
     DeleteExperiencesRequest,
     EvaluationMethod,
+    Experience,
     ExperienceInput,
     ExperienceType,
     GetExperienceRequest,
@@ -37,19 +39,23 @@ from learnweave.experiences import (
     VerificationStatus,
     VerifyObservationRequest,
 )
-from learnweave.repositories import InMemoryRepository
+from learnweave.repositories import InMemoryRepository, SQLiteRepository
 from learnweave.repositories.base import Store
 from tests.support import (
     GOOD_STEPS,
     OTHER_SCOPE,
     SCOPE,
     START,
+    RacingRepository,
     pending_procedure,
     provenance,
     recovery,
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable
+    from pathlib import Path
+
     from learnweave import LearnWeave
     from learnweave.experiences import ExperienceView
     from tests.conftest import Factory
@@ -347,6 +353,117 @@ async def test_correcting_a_missing_experience_fails(lw: LearnWeave) -> None:
         )
 
 
+@pytest.mark.parametrize(
+    ("item", "problem"),
+    [
+        (
+            {
+                "observations": (
+                    ObservationInput(
+                        category=ObservationCategory.ERROR,
+                        description="the request timed out",
+                        verification=VerificationStatus.VERIFIED,
+                    ),
+                )
+            },
+            "agent_generated observations cannot start verified",
+        ),
+        (
+            {
+                "outcome": OutcomeInput(
+                    status=OutcomeStatus.SUCCESS, evaluator="x", method=EvaluationMethod.HUMAN
+                )
+            },
+            "a human evaluation cannot have agent_generated provenance",
+        ),
+    ],
+    ids=["verified-observation", "human-evaluation"],
+)
+def test_inherited_provenance_is_checked_like_explicit_provenance(
+    item: dict[str, Any], problem: str
+) -> None:
+    with pytest.raises(ValidationError, match=problem):
+        plain(**item)
+
+
+@pytest.fixture
+async def contested(make: Factory) -> tuple[LearnWeave, RacingRepository]:
+    repository = RacingRepository()
+    return await make(repository=repository), repository
+
+
+@pytest.mark.parametrize("same", [True, False], ids=["identical", "different"])
+async def test_a_correction_racing_another_keeps_one_branch(
+    contested: tuple[LearnWeave, RacingRepository], clock: Clock, same: bool
+) -> None:
+    lw, repository = contested
+    original_id = await ingest_one(lw, recovery(1))
+    request = CorrectExperienceRequest(
+        scope=SCOPE,
+        experience_id=original_id,
+        replacement=recovery(1).evolve(steps=("retry",)),
+        reason="wrong wait",
+    )
+    won: list[ExperienceView] = []
+
+    async def competitor() -> None:
+        clock.advance(minutes=1)
+        reason = request.reason if same else "a different fix"
+        won.append(await lw.experiences.correct(request.evolve(reason=reason)))
+
+    repository.race = (Experience.KIND, competitor)
+    if same:
+        assert await lw.experiences.correct(request) == won[0]
+    else:
+        with pytest.raises(InvalidRequestError, match="already corrected"):
+            await lw.experiences.correct(request)
+    original = await view(lw, original_id)
+    assert original.corrected_by == won[0].experience.id
+
+
+@pytest.mark.parametrize("same", [True, False], ids=["identical", "different"])
+async def test_a_verification_racing_another_keeps_one_decision(
+    contested: tuple[LearnWeave, RacingRepository], clock: Clock, same: bool
+) -> None:
+    lw, repository = contested
+    experience_id = await ingest_one(lw, plain())
+    inferred = await lw.experiences.record_observation(
+        RecordObservationRequest(
+            scope=SCOPE,
+            experience_id=experience_id,
+            observation=ObservationInput(
+                category=ObservationCategory.INFERENCE,
+                basis=ObservationBasis.INFERRED,
+                description="the cache was cold",
+            ),
+        )
+    )
+    request = VerifyObservationRequest(
+        scope=SCOPE,
+        observation_id=inferred.id,
+        verification=VerificationStatus.VERIFIED,
+        verifier=HUMAN,
+        principal="reviewer",
+        reason="confirmed in cache metrics",
+    )
+    won: list[Observation] = []
+
+    async def competitor() -> None:
+        clock.advance(minutes=1)
+        decision = request if same else request.evolve(verification=VerificationStatus.DISPUTED)
+        won.append(await lw.experiences.verify_observation(decision))
+
+    repository.race = (Observation.KIND, competitor)
+    if same:
+        assert await lw.experiences.verify_observation(request) == won[0]
+        # Repeating the decision later returns it too.
+        assert await lw.experiences.verify_observation(request) == won[0]
+    else:
+        with pytest.raises(InvalidRequestError, match="already superseded"):
+            await lw.experiences.verify_observation(request)
+    assert [o.id for o in (await view(lw, experience_id)).observations] == [won[0].id]
+
+
 # --- observations -------------------------------------------------------------------------
 
 
@@ -376,6 +493,7 @@ async def test_observations_are_verified_by_supersession(
             observation_id=inferred.id,
             verification=VerificationStatus.VERIFIED,
             verifier=HUMAN,
+            principal="reviewer",
             reason="confirmed in cache metrics",
         )
     )
@@ -386,7 +504,11 @@ async def test_observations_are_verified_by_supersession(
     assert await store.get(Observation, SCOPE, inferred.id) == inferred
     (audit,) = await audits(store, inferred.id)
     assert (audit.action, audit.actor) == ("observation.verified", "reviewer")
-    assert audit.details == {"replacement_id": verified.id, "verifier_kind": "human"}
+    assert audit.details == {
+        "replacement_id": verified.id,
+        "verifier": "reviewer",
+        "verifier_kind": "human",
+    }
 
     with pytest.raises(InvalidRequestError, match="already superseded"):
         await lw.experiences.verify_observation(
@@ -395,6 +517,7 @@ async def test_observations_are_verified_by_supersession(
                 observation_id=inferred.id,
                 verification=VerificationStatus.DISPUTED,
                 verifier=HUMAN,
+                principal="reviewer",
                 reason="second thoughts",
             )
         )
@@ -404,6 +527,7 @@ async def test_observations_are_verified_by_supersession(
             observation_id=verified.id,
             verification=VerificationStatus.DISPUTED,
             verifier=HUMAN,
+            principal="reviewer",
             reason="metrics were wrong",
         )
     )
@@ -432,6 +556,7 @@ async def test_inferred_observation_rejection_keeps_basis(lw: LearnWeave) -> Non
             observation_id=f"{experience_id}:obs:0",
             verification=VerificationStatus.REJECTED,
             verifier=HUMAN,
+            principal="reviewer",
             reason="not true",
         )
     )
@@ -454,6 +579,7 @@ async def test_observations_require_existing_records(lw: LearnWeave) -> None:
                 observation_id="obs_missing",
                 verification=VerificationStatus.VERIFIED,
                 verifier=HUMAN,
+                principal="reviewer",
                 reason="checked",
             )
         )
@@ -531,6 +657,28 @@ async def test_outcomes_have_one_canonical_version(
         )
 
 
+async def test_an_outcome_racing_another_keeps_the_first(
+    contested: tuple[LearnWeave, RacingRepository],
+) -> None:
+    lw, repository = contested
+    experience_id = await ingest_one(lw, plain())
+    request = RecordOutcomeRequest(
+        scope=SCOPE,
+        experience_id=experience_id,
+        outcome=OutcomeInput(status=OutcomeStatus.SUCCESS, evaluator="ci"),
+    )
+    won: list[Outcome] = []
+
+    async def competitor() -> None:
+        failure = OutcomeInput(status=OutcomeStatus.FAILURE, evaluator="qa-team")
+        won.append(await lw.experiences.record_outcome(request.evolve(outcome=failure)))
+
+    repository.race = (Outcome.KIND, competitor)
+    with pytest.raises(InvalidRequestError, match="concurrent request already recorded"):
+        await lw.experiences.record_outcome(request)
+    assert (await view(lw, experience_id)).outcome == won[0]
+
+
 async def test_outcome_requires_existing_experience(lw: LearnWeave) -> None:
     with pytest.raises(NotFoundError):
         await lw.experiences.record_outcome(
@@ -596,6 +744,93 @@ async def test_load_returns_oldest_first_within_window_and_run_limit(make: Facto
     assert [v.experience.id for v in window] == [ids[1]]
     assert all(v.outcome is not None for v in views)
     assert await lw.experiences._experiences.load(OTHER_SCOPE) == []
+
+
+class CountingRepository(InMemoryRepository):
+    """Counts the records each read returns, per kind."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.read: dict[str, int] = {}
+
+    def _count(self, kind: str, found: list[Any]) -> list[Any]:
+        self.read[kind] = self.read.get(kind, 0) + len(found)
+        return found
+
+    async def find(self, kind: str, *args: Any, **kwargs: Any) -> Any:
+        return self._count(kind, await super().find(kind, *args, **kwargs))
+
+    async def find_any(self, kind: str, *args: Any, **kwargs: Any) -> Any:
+        return self._count(kind, await super().find_any(kind, *args, **kwargs))
+
+    async def page(self, kind: str, *args: Any, **kwargs: Any) -> Any:
+        return self._count(kind, await super().page(kind, *args, **kwargs))
+
+
+async def load_ids(lw: LearnWeave, **options: Any) -> list[str]:
+    return [view.experience.id for view in await lw.experiences._experiences.load(SCOPE, **options)]
+
+
+async def test_load_reads_only_the_newest_records_of_a_long_history(make: Factory) -> None:
+    repository = CountingRepository()
+    lw = await make(
+        LearnWeaveConfig(limits=OperationLimits(max_records_per_run=3)), repository=repository
+    )
+    result = await lw.experiences.ingest(
+        IngestExperiencesRequest(scope=SCOPE, experiences=tuple(recovery(i) for i in range(60)))
+    )
+    ids = [item.experience_id for item in result.items]
+    repository.read.clear()
+    assert await load_ids(lw) == ids[-3:]
+    # One page of experiences and only their outcomes: nothing else of the history is read.
+    assert repository.read == {"experience": 3, "observation": 0, "outcome": 3}
+
+
+async def test_load_skips_corrected_experiences_across_pages(make: Factory) -> None:
+    lw = await make(LearnWeaveConfig(limits=OperationLimits(max_records_per_run=2)))
+    result = await lw.experiences.ingest(
+        IngestExperiencesRequest(scope=SCOPE, experiences=tuple(recovery(i) for i in range(4)))
+    )
+    ids = [item.experience_id for item in result.items]
+    corrections = []
+    for index in (2, 3):
+        corrected = await lw.experiences.correct(
+            CorrectExperienceRequest(
+                scope=SCOPE,
+                experience_id=ids[index],
+                replacement=recovery(index).evolve(steps=("wait for 5 seconds", "retry")),
+                reason="wrong wait",
+            )
+        )
+        corrections.append(corrected.experience.id)
+    assert await load_ids(lw) == corrections
+    assert await load_ids(lw, include_corrected=True) == sorted([ids[3], corrections[1]])
+
+
+async def test_load_orders_by_instant_then_id_whatever_the_time_zone(make: Factory) -> None:
+    lw = await make()
+    india, pacific = timezone(timedelta(hours=5, minutes=30)), timezone(timedelta(hours=-8))
+    moments = [
+        (START + timedelta(hours=1)).astimezone(india),
+        (START + timedelta(minutes=30)).astimezone(pacific),
+        START + timedelta(minutes=30, microseconds=1),
+        START + timedelta(hours=2),
+        START + timedelta(hours=2),
+    ]
+    result = await lw.experiences.ingest(
+        IngestExperiencesRequest(
+            scope=SCOPE,
+            experiences=tuple(recovery(i, at=moment) for i, moment in enumerate(moments)),
+        )
+    )
+    ids = [item.experience_id for item in result.items]
+    assert await load_ids(lw) == [ids[1], ids[2], ids[0], *sorted(ids[3:])]
+    assert await load_ids(lw, since=START + timedelta(minutes=30, microseconds=1)) == [
+        ids[2],
+        ids[0],
+        *sorted(ids[3:]),
+    ]
+    assert await load_ids(lw, until=START + timedelta(hours=1)) == [ids[1], ids[2]]
 
 
 # --- interpretation -----------------------------------------------------------------------
@@ -700,3 +935,112 @@ async def test_delete_flags_derived_knowledge(stored: tuple[LearnWeave, Store]) 
     assert artifact.id in impact.affected_artifacts
     actors = {audit.actor for target in targets for audit in await audits(store, target)}
     assert actors == {"dpo"}
+
+
+@pytest.fixture(params=["memory", "sqlite"])
+async def racing(request: pytest.FixtureRequest, make: Factory, tmp_path: Path) -> LearnWeave:
+    if request.param == "memory":
+        return await make()
+    return await make(repository=SQLiteRepository(tmp_path / "race.db"))
+
+
+async def race(*calls: Awaitable[Any]) -> tuple[list[Any], list[BaseException]]:
+    results = await asyncio.gather(*calls, return_exceptions=True)
+    won = [r for r in results if not isinstance(r, BaseException)]
+    lost = [r for r in results if isinstance(r, BaseException)]
+    return won, lost
+
+
+async def test_concurrent_corrections_create_exactly_one_successor(racing: LearnWeave) -> None:
+    original_id = await ingest_one(racing, recovery(1))
+
+    def correct(reason: str) -> Awaitable[Any]:
+        return racing.experiences.correct(
+            CorrectExperienceRequest(
+                scope=SCOPE,
+                experience_id=original_id,
+                replacement=recovery(1, steps=("wait for 5 seconds", "retry")),
+                reason=reason,
+            )
+        )
+
+    won, lost = await race(*(correct(f"reason {i}") for i in range(6)))
+    assert len(won) == 1
+    assert all(isinstance(error, InvalidRequestError) for error in lost)
+    stored = await racing._store.find(Experience, SCOPE)
+    assert [e.id for e in stored if e.corrects == original_id] == [won[0].experience.id]
+
+    same, none = await race(*(correct(won[0].experience.correction_reason) for _ in range(4)))
+    assert none == []
+    assert {view.experience.id for view in same} == {won[0].experience.id}
+
+
+async def test_concurrent_verifications_create_exactly_one_successor(racing: LearnWeave) -> None:
+    experience_id = await ingest_one(racing, recovery(1))
+    observation = await racing.experiences.record_observation(
+        RecordObservationRequest(
+            scope=SCOPE,
+            experience_id=experience_id,
+            observation=ObservationInput(
+                category=ObservationCategory.FACTUAL,
+                basis=ObservationBasis.INFERRED,
+                description="the cache was cold",
+            ),
+        )
+    )
+    sensor = provenance("probe-1", SourceKind.SENSOR)
+
+    won, lost = await race(
+        *(
+            racing.experiences.verify_observation(
+                VerifyObservationRequest(
+                    scope=SCOPE,
+                    observation_id=observation.id,
+                    verification=status,
+                    verifier=sensor,
+                    reason=f"probe reading {i}",
+                )
+            )
+            for i, status in enumerate(
+                [VerificationStatus.VERIFIED, VerificationStatus.DISPUTED] * 3
+            )
+        )
+    )
+
+    assert len(won) == 1
+    assert all(isinstance(error, InvalidRequestError) for error in lost)
+    successors = [
+        o
+        for o in await racing._store.find(
+            Observation, SCOPE, field="experience", value=experience_id
+        )
+        if o.supersedes == observation.id
+    ]
+    assert [o.id for o in successors] == [won[0].id]
+
+
+async def test_concurrent_outcome_corrections_create_exactly_one_successor(
+    racing: LearnWeave,
+) -> None:
+    experience_id = await ingest_one(racing, recovery(1))
+    (canonical,) = await racing._store.find(Outcome, SCOPE, field="experience", value=experience_id)
+
+    won, lost = await race(
+        *(
+            racing.experiences.record_outcome(
+                RecordOutcomeRequest(
+                    scope=SCOPE,
+                    experience_id=experience_id,
+                    outcome=OutcomeInput(status=status, evaluator=f"monitor-{i}"),
+                    supersedes=canonical.id,
+                    reason="re-evaluated",
+                )
+            )
+            for i, status in enumerate([OutcomeStatus.FAILURE, OutcomeStatus.PARTIAL] * 3)
+        )
+    )
+
+    assert len(won) == 1
+    assert all(isinstance(error, InvalidRequestError) for error in lost)
+    outcomes = await racing._store.find(Outcome, SCOPE, field="experience", value=experience_id)
+    assert sorted(o.id for o in outcomes) == sorted([canonical.id, won[0].id])

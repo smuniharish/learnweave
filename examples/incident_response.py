@@ -80,6 +80,9 @@ def incident(index: int, steps: tuple[str, ...], *, contained: bool) -> Experien
         outcome=OutcomeInput(
             status=OutcomeStatus.SUCCESS if contained else OutcomeStatus.FAILURE,
             evaluator="siem-follow-up",
+            provenance=Provenance(
+                source_id="siem-follow-up", source_kind=SourceKind.EXTERNAL_SYSTEM
+            ),
             summary="no further sign-ins from the attacker within 72 hours"
             if contained
             else "attacker sign-ins continued after containment",
@@ -162,7 +165,7 @@ async def main() -> None:
                 artifact_id=pending.id,
                 expected_version=pending.version,
                 decision=ReviewDecision.APPROVE,
-                reviewer="soc-lead",
+                principal="soc-lead",
                 reason="adopted as the phishing containment playbook",
             )
         )

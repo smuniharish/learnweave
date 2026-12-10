@@ -10,7 +10,7 @@ from pydantic import ValidationError
 
 from learnweave.core.runtime import EventSink
 from learnweave.errors import InvalidRequestError, StorageError
-from learnweave.evidence import AssessEvidenceRequest
+from learnweave.evidence import AssessEvidenceRequest, ExcludedEvidence, ExclusionReason
 from learnweave.experiences import (
     CorrectExperienceRequest,
     DeletedExperience,
@@ -227,7 +227,9 @@ async def test_linked_knowledge_is_withdrawn_and_stale_evidence_stops_counting(
     )[-1:]
     assert (record.trigger, record.actor) == (ReassessmentTrigger.POLICY, "learnweave-retention")
     report = await lw.evidence.assess(AssessEvidenceRequest(scope=SCOPE, subject_id=pattern_id))
-    assert analysis in report.withdrawn
+    assert ExcludedEvidence(evidence_id=analysis, reason=ExclusionReason.WITHDRAWN) in (
+        report.excluded
+    )
     assert analysis not in {evidence.id for evidence in report.evidence}
     assert report.evidence
 

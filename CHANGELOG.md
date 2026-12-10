@@ -99,6 +99,22 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `node scripts/render-diagrams.mjs` re-renders only diagrams whose source,
   theme, renderer version or image changed; `--force` re-renders all of them.
 
+- `Provenance.origin` (`ProvenanceOrigin`): one rule classifies every record
+  as human-authored, system-observed, agent-generated, model-generated,
+  model-extracted, derived or hybrid, whatever its declared source kind.
+- `AccessPolicy.identify` and `Identity`: human decisions are recorded under
+  the identity the access policy establishes, never a name from the request.
+- A durable deletion-event outbox: `DeletionEvent`, `DeliveryState`,
+  `experiences.deletion_events` and `experiences.deliver_deletion_events`
+  (`DeletionEventsRequest`, `DeliverDeletionEventsRequest`, `DeliveryReport`).
+- `ReconciliationStatus` reports whether a RetrievalLoom reconciliation was
+  complete, partial or failed.
+- `TrendStatistic` and `TrendDirection`: trend patterns report slope, standard
+  error, confidence interval and fit instead of a success rate.
+- `EffectDirection`, `ExcludedEvidence` and `ExclusionReason`.
+- `Repository.find_any` and `Repository.page`, used to load experiences in
+  bounded pages.
+
 ### Changed
 
 - The last `GovernanceConfig` policy must select every artifact (no
@@ -126,8 +142,69 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Removed `TemporalService.deletion_impact`; deletion is handled entirely by
   `experiences.delete`.
 
+- **Breaking:** `ReviewKnowledgeRequest` and the other human decisions take the
+  authenticated `principal`; the free-text `reviewer` field is gone. Only a
+  principal the access policy identifies as `human` may approve, reject,
+  verify as a person or propose as a person, and the audit actor is that
+  principal. The base `AccessPolicy` identifies nobody.
+- **Breaking:** `EvidenceReport.withdrawn` is replaced by `excluded`, which
+  names every record left out of the assessment and why. Confidence and policy
+  decisions use exactly the evidence the report counts.
+- **Breaking:** custom repositories must implement `find_any` and `page`.
+  Records stored before this change lack the `occurred` index and are not
+  loaded by learning runs; the package was unreleased, so no migration is
+  provided.
+- A human-authorship requirement rejects any model-derived provenance (a
+  recorded model, model extraction or a model source), and model-derived
+  evidence never counts as independent.
+- Revising knowledge reassesses it when anything governance depends on changes
+  (risk, volatility, dependencies, validity, expiry or policy), not only its
+  claim or steps; active knowledge never keeps its status past a review its
+  new policy requires.
+- Pattern evidence is `verified` only when verification is established:
+  human-verified or independently observed outcomes, or verified direct
+  observations for experiences without an outcome. A low share of
+  model-assisted evaluations is no longer enough.
+- Lift and other one-sided comparisons use one-sided confidence bounds, and
+  effectiveness reports the direction of an effect.
+- Skills are removed or rejected when their source knowledge changes content,
+  status or eligibility, open proposals are withdrawn, and every promotion
+  retry re-validates its source. Knowledge that does not fit a complete skill
+  is ineligible; skill text is never truncated.
+- An orchestration idempotency key is bound to its request; reusing it for a
+  different request raises `ConflictError`. Keyed runs hold a lease, so
+  concurrent processes do not run the same key twice.
+- Examples state outcome provenance explicitly, or attach verified
+  observations, as the stricter verification rules require.
+
 ### Fixed
 
+- Records declaring a `human` source could carry model-generated or
+  model-extracted content, and a caller could record a decision under another
+  person's name.
+- Knowledge versions reused the artifact timestamp as their recording time, so
+  `as_of` queries could return a version that did not yet exist. Every version
+  now records when it entered the ledger.
+- Knowledge synthesis and human proposals interrupted between writes could
+  stay half-processed; retries now resume from the last completed transition
+  without duplicate versions or audit events.
+- Supersession wrote the two artifacts separately; it is now one atomic,
+  revision-checked commit that rejects cycles, cross-scope and already
+  superseded replacements.
+- `experience.deleted` events were lost when the event sink failed; they are
+  now persisted with the deletion and delivered at least once until
+  acknowledged.
+- A scope was marked reconciled with RetrievalLoom even when some entries
+  failed to synchronize, so later retrievals never retried them.
+- Trend detection stored R-squared as a success rate and derived binomial
+  confidence from it.
+- Evidence deduplication could keep a weaker or less severe duplicate, and
+  confidence counted duplicates the assessment had removed.
+- Two concurrent corrections of one experience could create two branches.
+- A withdrawal racing a skill registration could orphan the skill in
+  AGSkillManager.
+- Learning runs read every experience, observation and outcome of a scope into
+  memory before applying `max_records_per_run`.
 - Deleting experiences now recomputes derived patterns from the surviving
   experiences, or retires them, in the same transaction. Retired patterns can no
   longer be synthesized, and evidence from deleted experiences no longer counts

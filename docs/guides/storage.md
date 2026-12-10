@@ -139,9 +139,13 @@ A deletion keeps only what is needed to make it permanent and accountable:
   is stored only as a stable pseudonym (`pseudonym:` followed by a SHA-256
   prefix), and a request without a principal is attributed to `learnweave`.
 - **The audit trail** gets one `experience.deleted` audit event per
-  experience, with the same reason code and actor and no content, and event
-  sinks receive one `experience.deleted` event carrying only the reason code.
-  Log messages contain identifiers and counts only.
+  experience, with the same reason code and actor and no content. Log
+  messages contain identifiers and counts only.
+- **Deletion events.** With an event sink configured, each deletion stores a
+  `DeletionEvent` holding the experience identifier, time, reason code and
+  delivery state, and the sink receives an `experience.deleted` event carrying
+  only the reason code. Delivery is retried until acknowledged; see
+  [Events](access-and-events.md#events).
 - **The database file.** SQLite overwrites deleted rows (`secure_delete`) and
   truncates the write-ahead log after each deletion, so erased content does
   not linger in free pages or log frames. While another connection is reading,
@@ -166,8 +170,9 @@ repeating one that the backup already contains only reports `already_deleted`.
 
 ## Another database
 
-Implement `learnweave.repositories.Repository` (four methods: `get`, `find`,
-`commit` and `scopes`, plus optional `initialize` and `close`), declare its
+Implement `learnweave.repositories.Repository` (six methods: `get`, `find`,
+`find_any`, `page`, `commit` and `scopes`, plus optional `initialize` and
+`close`), declare its
 `durability`, and pass it as `Components(repository=...)`. The contract is
 small on purpose:
 
@@ -176,6 +181,13 @@ small on purpose:
 - `commit` must apply a batch atomically and enforce the insert and revision
   rules above.
 - `find` filters by kind, scope and one indexed field value.
+- `find_any` returns, ordered by identifier and once each, the records having
+  any of several values of one indexed field.
+- `page` returns at most `limit` records ordered by one indexed field value and
+  then identifier, both descending, starting strictly below a
+  `(value, identifier)` cursor and stopping at a lower bound. Learning runs
+  read experiences this way, newest first, so memory follows
+  `limits.max_records_per_run` rather than the size of the history.
 
 A PostgreSQL implementation needs one table and one index table, which is
 roughly what the SQLite repository does, and declares

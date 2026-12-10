@@ -61,11 +61,15 @@ def new_id(prefix: str) -> str:
     records written at the same recorded time, such as the audit events of
     one commit, in a deterministic order.
     """
+    return f"{prefix}_{monotonic_stamp():014x}{secrets.token_hex(9)}"
+
+
+def monotonic_stamp() -> int:
+    """Return a strictly increasing microsecond stamp for ordering within a process."""
     global _last_stamp
     with _stamp_lock:
         _last_stamp = max(time.time_ns() // 1_000, _last_stamp + 1)
-        stamp = _last_stamp
-    return f"{prefix}_{stamp:014x}{secrets.token_hex(9)}"
+        return _last_stamp
 
 
 def fingerprint(value: Any) -> str:
@@ -249,6 +253,40 @@ class ModelProvenance(FrozenModel):
     verified_by: Label | None = None
 
 
+class ProvenanceOrigin(StrEnum):
+    """Trust class of a record's provenance, derived from all of its fields.
+
+    The declared ``source_kind`` alone never decides the class: any model
+    involvement (``source_kind`` ``model``, ``model_extraction`` collection or
+    model step details) makes a record model-derived.
+    """
+
+    HUMAN_AUTHORED = "human_authored"
+    """Written or decided by a person, without model involvement."""
+    SYSTEM_OBSERVED = "system_observed"
+    """Captured directly by an application, tool, sensor or other system."""
+    AGENT_GENERATED = "agent_generated"
+    """Produced by an autonomous agent; not human-authored."""
+    DERIVED = "derived"
+    """Computed from other records, such as LearnWeave pattern analysis."""
+    MODEL_GENERATED = "model_generated"
+    """Produced by a model."""
+    MODEL_EXTRACTED = "model_extracted"
+    """Extracted from source material by a model on behalf of a system."""
+    HYBRID = "hybrid"
+    """Attributed to a person but produced or extracted with a model; treated as model-derived."""
+
+    @property
+    def model_derived(self) -> bool:
+        """Return whether a model produced or shaped the content."""
+        return self in _MODEL_DERIVED
+
+
+_MODEL_DERIVED = frozenset(
+    {ProvenanceOrigin.MODEL_GENERATED, ProvenanceOrigin.MODEL_EXTRACTED, ProvenanceOrigin.HYBRID}
+)
+
+
 class Provenance(FrozenModel):
     """Where a record came from and how it was obtained.
 
@@ -283,6 +321,33 @@ class Provenance(FrozenModel):
         if self.model is not None and self.model.validation is ModelValidation.REJECTED:
             raise ValueError("rejected model output cannot be the provenance of a record")
         return self
+
+    @property
+    def origin(self) -> ProvenanceOrigin:
+        """Return the trust class of this provenance; see `ProvenanceOrigin`."""
+        model_involved = (
+            self.model is not None
+            or self.source_kind is SourceKind.MODEL
+            or self.method is CollectionMethod.MODEL_EXTRACTION
+        )
+        if model_involved:
+            if self.source_kind is SourceKind.MODEL:
+                return ProvenanceOrigin.MODEL_GENERATED
+            if self.source_kind is SourceKind.HUMAN:
+                return ProvenanceOrigin.HYBRID
+            return ProvenanceOrigin.MODEL_EXTRACTED
+        if self.source_kind is SourceKind.AGENT:
+            return ProvenanceOrigin.AGENT_GENERATED
+        if self.method is CollectionMethod.DERIVATION or self.source_kind is SourceKind.LEARNWEAVE:
+            return ProvenanceOrigin.DERIVED
+        if self.source_kind is SourceKind.HUMAN:
+            return ProvenanceOrigin.HUMAN_AUTHORED
+        return ProvenanceOrigin.SYSTEM_OBSERVED
+
+    @property
+    def model_derived(self) -> bool:
+        """Return whether a model produced or shaped the content, whatever ``source_kind`` says."""
+        return self.origin.model_derived
 
 
 class ConditionOperator(StrEnum):

@@ -28,6 +28,8 @@ repository boundary with its in-memory and SQLite implementations. Import from
 
 ::: learnweave.core.runtime.EventSink
 
+::: learnweave.core.runtime.Identity
+
 ::: learnweave.core.runtime.LearnWeaveEvent
 
 ::: learnweave.core.models.ModelProvenance
@@ -35,6 +37,8 @@ repository boundary with its in-memory and SQLite implementations. Import from
 ::: learnweave.core.models.ModelValidation
 
 ::: learnweave.core.models.Provenance
+
+::: learnweave.core.models.ProvenanceOrigin
 
 ::: learnweave.core.models.RiskLevel
 

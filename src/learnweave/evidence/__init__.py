@@ -2,13 +2,18 @@
 
 from learnweave.evidence.models import (
     ClaimConfidence,
+    EffectDirection,
     Evidence,
     EvidenceAssessment,
     EvidenceGrade,
     EvidenceInput,
     EvidenceRelation,
     EvidenceType,
+    ExcludedEvidence,
+    ExclusionReason,
     Statistic,
+    TrendDirection,
+    TrendStatistic,
 )
 from learnweave.evidence.service import (
     AssessEvidenceRequest,
@@ -20,6 +25,7 @@ from learnweave.evidence.service import (
 __all__ = [
     "AssessEvidenceRequest",
     "ClaimConfidence",
+    "EffectDirection",
     "Evidence",
     "EvidenceAssessment",
     "EvidenceGrade",
@@ -27,7 +33,11 @@ __all__ = [
     "EvidenceRelation",
     "EvidenceReport",
     "EvidenceType",
+    "ExcludedEvidence",
+    "ExclusionReason",
     "RecordEvidenceRequest",
     "RecordEvidenceResult",
     "Statistic",
+    "TrendDirection",
+    "TrendStatistic",
 ]

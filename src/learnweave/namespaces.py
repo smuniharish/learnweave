@@ -36,6 +36,7 @@ if TYPE_CHECKING:
         RecordEvidenceResult,
     )
     from learnweave.experiences.models import (
+        DeletionEvent,
         ExperienceView,
         Observation,
         Outcome,
@@ -43,7 +44,10 @@ if TYPE_CHECKING:
     from learnweave.experiences.requests import (
         CorrectExperienceRequest,
         DeleteExperiencesRequest,
+        DeletionEventsRequest,
         DeletionImpact,
+        DeliverDeletionEventsRequest,
+        DeliveryReport,
         ExperienceInterpretation,
         GetExperienceRequest,
         IngestExperiencesRequest,
@@ -223,9 +227,27 @@ class ExperienceNamespace:
         """Delete experiences with their observations and outcomes.
 
         Knowledge derived from them is flagged for reassessment and an audit
-        event records the deletion without copying deleted content.
+        event records the deletion without copying deleted content. With an
+        event sink configured, a durable, content-free ``experience.deleted``
+        event is stored in the same transaction and delivered until the sink
+        acknowledges it.
         """
         return await self._experiences.delete(request)
+
+    async def deletion_events(self, request: DeletionEventsRequest) -> tuple[DeletionEvent, ...]:
+        """Return durable ``experience.deleted`` events, by default the pending ones."""
+        return await self._experiences.deletion_events(request)
+
+    async def deliver_deletion_events(
+        self, request: DeliverDeletionEventsRequest
+    ) -> DeliveryReport:
+        """Retry delivery of pending ``experience.deleted`` events, oldest first.
+
+        Call it periodically, for example after a restart or once the event
+        sink recovers; an event is marked delivered only after the sink
+        acknowledged it, so it may be delivered more than once.
+        """
+        return await self._experiences.deliver_deletion_events(request)
 
 
 class EvidenceNamespace:

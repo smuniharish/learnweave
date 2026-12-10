@@ -141,6 +141,67 @@ async def test_find_by_index_orders_and_limits(repository: Repository) -> None:
     assert [r.id for r in await repository.find("note", "t/n", limit=2)] == ["a", "b"]
 
 
+async def test_find_any_returns_each_matching_record_once_by_id(repository: Repository) -> None:
+    await repository.commit(
+        [
+            insert("c", "third", tag=("x",)),
+            insert("a", "first", tag=("x", "y")),
+            insert("b", "second", tag=("z",)),
+            insert("d", "other scope", scope="u/n", tag=("x",)),
+        ]
+    )
+    found = await repository.find_any("note", "t/n", field="tag", values=["y", "x", "missing"])
+    assert [record.id for record in found] == ["a", "c"]
+    assert await repository.find_any("note", "t/n", field="tag", values=[]) == []
+    assert await repository.find_any("note", "t/n", field="other", values=["x"]) == []
+
+
+async def test_find_any_reads_more_values_than_one_query_holds(repository: Repository) -> None:
+    await repository.commit([insert(f"n{i:04}", tag=(f"v{i}",)) for i in range(1200)])
+    values = [f"v{i}" for i in range(0, 1200, 2)] + ["absent"] * 600
+    found = await repository.find_any("note", "t/n", field="tag", values=values)
+    assert [record.id for record in found] == [f"n{i:04}" for i in range(0, 1200, 2)]
+
+
+async def test_page_walks_values_newest_first_with_a_cursor(repository: Repository) -> None:
+    await repository.commit(
+        [
+            insert("a", tag=("2024-01",)),
+            insert("b", tag=("2024-03",)),
+            insert("c", tag=("2024-02",)),
+            insert("d", tag=("2024-02",)),
+            insert("e", tag=("2024-04",)),
+            insert("f"),
+            insert("g", scope="u/n", tag=("2024-05",)),
+        ]
+    )
+
+    async def ids(**window: Any) -> list[str]:
+        found = await repository.page("note", "t/n", field="tag", **window)
+        return [record.id for record in found]
+
+    # Equal values are ordered by id, descending, so the cursor is a total order.
+    assert await ids(limit=10) == ["e", "b", "d", "c", "a"]
+    assert await ids(limit=2) == ["e", "b"]
+    assert await ids(limit=2, below=("2024-03", "b")) == ["d", "c"]
+    assert await ids(limit=2, below=("2024-02", "d")) == ["c", "a"]
+    assert await ids(limit=2, below=("2024-01", "a")) == []
+    assert await ids(limit=10, lower="2024-02") == ["e", "b", "d", "c"]
+    assert await ids(limit=10, lower="2024-02", below=("2024-04", "")) == ["b", "d", "c"]
+    assert await ids(limit=10, lower="2025") == []
+
+
+async def test_store_reads_typed_records_by_page_and_by_values(repository: Repository) -> None:
+    store = Store(repository)
+    first = Note(id="n1", scope=SCOPE, text="one", tags=("a",))
+    second = Note(id="n2", scope=SCOPE, text="two", tags=("b",))
+    await store.commit([Store.insert(first), Store.insert(second)])
+    assert await store.find_any(Note, SCOPE, field="tag", values=["b", "a"]) == [first, second]
+    assert await store.find_any(Note, SCOPE, field="tag", values=[]) == []
+    assert await store.page(Note, SCOPE, field="tag", limit=1) == [second]
+    assert await store.page(Note, SCOPE, field="tag", limit=5, below=("b", "n2")) == [first]
+
+
 async def test_put_replaces_index_entries(repository: Repository) -> None:
     await repository.commit([put("a", "v1", 0, tag=("old",))])
     await repository.commit([put("a", "v2", 1, tag=("new",))])
@@ -226,6 +287,25 @@ class Minimal(Repository):
         field: str | None = None,
         value: str | None = None,
         limit: int | None = None,
+    ) -> list[StoredRecord]:
+        return []
+
+    @override
+    async def find_any(
+        self, kind: str, scope: str, *, field: str, values: Sequence[str]
+    ) -> list[StoredRecord]:
+        return []
+
+    @override
+    async def page(
+        self,
+        kind: str,
+        scope: str,
+        *,
+        field: str,
+        limit: int,
+        lower: str | None = None,
+        below: tuple[str, str] | None = None,
     ) -> list[StoredRecord]:
         return []
 

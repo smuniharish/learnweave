@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+import contextlib
+import logging
 from typing import TYPE_CHECKING
 
-from learnweave.core.models import Scope, fingerprint, new_id, stable_id
+from learnweave.core.models import ProvenanceOrigin, Scope, fingerprint, new_id, stable_id
 from learnweave.core.runtime import Action
-from learnweave.errors import InvalidRequestError, NotFoundError
+from learnweave.errors import (
+    AccessDeniedError,
+    ConflictError,
+    InvalidRequestError,
+    NotFoundError,
+)
 from learnweave.experiences.models import (
     DeletedExperience,
+    DeletionEvent,
+    DeliveryState,
     Experience,
     ExperienceInput,
     ExperienceView,
@@ -19,11 +28,17 @@ from learnweave.experiences.models import (
     OutcomeInput,
     VerificationStatus,
     deletion_actor,
+    evaluation_problem,
+    occurred_key,
+    self_verification_problem,
 )
 from learnweave.experiences.requests import (
     CorrectExperienceRequest,
     DeleteExperiencesRequest,
+    DeletionEventsRequest,
     DeletionImpact,
+    DeliverDeletionEventsRequest,
+    DeliveryReport,
     ExperienceInterpretation,
     GetExperienceRequest,
     IngestedExperience,
@@ -40,12 +55,17 @@ from learnweave.repositories.base import Operation, Store
 
 if TYPE_CHECKING:
     import builtins
+    from collections.abc import Iterable
     from datetime import datetime
 
     from learnweave.core.models import Provenance
     from learnweave.core.runtime import Runtime
     from learnweave.integrations.assistant import ModelAssistant
     from learnweave.temporal.retention import RetentionService
+
+logger = logging.getLogger(__name__)
+_LOAD_PAGE = 500
+"""Experiences read per repository query while loading."""
 
 
 class ExperienceService:
@@ -210,22 +230,32 @@ class ExperienceService:
     async def correct(self, request: CorrectExperienceRequest) -> ExperienceView:
         """Record a correcting experience; the original stays unchanged.
 
+        An experience has at most one correction: its id is derived from the
+        original, so concurrent corrections cannot create two branches.
+        Repeating the same correction (replacement and reason) returns the
+        existing one.
+
         Raises:
             NotFoundError: The experience does not exist in the scope.
-            InvalidRequestError: The experience was already corrected.
+            InvalidRequestError: The experience was already corrected differently.
         """
         await self._runtime.authorize(
             request.principal, request.scope, Action.WRITE, "experiences.correct"
         )
         original = await self._require(request.scope, request.experience_id)
-        if await self._store.find(
+        digest = fingerprint(
+            [request.replacement.model_dump(mode="json"), original.id, request.reason]
+        )
+        experience_id = stable_id("exp", request.scope.key, "correction", original.id)
+        existing = await self._store.find(
             Experience, request.scope, field="corrects", value=original.id, limit=1
-        ):
+        )
+        if existing:
+            if existing[0].id == experience_id and existing[0].content_digest == digest:
+                return await self._view(request.scope, existing[0])
             raise InvalidRequestError(
                 "the experience was already corrected; correct the newest version"
             )
-        digest = fingerprint([request.replacement.model_dump(mode="json"), original.id])
-        experience_id = stable_id("exp", request.scope.key, "correction", original.id, digest)
         operations = self._build(
             request.scope,
             experience_id,
@@ -243,9 +273,19 @@ class ExperienceService:
                 actor=request.principal or request.replacement.provenance.source_id,
                 reason=request.reason,
                 details={"correction_id": experience_id},
+                event_id=stable_id("aud", request.scope.key, "experience.corrected", original.id),
             )
         )
-        await self._store.commit(operations)
+        try:
+            await self._store.commit(operations)
+        except ConflictError:
+            # A concurrent correction of the same original won.
+            winner = await self._store.get(Experience, request.scope, experience_id)
+            if winner is not None and winner.content_digest == digest:
+                return await self._view(request.scope, winner)
+            raise InvalidRequestError(
+                "the experience was already corrected; correct the newest version"
+            ) from None
         await self._runtime.emit(
             "experience.corrected", request.scope, original.id, correction_id=experience_id
         )
@@ -260,11 +300,19 @@ class ExperienceService:
 
         Raises:
             NotFoundError: The experience does not exist in the scope.
+            InvalidRequestError: The observation would start verified although
+                it is inferred or its effective provenance is model- or
+                agent-generated.
         """
         await self._runtime.authorize(
             request.principal, request.scope, Action.WRITE, "experiences.record_observation"
         )
         experience = await self._require(request.scope, request.experience_id)
+        source = request.observation
+        if problem := self_verification_problem(
+            source.basis, source.provenance or experience.provenance, source.verification
+        ):
+            raise InvalidRequestError(problem)
         observation = self._observation(
             request.scope,
             experience.id,
@@ -279,61 +327,103 @@ class ExperienceService:
     async def verify_observation(self, request: VerifyObservationRequest) -> Observation:
         """Record a verification decision as a superseding observation.
 
+        An observation has at most one successor: its id is derived from the
+        observation, so concurrent decisions cannot branch, and repeating the
+        same decision returns the existing successor. A human verifier must
+        be the request's authenticated human principal.
+
         Raises:
             NotFoundError: The observation does not exist in the scope.
-            InvalidRequestError: The observation was already superseded, or an
-                inferred observation would become verified without direct evidence.
+            AccessDeniedError: A human verifier is not the authenticated
+                human principal.
+            InvalidRequestError: The observation was already superseded by a
+                different decision.
         """
-        await self._runtime.authorize(
-            request.principal, request.scope, Action.WRITE, "experiences.verify_observation"
-        )
+        runtime = self._runtime
+        operation = "experiences.verify_observation"
+        await runtime.authorize(request.principal, request.scope, Action.WRITE, operation)
+        actor = request.principal or request.verifier.source_id
+        if request.verifier.origin is ProvenanceOrigin.HUMAN_AUTHORED:
+            actor = await runtime.human(request.principal, operation)
+            if actor != request.verifier.source_id:
+                raise AccessDeniedError("a human verifier must be the authenticated principal")
         current = await self._store.get(Observation, request.scope, request.observation_id)
         if current is None:
             raise NotFoundError("observation not found")
-        if await self._store.find(
+        successor_id = stable_id("obs", request.scope.key, "successor", current.id)
+        basis = (
+            ObservationBasis.DERIVED
+            if current.basis is ObservationBasis.INFERRED
+            and request.verification is VerificationStatus.VERIFIED
+            else current.basis
+        )
+
+        def same(existing: Observation) -> bool:
+            return (
+                existing.id == successor_id
+                and existing.verification is request.verification
+                and existing.reason == request.reason
+            )
+
+        existing = await self._store.find(
             Observation, request.scope, field="supersedes", value=current.id, limit=1
-        ):
+        )
+        if existing:
+            if same(existing[0]):
+                return existing[0]
             raise InvalidRequestError("the observation was already superseded")
         updated = current.evolve(
-            id=new_id("obs"),
+            id=successor_id,
             verification=request.verification,
             supersedes=current.id,
             reason=request.reason,
-            recorded_at=self._runtime.clock(),
-            basis=(
-                ObservationBasis.DERIVED
-                if current.basis is ObservationBasis.INFERRED
-                and request.verification is VerificationStatus.VERIFIED
-                else current.basis
-            ),
+            recorded_at=runtime.clock(),
+            basis=basis,
         )
-        audit = self._runtime.audit(
+        audit = runtime.audit(
             request.scope,
             subject_kind=Observation.KIND,
             subject_id=current.id,
             action=f"observation.{request.verification.value}",
-            actor=request.verifier.source_id,
+            actor=actor,
             reason=request.reason,
             details={
                 "replacement_id": updated.id,
+                "verifier": request.verifier.source_id,
                 "verifier_kind": request.verifier.source_kind.value,
             },
+            event_id=stable_id("aud", request.scope.key, "observation.superseded", current.id),
         )
-        await self._store.commit([Store.insert(updated), audit])
+        try:
+            await self._store.commit([Store.insert(updated), audit])
+        except ConflictError:
+            winner = await self._store.get(Observation, request.scope, successor_id)
+            if winner is not None and same(winner):
+                return winner
+            raise InvalidRequestError("the observation was already superseded") from None
         return updated
 
     async def record_outcome(self, request: RecordOutcomeRequest) -> Outcome:
         """Record or correct the canonical outcome of an experience.
 
+        The new outcome's id is derived from the outcome it supersedes, so
+        concurrent corrections of the same outcome cannot both become
+        canonical.
+
         Raises:
             NotFoundError: The experience or superseded outcome does not exist.
             InvalidRequestError: A canonical outcome exists and ``supersedes``
-                does not name it.
+                does not name it, a concurrent correction won, or a ``human``
+                evaluation does not have human-authored provenance.
         """
         await self._runtime.authorize(
             request.principal, request.scope, Action.WRITE, "experiences.record_outcome"
         )
         experience = await self._require(request.scope, request.experience_id)
+        if problem := evaluation_problem(
+            request.outcome.method, request.outcome.provenance or experience.provenance
+        ):
+            raise InvalidRequestError(problem)
         canonical = _current(
             await self._store.find(Outcome, request.scope, field="experience", value=experience.id)
         )
@@ -347,7 +437,7 @@ class ExperienceService:
         outcome = self._outcome(
             request.scope,
             experience.id,
-            new_id("out"),
+            stable_id("out", request.scope.key, experience.id, "after", current_id or "none"),
             request.outcome,
             experience.provenance,
             self._runtime.clock(),
@@ -365,9 +455,15 @@ class ExperienceService:
                     actor=request.principal or request.outcome.evaluator,
                     reason=request.reason,
                     details={"replacement_id": outcome.id},
+                    event_id=stable_id("aud", request.scope.key, "outcome.corrected", current_id),
                 )
             )
-        await self._store.commit(operations)
+        try:
+            await self._store.commit(operations)
+        except ConflictError:
+            raise InvalidRequestError(
+                "a concurrent request already recorded this outcome; supersede the canonical one"
+            ) from None
         return outcome
 
     async def get(self, request: GetExperienceRequest) -> ExperienceView:
@@ -380,14 +476,15 @@ class ExperienceService:
             request.principal, request.scope, Action.READ, "experiences.get"
         )
         experience = await self._require(request.scope, request.experience_id)
+        return await self._view(request.scope, experience)
+
+    async def _view(self, scope: Scope, experience: Experience) -> ExperienceView:
         observations = await self._store.find(
-            Observation, request.scope, field="experience", value=experience.id
+            Observation, scope, field="experience", value=experience.id
         )
-        outcomes = await self._store.find(
-            Outcome, request.scope, field="experience", value=experience.id
-        )
+        outcomes = await self._store.find(Outcome, scope, field="experience", value=experience.id)
         corrections = await self._store.find(
-            Experience, request.scope, field="corrects", value=experience.id, limit=1
+            Experience, scope, field="corrects", value=experience.id, limit=1
         )
         return ExperienceView(
             experience=experience,
@@ -421,38 +518,62 @@ class ExperienceService:
         since: datetime | None = None,
         until: datetime | None = None,
     ) -> builtins.list[ExperienceView]:
-        """Return experience views of a scope, oldest first, within the run limit."""
+        """Return the newest experience views of a scope, oldest first, within the run limit.
+
+        Experiences are read newest first in bounded pages, with their
+        corrections, observations and outcomes fetched per page, so memory
+        follows ``max_records_per_run`` rather than the size of the history.
+        """
         limit = self._runtime.config.limits.max_records_per_run
-        experiences = await self._store.find(Experience, scope)
-        observations = await self._store.find(Observation, scope)
-        outcomes = await self._store.find(Outcome, scope)
-        corrected_by = {item.corrects: item.id for item in experiences if item.corrects is not None}
-        by_experience_obs: dict[str, list[Observation]] = {}
-        for observation in observations:
-            by_experience_obs.setdefault(observation.experience_id, []).append(observation)
-        by_experience_out: dict[str, list[Outcome]] = {}
-        for outcome in outcomes:
-            by_experience_out.setdefault(outcome.experience_id, []).append(outcome)
-        views = []
-        for experience in experiences:
-            if (since is not None and experience.occurred_at < since) or (
-                until is not None and experience.occurred_at >= until
-            ):
-                continue
-            correction = corrected_by.get(experience.id)
-            if correction is not None and not include_corrected:
-                continue
-            canonical = _current(by_experience_out.get(experience.id, []))
-            views.append(
-                ExperienceView(
-                    experience=experience,
-                    observations=_current_all(by_experience_obs.get(experience.id, [])),
-                    outcome=None if canonical is None else canonical[0],
-                    corrected_by=correction,
-                )
+        lower = None if since is None else occurred_key(since)
+        cursor = None if until is None else (occurred_key(until), "")
+        views: list[ExperienceView] = []
+        while len(views) < limit:
+            batch = await self._store.page(
+                Experience,
+                scope,
+                field="occurred",
+                limit=min(_LOAD_PAGE, limit),
+                lower=lower,
+                below=cursor,
             )
-        views.sort(key=lambda view: (view.experience.occurred_at, view.experience.id))
-        return views[-limit:]
+            if not batch:
+                break
+            cursor = (occurred_key(batch[-1].occurred_at), batch[-1].id)
+            ids = [experience.id for experience in batch]
+            corrected_by = {
+                item.corrects: item.id
+                for item in await self._store.find_any(
+                    Experience, scope, field="corrects", values=ids
+                )
+            }
+            observations: dict[str, list[Observation]] = {}
+            for observation in await self._store.find_any(
+                Observation, scope, field="experience", values=ids
+            ):
+                observations.setdefault(observation.experience_id, []).append(observation)
+            outcomes: dict[str, list[Outcome]] = {}
+            for outcome in await self._store.find_any(
+                Outcome, scope, field="experience", values=ids
+            ):
+                outcomes.setdefault(outcome.experience_id, []).append(outcome)
+            for experience in batch:
+                correction = corrected_by.get(experience.id)
+                if correction is not None and not include_corrected:
+                    continue
+                canonical = _current(outcomes.get(experience.id, []))
+                views.append(
+                    ExperienceView(
+                        experience=experience,
+                        observations=_current_all(observations.get(experience.id, [])),
+                        outcome=None if canonical is None else canonical[0],
+                        corrected_by=correction,
+                    )
+                )
+                if len(views) == limit:
+                    break
+        views.reverse()
+        return views
 
     async def interpret(self, request: InterpretExperienceRequest) -> ExperienceInterpretation:
         """Draft a structured experience from unstructured text.
@@ -477,10 +598,14 @@ class ExperienceService:
         tombstone records each deletion, and every pattern that referenced a
         deleted experience is recomputed from the surviving experiences or
         retired. Knowledge derived from them is then withdrawn for review.
-        Repeating the request is safe: it completes a reassessment that an
-        earlier failure interrupted and otherwise changes nothing. Each newly
-        deleted experience then publishes a content-free ``experience.deleted``
-        event, so copies outside LearnWeave can be erased by identifier.
+        When an event sink is configured, the same transaction stores a
+        content-free ``experience.deleted`` event for each deletion, so copies
+        outside LearnWeave can be erased by identifier. Events are delivered
+        right after the commit, before reassessment, and stay pending until
+        the sink acknowledges them. Repeating the request is safe: it retries
+        undelivered events of the requested experiences, completes a
+        reassessment that an earlier failure interrupted and otherwise
+        changes nothing.
         """
         runtime = self._runtime
         scope = request.scope
@@ -551,7 +676,27 @@ class ExperienceService:
                 )
                 operations.append(Store.put(tombstone, expected_revision=revisions[experience_id]))
                 pending.append((tombstone, revisions[experience_id] + 1))
+                if runtime.event_sink is not None:
+                    # The outbox record commits with the deletion, so the event cannot be lost.
+                    event = DeletionEvent(
+                        id=stable_id(
+                            "evt", scope.key, experience_id, "deleted", revisions[experience_id] + 1
+                        ),
+                        scope=scope,
+                        experience_id=experience_id,
+                        deleted_at=now,
+                        reason=request.reason,
+                    )
+                    operations.append(Store.put(event, expected_revision=0))
         await self._store.commit(operations)
+        announced = [
+            event
+            for experience_id in sorted(request.experience_ids)
+            for event in await self._store.find(
+                DeletionEvent, scope, field="experience", value=experience_id
+            )
+        ]
+        delivery = await self._deliver(await self._pending(scope, announced))
         artifacts = sorted(
             {ref for tombstone, _ in pending for ref in tombstone.affected_artifacts}
         )
@@ -563,9 +708,6 @@ class ExperienceService:
             ]
         )
         patterns = {ref for tombstone, _ in pending for ref in tombstone.affected_patterns}
-        for experience_id in deleted:
-            # Content-free, so downstream copies can be erased by identifier.
-            await runtime.emit("experience.deleted", scope, experience_id, reason=reason)
         return DeletionImpact(
             deleted=tuple(deleted),
             not_found=tuple(missing),
@@ -574,7 +716,95 @@ class ExperienceService:
             revised_patterns=revised,
             retired_patterns=retired,
             affected_artifacts=tuple(artifacts),
+            events_pending=delivery.failed,
         )
+
+    async def deletion_events(self, request: DeletionEventsRequest) -> tuple[DeletionEvent, ...]:
+        """Return durable ``experience.deleted`` events, oldest deletion first."""
+        await self._runtime.authorize(
+            request.principal, request.scope, Action.READ, "experiences.deletion_events"
+        )
+        if request.state is None:
+            events = await self._store.find(DeletionEvent, request.scope)
+        else:
+            events = await self._store.find(
+                DeletionEvent, request.scope, field="state", value=request.state.value
+            )
+        events.sort(key=lambda event: (event.deleted_at, event.id))
+        return tuple(events[: request.limit])
+
+    async def deliver_deletion_events(
+        self, request: DeliverDeletionEventsRequest
+    ) -> DeliveryReport:
+        """Retry delivery of pending ``experience.deleted`` events, oldest first.
+
+        An event is marked delivered only after the sink acknowledged it.
+        Without a configured sink nothing is attempted and every pending
+        event is reported as failed.
+        """
+        await self._runtime.authorize(
+            request.principal, request.scope, Action.DELETE, "experiences.deliver_deletion_events"
+        )
+        pending = await self._store.find(
+            DeletionEvent, request.scope, field="state", value=DeliveryState.PENDING.value
+        )
+        pending.sort(key=lambda event: (event.deleted_at, event.id))
+        return await self._deliver(await self._pending(request.scope, pending[: request.limit]))
+
+    async def _pending(
+        self, scope: Scope, events: Iterable[DeletionEvent]
+    ) -> builtins.list[tuple[DeletionEvent, int]]:
+        """Re-read events with their revisions, keeping those still pending."""
+        found = []
+        for event in events:
+            stored = await self._store.get_with_revision(DeletionEvent, scope, event.id)
+            if stored is not None and stored[0].state is DeliveryState.PENDING:
+                found.append(stored)
+        return found
+
+    async def _deliver(self, outbox: builtins.list[tuple[DeletionEvent, int]]) -> DeliveryReport:
+        """Publish outbox events; record acknowledgements and failures, never raising."""
+        sink = self._runtime.event_sink
+        if sink is None:
+            return DeliveryReport(failed=tuple(event.id for event, _ in outbox))
+        delivered: list[str] = []
+        failed: list[str] = []
+        for event, revision in outbox:
+            now = self._runtime.clock()
+            attempted = event.evolve(attempts=event.attempts + 1, last_attempt_at=now)
+            try:
+                await sink.publish(event.event())
+            except Exception as error:
+                failed.append(event.id)
+                logger.warning(
+                    "deletion event delivery failed",
+                    extra={"event_id": event.id, "error": type(error).__name__},
+                )
+                with contextlib.suppress(Exception):
+                    await self._store.commit(
+                        [
+                            Store.put(
+                                attempted.evolve(last_error=type(error).__name__),
+                                expected_revision=revision,
+                            )
+                        ]
+                    )
+                continue
+            acknowledged = attempted.evolve(
+                state=DeliveryState.DELIVERED, delivered_at=now, last_error=None
+            )
+            try:
+                await self._store.commit([Store.put(acknowledged, expected_revision=revision)])
+            except Exception as error:
+                # Delivered but not recorded: it stays pending and is delivered again.
+                failed.append(event.id)
+                logger.warning(
+                    "deletion event acknowledgement failed",
+                    extra={"event_id": event.id, "error": type(error).__name__},
+                )
+            else:
+                delivered.append(event.id)
+        return DeliveryReport(delivered=tuple(delivered), failed=tuple(failed))
 
     async def _require(self, scope: Scope, experience_id: str) -> Experience:
         experience = await self._store.get(Experience, scope, experience_id)

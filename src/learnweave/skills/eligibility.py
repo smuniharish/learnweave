@@ -8,9 +8,14 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from learnweave.core.models import RiskLevel, compared
+from learnweave.core.models import FrozenModel, RiskLevel, compared
 from learnweave.knowledge.types import KnowledgeStatus, KnowledgeType
-from learnweave.skills.models import SkillEligibility
+from learnweave.skills.models import (
+    MAX_SKILL_INSTRUCTIONS,
+    MAX_SKILL_PARAGRAPH,
+    SkillEligibility,
+    instruction_count,
+)
 
 if TYPE_CHECKING:
     from learnweave.config import SkillsConfig
@@ -23,6 +28,49 @@ PROMOTABLE_TYPES = frozenset(
 """Knowledge dimensions that can describe a reusable capability."""
 
 MIN_INDEPENDENT_SOURCES = 2
+_MAX_STATEMENT = 1_000
+_MAX_PRECONDITIONS = 50
+
+
+class SkillOutline(FrozenModel):
+    """Every instruction a skill built from one knowledge version must carry.
+
+    Preconditions, postconditions and safety constraints are mandatory; the
+    outline is used as a whole or not at all.
+    """
+
+    preconditions: tuple[str, ...]
+    steps: tuple[str, ...]
+    postconditions: tuple[str, ...]
+    safety_constraints: tuple[str, ...]
+    applies: bool
+
+    @property
+    def instruction_count(self) -> int:
+        """Return the instructions the outline needs, the applicability line included."""
+        return instruction_count(
+            conditions=int(self.applies),
+            preconditions=len(self.preconditions),
+            steps=len(self.steps),
+            postconditions=len(self.postconditions),
+            constraints=len(self.safety_constraints),
+        )
+
+    def problems(self, description: str) -> tuple[str, ...]:
+        """Return why the outline and ``description`` cannot form a complete skill."""
+        found: list[str] = []
+        if self.instruction_count > MAX_SKILL_INSTRUCTIONS:
+            found.append(
+                f"needs {self.instruction_count} skill instructions, more than {MAX_SKILL_INSTRUCTIONS}"
+            )
+        if len(self.preconditions) > _MAX_PRECONDITIONS:
+            found.append(f"has more than {_MAX_PRECONDITIONS} preconditions")
+        lines = (*self.preconditions, *self.steps, *self.postconditions, *self.safety_constraints)
+        if any(len(line) > _MAX_STATEMENT for line in lines):
+            found.append(f"has an instruction longer than {_MAX_STATEMENT} characters")
+        if len(description) > MAX_SKILL_PARAGRAPH:
+            found.append(f"description is longer than {MAX_SKILL_PARAGRAPH} characters")
+        return tuple(found)
 
 
 def procedure_steps(artifact: KnowledgeArtifact) -> tuple[str, ...]:
@@ -32,6 +80,29 @@ def procedure_steps(artifact: KnowledgeArtifact) -> tuple[str, ...]:
         return ()
     return tuple(
         str(step) for step in steps if isinstance(step, str | int | float) and str(step).strip()
+    )
+
+
+def skill_outline(artifact: KnowledgeArtifact) -> SkillOutline:
+    """Return the complete, deterministic instruction outline for one knowledge version."""
+    constraints = [
+        f"Use only within scope {artifact.scope.key}.",
+        "Stop and escalate if any applicability condition no longer holds.",
+        "Report each use and its outcome so LearnWeave can reassess the knowledge.",
+    ]
+    if artifact.risk in {RiskLevel.HIGH, RiskLevel.CRITICAL}:
+        constraints.append(f"{artifact.risk.value} risk: run only with human oversight.")
+    if artifact.temporal.expires_at is not None:
+        constraints.append(f"Do not use after {artifact.temporal.expires_at.isoformat()}.")
+    goal = artifact.representation.get("goal_attribute")
+    return SkillOutline(
+        preconditions=tuple(condition.describe() for condition in artifact.conditions),
+        steps=procedure_steps(artifact),
+        postconditions=(f"{goal} is resolved and the outcome is verified.",)
+        if isinstance(goal, str)
+        else ("The expected outcome is verified.",),
+        safety_constraints=tuple(constraints),
+        applies=bool(artifact.conditions),
     )
 
 
@@ -84,6 +155,14 @@ def assess_eligibility(
             f"temporally {freshness.state.value}",
         ),
     ]
+    oversize = skill_outline(artifact).problems(artifact.claim)
+    checks.append(
+        (
+            not oversize,
+            "fits a complete skill",
+            "cannot form a complete skill: " + ", ".join(oversize),
+        )
+    )
     rate = artifact.representation.get("success_rate")
     if isinstance(rate, int | float) and not isinstance(rate, bool):
         shown, floor = compared(rate, config.min_success_rate, percent=True)

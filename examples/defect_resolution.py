@@ -59,7 +59,11 @@ def fix(index: int, steps: tuple[str, ...], status: OutcomeStatus, label: str) -
         provenance=Provenance(source_id=f"engineer-{index % 4}", source_kind=SourceKind.HUMAN),
         external_id=f"defect-{label}-{index}",
         steps=steps,
-        outcome=OutcomeInput(status=status, evaluator="ci-stability-check"),
+        outcome=OutcomeInput(
+            status=status,
+            evaluator="ci-stability-check",
+            provenance=Provenance(source_id="ci-stability-check", source_kind=SourceKind.TOOL),
+        ),
     )
 
 
@@ -139,7 +143,7 @@ async def main() -> None:
                 artifact_id=pending.id,
                 expected_version=pending.version,
                 decision=ReviewDecision.APPROVE,
-                reviewer="staff-engineer",
+                principal="staff-engineer",
                 reason="matches the post-incident review of the flaky checkout test",
             )
         )

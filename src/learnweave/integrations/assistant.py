@@ -185,6 +185,11 @@ def pattern_caveats(pattern: Pattern) -> tuple[str, ...]:
         caveats.append(
             f"{pattern.support.model_assisted_share:.0%} of supporting outcomes were model-assessed."
         )
+    if pattern.support.model_derived_share > 0:
+        caveats.append(
+            f"{pattern.support.model_derived_share:.0%} of supporting experiences were produced "
+            "or extracted by a model."
+        )
     if pattern.counter_experience_ids:
         caveats.append(f"{len(pattern.counter_experience_ids)} experiences contradict it.")
     return tuple(caveats)

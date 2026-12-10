@@ -30,6 +30,7 @@ from learnweave.evidence import (
     Statistic,
 )
 from learnweave.experiences import (
+    EvaluationMethod,
     ExperienceInput,
     ExperienceType,
     IngestExperiencesRequest,
@@ -103,6 +104,8 @@ def fatigue_test(index: int, design: str, cycles: int) -> ExperienceInput:
         outcome=OutcomeInput(
             status=OutcomeStatus.FAILURE if cracked else OutcomeStatus.SUCCESS,
             evaluator="test-engineer",
+            method=EvaluationMethod.HUMAN,
+            provenance=Provenance(source_id="test-engineer", source_kind=SourceKind.HUMAN),
             metrics=(Metric(name="cycles_to_crack", value=cycles, unit="cycles"),),
         ),
     )
@@ -183,7 +186,7 @@ async def main() -> None:
                 artifact_id=design.id,
                 expected_version=design.version,
                 decision=ReviewDecision.APPROVE,
-                reviewer="design-authority",
+                principal="design-authority",
                 reason="release rev-b for production; update the drawing standard",
             )
         )

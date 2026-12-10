@@ -26,7 +26,7 @@ def schedule(
     """
     current = artifact.temporal
     interval = config.profiles[artifact.volatility].review_interval
-    return current.evolve(recorded_at=now, last_validated_at=now, review_after=now + interval)
+    return current.evolve(last_validated_at=now, review_after=now + interval)
 
 
 def assess_freshness(
@@ -40,7 +40,8 @@ def assess_freshness(
     """
     temporal = artifact.temporal
     profile = config.profiles[artifact.volatility]
-    anchor = temporal.last_validated_at or temporal.recorded_at
+    # Recording a new version is not a confirmation, so it never refreshes knowledge.
+    anchor = temporal.last_validated_at or artifact.created_at
     decay = 0.5 ** (max((at - anchor).total_seconds(), 0.0) / profile.half_life.total_seconds())
     newest = artifact.evidence.newest_evidence_at
     evidence_age = None if newest is None else max((at - newest).total_seconds(), 0.0) / 86_400

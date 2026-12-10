@@ -10,7 +10,15 @@ from typing import TYPE_CHECKING, Annotated, ClassVar, override
 
 from pydantic import AwareDatetime, Field
 
-from learnweave.core.models import FrozenModel, Identifier, SafeMetadata, Scope, new_id
+from learnweave.core.models import (
+    FrozenModel,
+    Identifier,
+    SafeMetadata,
+    Scope,
+    SourceKind,
+    monotonic_stamp,
+    new_id,
+)
 from learnweave.errors import AccessDeniedError
 from learnweave.repositories.base import IndexValues, Insert, Record, Store, index_of
 
@@ -52,6 +60,19 @@ class AccessCheck(FrozenModel):
     operation: str
 
 
+class Identity(FrozenModel):
+    """Authenticated identity behind a request principal.
+
+    Attributes:
+        principal: Authenticated principal identifier.
+        kind: What the principal is; only ``human`` principals can make
+            human decisions such as approving knowledge.
+    """
+
+    principal: Identifier
+    kind: SourceKind
+
+
 class AccessPolicy(ABC):
     """Decides whether a caller may perform an operation in a scope.
 
@@ -69,18 +90,32 @@ class AccessPolicy(ABC):
     async def allows(self, check: AccessCheck) -> bool:
         """Return whether the operation is permitted."""
 
+    async def identify(self, principal: str | None) -> Identity | None:  # noqa: ARG002
+        """Return the authenticated identity of ``principal``, or ``None`` if unknown.
+
+        Human decisions, such as approving knowledge or verifying an
+        observation as a person, are recorded under this identity and are
+        refused unless it is a ``human`` identity. The default knows no
+        identities, so such decisions are refused.
+        """
+        return None
+
 
 class AllowAllPolicy(AccessPolicy):
     """Permits every operation without any authorization.
 
     Intended for development, tests and single-user embedded processes. It is
     the default only in development deployments; production deployments
-    reject it.
+    reject it. It trusts every non-empty principal as a human identity.
     """
 
     @override
     async def allows(self, check: AccessCheck) -> bool:
         return True
+
+    @override
+    async def identify(self, principal: str | None) -> Identity | None:
+        return None if principal is None else Identity(principal=principal, kind=SourceKind.HUMAN)
 
 
 class DenyAllPolicy(AccessPolicy):
@@ -100,12 +135,16 @@ class AccessGrant(FrozenModel):
         namespaces: Namespaces the grant covers; empty covers every
             namespace of the tenant.
         actions: Permitted operation classes.
+        principal_kind: What the principal is, as established by the host's
+            authentication; ``None`` when unknown. Human decisions require a
+            ``human`` principal.
     """
 
     principal: Identifier
     tenant_id: Identifier
     namespaces: frozenset[Identifier] = frozenset()
     actions: Annotated[frozenset[Action], Field(min_length=1)]
+    principal_kind: SourceKind | None = None
 
     def covers(self, check: AccessCheck) -> bool:
         """Return whether this grant permits ``check``."""
@@ -139,6 +178,18 @@ class ScopedAccessPolicy(AccessPolicy):
             return False
         return any(grant.covers(check) for grant in self._grants.get(check.principal, ()))
 
+    @override
+    async def identify(self, principal: str | None) -> Identity | None:
+        kinds = {
+            grant.principal_kind
+            for grant in self._grants.get(principal or "", ())
+            if grant.principal_kind is not None
+        }
+        # Conflicting declarations identify nobody.
+        if principal is None or len(kinds) != 1:
+            return None
+        return Identity(principal=principal, kind=kinds.pop())
+
 
 class LearnWeaveEvent(FrozenModel):
     """A notification that LearnWeave state changed.
@@ -149,6 +200,9 @@ class LearnWeaveEvent(FrozenModel):
         subject_id: Identifier of the changed record.
         occurred_at: When the change was committed.
         data: Small, non-sensitive event details.
+        id: Stable identifier of a durably delivered event, such as
+            ``experience.deleted``; such events are delivered at least once,
+            so consumers deduplicate by it. ``None`` for best-effort events.
     """
 
     type: str
@@ -156,12 +210,16 @@ class LearnWeaveEvent(FrozenModel):
     subject_id: str
     occurred_at: AwareDatetime
     data: SafeMetadata = {}
+    id: str | None = None
 
 
 class EventSink(ABC):
     """Receives LearnWeave events after their changes are committed.
 
-    Delivery is best effort: failures are logged and never undo state.
+    Returning normally acknowledges the event. Most events are best effort:
+    failures are logged and never undo state. ``experience.deleted`` events
+    are durable: they are retried until acknowledged and may be delivered
+    more than once.
     """
 
     @abstractmethod
@@ -180,6 +238,9 @@ class AuditEvent(Record):
         at: When it happened.
         reason: Human-readable justification.
         details: Non-sensitive details.
+        sequence: Order among events recorded at the same time, such as the
+            events of one commit; their identifiers may be deterministic and
+            so do not sort in creation order.
     """
 
     KIND: ClassVar[str] = "audit_event"
@@ -190,6 +251,7 @@ class AuditEvent(Record):
     at: AwareDatetime
     reason: str | None = None
     details: SafeMetadata = {}
+    sequence: int = 0
 
     @override
     def index_values(self) -> IndexValues:
@@ -232,6 +294,45 @@ class Runtime:
         if allowed is not True:
             raise AccessDeniedError(f"{operation} is not permitted in this scope")
 
+    async def identify(self, principal: str | None) -> Identity | None:
+        """Return the identity the access policy establishes for ``principal``.
+
+        A failing lookup, an identity for a different principal, or a value
+        that is not an `Identity` all count as unknown.
+        """
+        if principal is None:
+            return None
+        try:
+            identity = await self.access_policy.identify(principal)
+        except Exception as error:
+            logger.error(
+                "identity lookup failed; treating the principal as unidentified",
+                extra={"error": type(error).__name__},
+            )
+            return None
+        if not isinstance(identity, Identity) or identity.principal != principal:
+            return None
+        return identity
+
+    async def human(self, principal: str | None, operation: str) -> str:
+        """Return the authenticated human principal making a human decision.
+
+        The identity comes from the access policy, never from the request
+        body, so a caller cannot record a decision under another name.
+
+        Raises:
+            AccessDeniedError: The principal is unknown, could not be
+                identified, or is not a human.
+        """
+        identity = await self.identify(principal)
+        if identity is None:
+            raise AccessDeniedError(f"{operation} requires an authenticated human principal")
+        if identity.kind is not SourceKind.HUMAN:
+            raise AccessDeniedError(
+                f"{operation} is a human decision; a {identity.kind.value} principal cannot make it"
+            )
+        return identity.principal
+
     def audit(
         self,
         scope: Scope,
@@ -242,10 +343,16 @@ class Runtime:
         actor: str,
         reason: str | None = None,
         details: dict[str, str | int | float | bool | None] | None = None,
+        event_id: str | None = None,
     ) -> Insert:
-        """Return the insert of one audit event, to be committed with the change."""
+        """Return the insert of one audit event, to be committed with the change.
+
+        A deterministic ``event_id`` makes the audit part of an idempotent
+        write: a concurrent writer recording a different event under the
+        same id fails with `ConflictError` instead of adding a second record.
+        """
         event = AuditEvent(
-            id=new_id("aud"),
+            id=event_id or new_id("aud"),
             scope=scope,
             subject_kind=subject_kind,
             subject_id=subject_id,
@@ -254,6 +361,7 @@ class Runtime:
             at=self.clock(),
             reason=reason,
             details=details or {},
+            sequence=monotonic_stamp(),
         )
         return Store.insert(event)
 

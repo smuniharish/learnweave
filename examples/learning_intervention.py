@@ -66,6 +66,9 @@ def session(index: int, approach: str, mastery: float) -> ExperienceInput:
         outcome=OutcomeInput(
             status=OutcomeStatus.SUCCESS if mastery >= 0.7 else OutcomeStatus.FAILURE,
             evaluator="end-of-unit-assessment",
+            provenance=Provenance(
+                source_id="end-of-unit-assessment", source_kind=SourceKind.APPLICATION
+            ),
             metrics=(Metric(name="mastery_share", value=mastery),),
         ),
     )
@@ -100,7 +103,7 @@ async def main() -> None:
                 artifact_id=pending.id,
                 expected_version=pending.version,
                 decision=ReviewDecision.APPROVE,
-                reviewer="curriculum-lead",
+                principal="curriculum-lead",
                 reason="consistent with the retrieval-practice literature",
             )
         )

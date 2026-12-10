@@ -70,6 +70,7 @@ def attempt(index: int, steps: tuple[str, ...], *, ok: bool) -> ExperienceInput:
         outcome=OutcomeInput(
             status=OutcomeStatus.SUCCESS if ok else OutcomeStatus.FAILURE,
             evaluator="http-monitor",
+            provenance=Provenance(source_id="http-monitor", source_kind=SourceKind.TOOL),
         ),
     )
 
@@ -119,7 +120,7 @@ async def main() -> None:
                     artifact_id=pending.id,
                     expected_version=pending.version,
                     decision=ReviewDecision.APPROVE,
-                    reviewer="sre-lead",
+                    principal="sre-lead",
                     reason="matches the runbook",
                 )
             )
@@ -150,7 +151,7 @@ async def main() -> None:
                     scope=SCOPE,
                     proposal_id=proposal.id,
                     approve=True,
-                    reviewer="platform-lead",
+                    principal="platform-lead",
                     reason="reusable across services",
                 )
             )

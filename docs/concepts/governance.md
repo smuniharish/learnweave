@@ -26,9 +26,36 @@ sources and the claim confidence against that policy:
 | `reject` | `rejected`, which is terminal. |
 | `return` | Back to `assessed` for more evidence. |
 
-Every review names a reviewer and a reason, and passes the `expected_version`
-it was based on. A decision about an outdated version is refused with
-`ConflictError`, so a reviewer never approves something they did not see.
+Every review gives a reason and passes the `expected_version` it was based on.
+A decision about an outdated version is refused with `ConflictError`, so a
+reviewer never approves something they did not see. Approval and activation
+commit together, so knowledge is never left approved but half activated.
+
+### Who the reviewer is
+
+The reviewer is the request `principal`, never a name in the request body. The
+access policy must authorize `govern` for the scope **and** identify the
+principal as a human through `AccessPolicy.identify`. Agents, automations and
+models are refused, as is a principal the policy cannot identify. The
+authenticated principal is what the audit trail and the `changed_by` of the new
+version record. `skills.decide` applies the same rule to skill proposals.
+
+```mermaid
+flowchart LR
+    R[ReviewKnowledgeRequest<br/>principal] --> A{authorize govern?}
+    A -- no --> D1[AccessDeniedError]
+    A -- yes --> I{identify:<br/>human?}
+    I -- no / unknown --> D2[AccessDeniedError]
+    I -- yes --> V{expected_version<br/>current?}
+    V -- no --> C[ConflictError]
+    V -- yes --> P{evidence still<br/>meets policy?}
+    P -- no --> G[GovernanceError]
+    P -- yes --> W[approved + activated<br/>one commit, audited as principal]
+```
+
+`governance.change` and `governance.supersede` take an optional `actor`. When a
+principal is present the actor defaults to it and any different actor is refused,
+so the audit trail cannot attribute a change to someone else.
 
 `governance.review_summary` gives the reviewer the claim, evidence, caveats and
 concerns. A model may write the prose of the summary, but the summary never
@@ -40,6 +67,12 @@ changes the status.
 `revoke`. Reactivation re-checks the evidence and refuses knowledge with
 critical contradictions. `governance.supersede` marks active or suspended
 knowledge as superseded by a validated or active replacement and links the two.
+Both artifacts, their versions and their audit events commit in one transaction
+against the versions that were read, so a failure or a concurrent change never
+leaves a one-sided link. Repeating a completed supersession returns the same
+result; superseding already superseded knowledge with a different replacement,
+a replacement that already replaces something else, or a replacement that would
+form a cycle are refused with `GovernanceError`.
 An action that is not permitted from the current status raises
 `GovernanceError`. The ledger additionally refuses any transition outside the
 lifecycle with `InvalidTransitionError`.

@@ -8,9 +8,9 @@ validation, storage, versioning, approval, publication and discovery.
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Annotated, ClassVar, override
+from typing import Annotated, ClassVar, Self, override
 
-from pydantic import AwareDatetime, Field
+from pydantic import AwareDatetime, Field, model_validator
 
 from learnweave.core.models import (
     Condition,
@@ -24,8 +24,14 @@ from learnweave.core.models import (
 from learnweave.knowledge.models import TemporalValidity
 from learnweave.repositories.base import IndexValues, Record, index_of
 
+MAX_SKILL_INSTRUCTIONS = 100
+"""Most instructions one skill can carry; AGSkillManager enforces the same limit."""
+MAX_SKILL_PARAGRAPH = 4_000
+"""Longest description or decision reason AGSkillManager accepts."""
+
 Statement = Annotated[str, Field(min_length=1, max_length=1_000)]
 Statements = Annotated[tuple[Statement, ...], Field(max_length=50)]
+SkillParagraph = Annotated[str, Field(min_length=1, max_length=MAX_SKILL_PARAGRAPH)]
 
 
 class SkillEligibility(FrozenModel):
@@ -125,10 +131,10 @@ class SkillPromotionProposal(Record):
     conditions: tuple[Condition, ...]
     name: Annotated[str, Field(pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$", max_length=64)]
     purpose: Text
-    description: Text
+    description: SkillParagraph
     required_capabilities: Annotated[tuple[Label, ...], Field(max_length=20)] = ()
     preconditions: Statements = ()
-    steps: Annotated[tuple[Statement, ...], Field(min_length=1, max_length=90)]
+    steps: Annotated[tuple[Statement, ...], Field(min_length=1, max_length=MAX_SKILL_INSTRUCTIONS)]
     postconditions: Statements = ()
     inputs: Payload = {}
     outputs: Payload = {}
@@ -136,20 +142,47 @@ class SkillPromotionProposal(Record):
     risk: RiskLevel
     temporal: TemporalValidity
     reassessment: tuple[str, ...] = ()
-    rationale: Text
+    rationale: SkillParagraph
     eligibility: SkillEligibility
     approval: ApprovalState
     approved_by: str | None = None
-    decision_reason: str | None = None
+    decision_reason: SkillParagraph | None = None
     idempotency_key: str
     model: ModelProvenance | None = None
     revision: int = 1
     created_at: AwareDatetime
     updated_at: AwareDatetime
 
+    @model_validator(mode="after")
+    def _fits(self) -> Self:
+        if self.instruction_count > MAX_SKILL_INSTRUCTIONS:
+            raise ValueError(
+                f"the skill needs {self.instruction_count} instructions but at most "
+                f"{MAX_SKILL_INSTRUCTIONS} fit; nothing is dropped, so the procedure must be shortened"
+            )
+        return self
+
+    @property
+    def instruction_count(self) -> int:
+        """Return how many instructions the skill carries, mandatory ones included."""
+        return instruction_count(
+            conditions=len(self.conditions),
+            preconditions=len(self.preconditions),
+            steps=len(self.steps),
+            postconditions=len(self.postconditions),
+            constraints=len(self.safety_constraints),
+        )
+
     @override
     def index_values(self) -> IndexValues:
         return index_of(approval=self.approval.value, artifact=self.artifact_id)
+
+
+def instruction_count(
+    *, conditions: int, preconditions: int, steps: int, postconditions: int, constraints: int
+) -> int:
+    """Return the instructions of a skill: an applicability line, then every listed statement."""
+    return (1 if conditions else 0) + preconditions + steps + postconditions + constraints
 
 
 class SyncStatus(StrEnum):

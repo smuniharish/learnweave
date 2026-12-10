@@ -64,27 +64,47 @@ knowledge, but proposals that need a person still wait for one.
 
 ## Keeping skills consistent with knowledge
 
-When linked knowledge is suspended, retired, revoked or superseded, LearnWeave
-applies `on_knowledge_withdrawn`:
+Whenever linked knowledge changes, and again before every promotion attempt,
+LearnWeave re-checks the skill against its source. The skill stays usable only
+while the knowledge still exists, is `active`, still says what the skill was
+built from (type, subject, claim, steps, conditions, dependencies, risk,
+volatility and validity), is still eligible, and, if a person is now required,
+was approved by one. A new version that passes every check simply moves the
+link forward.
 
-- `remove` (default): ask AGSkillManager to remove the skill. The link becomes
-  `synced` with the removal recorded only after AGSkillManager confirms it.
-- `flag`: mark the link `flagged` for a person; the skill is untouched.
+When a check fails:
 
-Knowledge that goes back to review flags the link for a person. A new active
-version that changes the claim or steps marks the link `outdated` until a new
-proposal is promoted. A new version with the same content simply moves the link
-forward. Open proposals for a version that is no longer current are withdrawn.
+- Open proposals for the knowledge are withdrawn. Promoting it again needs a
+  new proposal for a new knowledge version; a retry never revives the old one.
+- A skill that is not yet published (awaiting approval, or registered but not
+  confirmed) is always rejected or removed in AGSkillManager, whatever the
+  policy, so a stale proposal can never be published later.
+- A published skill follows `on_knowledge_withdrawn`:
+    - `remove` (default): ask AGSkillManager to remove it. The link becomes
+      `synced` with the removal recorded only after AGSkillManager confirms it.
+    - `flag`: leave it untouched and mark the link `flagged`, or `outdated`
+      when the content changed, for a person to decide.
+
 A failed AGSkillManager call leaves the link `failed` with the error type and
 the action still pending; it never undoes stored knowledge.
 `skills.reconcile`, or a `skills` or `reconcile` learning run, retries
 outstanding actions, applies missed withdrawals, and verifies that linked skills
 still exist.
 
+## Size limits
+
+A skill is never shortened to fit. Preconditions, steps, postconditions and
+safety constraints each hold at most 50 entries, the whole skill at most 100
+instructions (AGSkillManager's limit), each instruction at most 1,000
+characters, and the purpose and description at most 4,000 characters. Knowledge that cannot fit completely is ineligible, with the
+reason in its eligibility report, rather than promoted without some of its
+safety instructions.
+
 LearnWeave never claims a skill was removed, approved or published unless
 AGSkillManager confirmed it. Retrying a registration whose reply was lost
 first looks the skill up in AGSkillManager, so a retry never registers the
-same proposal twice.
+same proposal twice. A withdrawal that races a registration in flight looks
+the skill up the same way, so it removes the skill rather than orphaning it.
 
 ## Supported versions
 

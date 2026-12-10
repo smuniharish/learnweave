@@ -58,6 +58,9 @@ class SynthesisMethod(StrEnum):
     PATTERN_MINING = "pattern_mining"
     TEMPORAL_ANALYSIS = "temporal_analysis"
     HUMAN_AUTHORED = "human_authored"
+    """Proposed by an authenticated or declared human author."""
+    SYSTEM_AUTHORED = "system_authored"
+    """Proposed by a system, automation or agent; never presented as human-authored."""
     MODEL_ASSISTED = "model_assisted"
     HYBRID = "hybrid"
 

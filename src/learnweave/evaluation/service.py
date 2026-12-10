@@ -10,7 +10,12 @@ from pydantic import AwareDatetime, Field
 from learnweave.core.models import Context, FrozenModel, Identifier, Request, Scope, new_id
 from learnweave.core.runtime import Action
 from learnweave.errors import NotFoundError
-from learnweave.evidence.models import difference_confidence, wilson_interval
+from learnweave.evidence.models import (
+    EffectDirection,
+    difference_confidence,
+    effect_direction,
+    wilson_interval,
+)
 from learnweave.intelligence.models import Pattern
 from learnweave.knowledge.models import KnowledgeUsage, UsageOutcome
 from learnweave.knowledge.types import KnowledgeStatus
@@ -81,7 +86,10 @@ class Effectiveness(FrozenModel):
         baseline: Decided cases where it was not applied.
         baseline_success_rate: Success rate when not applied.
         lift: Difference between the applied and baseline success rates.
-        lift_confidence: Confidence that the difference is real.
+        lift_confidence: One-sided confidence that applying the knowledge
+            raises the success rate; below 0.5 when it lowers it.
+        effect: Whether applying it credibly improves, worsens or does not
+            change the success rate, or the uses are insufficient to tell.
         not_applicable: Uses where the consumer found it did not apply.
         sufficient: Whether enough applied uses exist to judge.
     """
@@ -94,6 +102,7 @@ class Effectiveness(FrozenModel):
     baseline_success_rate: float | None
     lift: float | None
     lift_confidence: float | None
+    effect: EffectDirection | None
     not_applicable: int
     sufficient: bool
 
@@ -267,6 +276,11 @@ class EvaluationService:
                 else round(
                     difference_confidence(applied_ok, len(applied), baseline_ok, len(baseline)), 6
                 )
+            ),
+            effect=(
+                None
+                if lift is None
+                else effect_direction(applied_ok, len(applied), baseline_ok, len(baseline))
             ),
             not_applicable=len(records) - len(decided),
             sufficient=len(applied) >= self._runtime.config.temporal.usage_min_samples,

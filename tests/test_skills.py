@@ -6,18 +6,19 @@ import importlib.util
 import sys
 from contextlib import contextmanager
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, override
 
 import pytest
+from pydantic import ValidationError
 
 from learnweave import LearnWeaveConfig
 from learnweave.config import SkillsConfig, StorageConfig, WithdrawalAction
-from learnweave.core import SourceKind
-from learnweave.core.models import ModelProvenance, RiskLevel
+from learnweave.core import AllowAllPolicy, Identity, SourceKind
+from learnweave.core.models import Condition, ModelProvenance, RiskLevel, Volatility
 from learnweave.errors import (
+    AccessDeniedError,
     ClosedError,
     GovernanceError,
-    InvalidRequestError,
     NotFoundError,
     OperationTimeoutError,
     OptionalDependencyError,
@@ -27,9 +28,11 @@ from learnweave.errors import (
 from learnweave.evaluation.service import Effectiveness
 from learnweave.governance import ChangeLifecycleRequest, LifecycleAction
 from learnweave.governance.service import SupersedeKnowledgeRequest
-from learnweave.knowledge import FreshnessState, KnowledgeStatus, KnowledgeType
+from learnweave.knowledge import FreshnessState, KnowledgeArtifact, KnowledgeStatus, KnowledgeType
 from learnweave.orchestration import RunLearningRequest
 from learnweave.orchestration.service import RunKind
+from learnweave.repositories import InMemoryRepository
+from learnweave.repositories.base import Store
 from learnweave.skills import (
     ApprovalState,
     DecideProposalRequest,
@@ -45,8 +48,8 @@ from learnweave.skills import (
     SkillEligibilityRequest,
     SyncStatus,
 )
-from learnweave.skills.eligibility import assess_eligibility, procedure_steps
-from learnweave.skills.models import SkillAction
+from learnweave.skills.eligibility import assess_eligibility, procedure_steps, skill_outline
+from learnweave.skills.models import MAX_SKILL_INSTRUCTIONS, SkillAction
 from learnweave.skills.service import _slug
 from learnweave.temporal.assessment import assess_freshness
 from learnweave.temporal.service import ReassessKnowledgeRequest, ReassessmentTrigger
@@ -58,7 +61,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from learnweave import LearnWeave
-    from learnweave.knowledge import KnowledgeArtifact
     from learnweave.skills import PromotionResult, SkillLink, SkillPromotionProposal
     from tests.conftest import Factory
     from tests.support import Clock, FakeGateway, ScriptedProvider
@@ -85,16 +87,14 @@ async def decide(
     proposal_id: str,
     *,
     accept: bool = True,
-    reviewer: str = "sre-lead",
-    kind: SourceKind = SourceKind.HUMAN,
+    reviewer: str | None = "sre-lead",
 ) -> SkillPromotionProposal:
     return await lw.skills.decide(
         DecideProposalRequest(
             scope=SCOPE,
             proposal_id=proposal_id,
             approve=accept,
-            reviewer=reviewer,
-            reviewer_kind=kind,
+            principal=reviewer,
             reason="reusable runbook",
         )
     )
@@ -295,7 +295,6 @@ async def test_disabling_after_promotion_only_flags_linked_skills(
 
 
 def test_procedure_steps_keep_only_meaningful_scalar_steps() -> None:
-    from learnweave.knowledge import KnowledgeArtifact
 
     def steps(value: Any) -> tuple[str, ...]:
         artifact = KnowledgeArtifact.model_construct(representation={"steps": value})
@@ -321,6 +320,7 @@ async def test_only_validated_repeatable_procedures_are_eligible(
         baseline_success_rate=None,
         lift=None,
         lift_confidence=None,
+        effect=None,
         not_applicable=0,
         sufficient=False,
     )
@@ -471,6 +471,106 @@ async def test_proposal_reflects_risk_expiry_and_capabilities(lw: LearnWeave, cl
     assert proposal.eligibility.requires_human_approval
 
 
+@pytest.mark.parametrize("field", ["preconditions", "postconditions", "safety_constraints"])
+async def test_each_mandatory_category_has_an_explicit_limit(
+    lw: LearnWeave, clock: Clock, field: str
+) -> None:
+    proposal = await propose(lw, await active_procedure(lw, clock))
+    bare = proposal.evolve(
+        conditions=(), preconditions=(), postconditions=(), safety_constraints=(), steps=("go",)
+    )
+    full = bare.evolve(**{field: tuple(f"line {index}" for index in range(50))})
+    assert full.instruction_count == 51
+    with pytest.raises(ValidationError, match="at most 50 items"):
+        bare.evolve(**{field: tuple(f"line {index}" for index in range(51))})
+
+
+async def test_the_whole_skill_must_fit_or_be_refused(lw: LearnWeave, clock: Clock) -> None:
+    proposal = await propose(lw, await active_procedure(lw, clock))
+    bare = proposal.evolve(
+        conditions=(), preconditions=(), postconditions=(), safety_constraints=(), steps=("go",)
+    )
+    assert (
+        bare.evolve(steps=tuple(f"step {index}" for index in range(100))).instruction_count == 100
+    )
+    with pytest.raises(ValidationError, match="at most 100 items"):
+        bare.evolve(steps=tuple(f"step {index}" for index in range(101)))
+    crowded = {
+        "preconditions": tuple(f"pre {index}" for index in range(30)),
+        "steps": tuple(f"step {index}" for index in range(40)),
+        "postconditions": tuple(f"post {index}" for index in range(10)),
+        "safety_constraints": tuple(f"rule {index}" for index in range(20)),
+    }
+    assert bare.evolve(**crowded).instruction_count == 100
+    with pytest.raises(ValidationError, match="needs 101 instructions but at most 100 fit"):
+        bare.evolve(**crowded, conditions=proposal.conditions)
+
+
+async def test_a_procedure_that_fits_exactly_keeps_every_safety_line(
+    lw: LearnWeave, clock: Clock
+) -> None:
+    learned = await active_procedure(lw, clock)
+    outline = skill_outline(learned)
+    room = MAX_SKILL_INSTRUCTIONS - outline.instruction_count + len(outline.steps)
+    steps = [f"step {index}" for index in range(room)]
+    active = await rewrite(
+        lw,
+        learned.id,
+        risk=RiskLevel.HIGH,
+        representation={**learned.representation, "steps": steps[:-1]},
+    )
+    proposal = await propose(lw, active)
+    assert proposal.instruction_count == MAX_SKILL_INSTRUCTIONS
+    assert proposal.steps == tuple(steps[:-1])
+    assert proposal.safety_constraints[-1] == "high risk: run only with human oversight."
+    assert len(proposal.safety_constraints) == 4
+
+
+@pytest.mark.parametrize(
+    ("change", "problem"),
+    [
+        ({"steps": 120}, "needs 1"),
+        ({"step_length": 1_001}, "has an instruction longer than 1000 characters"),
+        ({"claim_length": 4_001}, "description is longer than 4000 characters"),
+        ({"conditions": 51}, "has more than 50 preconditions"),
+    ],
+)
+async def test_knowledge_that_cannot_form_a_complete_skill_is_refused(
+    lw: LearnWeave, clock: Clock, gateway: FakeGateway, change: dict[str, int], problem: str
+) -> None:
+    learned = await active_procedure(lw, clock)
+    steps = list(procedure_steps(learned))
+    claim = learned.claim
+    if "steps" in change:
+        steps = [f"step {index}" for index in range(change["steps"])]
+    if "step_length" in change:
+        steps = ["x" * change["step_length"]]
+    if "claim_length" in change:
+        claim = "y" * change["claim_length"]
+    conditions = tuple(
+        Condition(attribute=f"site_{index}", value="yes")
+        for index in range(change.get("conditions", 0))
+    )
+    active = await rewrite(
+        lw,
+        learned.id,
+        claim=claim,
+        representation={**learned.representation, "steps": steps},
+        conditions=conditions or learned.conditions,
+    )
+
+    eligibility = await lw.skills.eligibility(
+        SkillEligibilityRequest(scope=SCOPE, artifact_id=active.id)
+    )
+    assert not eligibility.eligible
+    (unmet,) = eligibility.unmet
+    assert unmet.startswith("cannot form a complete skill: ")
+    assert problem in unmet
+    with pytest.raises(GovernanceError, match="cannot form a complete skill"):
+        await propose(lw, active)
+    assert gateway.calls == []
+
+
 async def test_proposals_require_current_eligible_knowledge(lw: LearnWeave, clock: Clock) -> None:
     pending = await pending_procedure(lw)
     with pytest.raises(GovernanceError, match="not eligible for promotion: knowledge is pending"):
@@ -552,10 +652,34 @@ def test_skill_names_are_safe_slugs() -> None:
 # -- decisions -------------------------------------------------------------------
 
 
-async def test_people_decide_proposals_and_models_cannot(lw: LearnWeave, clock: Clock) -> None:
+class Kinds(AllowAllPolicy):
+    """Permits everything; identifies principals by their declared kind."""
+
+    @override
+    async def identify(self, principal: str | None) -> Identity | None:
+        kinds = {
+            "gpt": SourceKind.MODEL,
+            "bot": SourceKind.AGENT,
+            "sre-lead": SourceKind.HUMAN,
+            "someone-else": SourceKind.HUMAN,
+        }
+        if principal not in kinds:
+            return None
+        return Identity(principal=principal, kind=kinds[principal])
+
+
+async def test_people_decide_proposals_and_models_cannot(make: Factory, clock: Clock) -> None:
+    lw = await make(access_policy=Kinds())
     proposal = await propose(lw, await active_procedure(lw, clock))
-    with pytest.raises(InvalidRequestError, match="model cannot"):
-        await decide(lw, proposal.id, kind=SourceKind.MODEL)
+    for principal, reason in (
+        ("gpt", "a model principal cannot"),
+        ("bot", "a agent principal cannot"),
+        ("stranger", "authenticated human"),
+        (None, "authenticated human"),
+    ):
+        with pytest.raises(AccessDeniedError, match=reason):
+            await decide(lw, proposal.id, reviewer=principal)
+    assert (await lw.skills.proposals(ListProposalsRequest(scope=SCOPE))) == [proposal]
 
     approved = await decide(lw, proposal.id)
     assert approved.approval is ApprovalState.APPROVED
@@ -603,11 +727,12 @@ async def test_decision_rechecks_knowledge_a_failed_listener_missed(
     with listener_down(lw):
         await rewrite(lw, active.id)
 
-    with pytest.raises(GovernanceError, match="changed since the proposal"):
+    moved = f"source knowledge moved from v{active.version} to v{active.version + 1}"
+    with pytest.raises(GovernanceError, match=f"^{moved}; propose again$"):
         await decide(lw, proposal.id)
     (withdrawn,) = await lw.skills.proposals(ListProposalsRequest(scope=SCOPE))
     assert withdrawn.approval is ApprovalState.WITHDRAWN
-    assert withdrawn.decision_reason == "source knowledge changed before approval"
+    assert withdrawn.decision_reason == f"{moved} before approval"
 
 
 async def test_promotion_rechecks_knowledge_a_failed_listener_missed(
@@ -619,11 +744,11 @@ async def test_promotion_rechecks_knowledge_a_failed_listener_missed(
     with listener_down(lw):
         await change(lw, active.id, LifecycleAction.SUSPEND)
 
-    with pytest.raises(GovernanceError, match="changed since the proposal"):
+    with pytest.raises(GovernanceError, match="knowledge is suspended; propose again"):
         await promote(lw, proposal.id)
     assert gateway.skills == {}
     (withdrawn,) = await lw.skills.proposals(ListProposalsRequest(scope=SCOPE))
-    assert withdrawn.decision_reason == "source knowledge changed before promotion"
+    assert withdrawn.decision_reason == "knowledge is suspended before promotion"
 
 
 # -- promotion ---------------------------------------------------------------------
@@ -805,8 +930,11 @@ async def test_withdrawn_knowledge_removes_its_skill(
         "removed from AGSkillManager",
     )
     assert removed.notes[:3] == result.link.notes
-    approved = await lw.skills.proposals(ListProposalsRequest(scope=SCOPE))
-    assert [item.approval for item in approved] == [ApprovalState.APPROVED]
+    (withdrawn,) = await lw.skills.proposals(ListProposalsRequest(scope=SCOPE))
+    assert withdrawn.approval is ApprovalState.WITHDRAWN
+    assert withdrawn.decision_reason == f"knowledge is {changed.status.value}"
+    with pytest.raises(GovernanceError, match="proposal is withdrawn"):
+        await promote(lw, result.proposal.id)
 
     if action is LifecycleAction.SUSPEND:
         await change(lw, active.id, LifecycleAction.REACTIVATE)
@@ -886,7 +1014,7 @@ async def test_withdrawal_rejects_skills_still_awaiting_approval(
     assert gateway.skills[rejected.skill_id or ""]["lifecycle"] == "REJECTED"
 
 
-async def test_withdrawal_before_registration_needs_no_skill_call(
+async def test_withdrawal_before_registration_confirms_nothing_was_registered(
     make: Factory, clock: Clock, gateway: FakeGateway
 ) -> None:
     lw = await make(NO_APPROVAL)
@@ -900,8 +1028,8 @@ async def test_withdrawal_before_registration_needs_no_skill_call(
     assert closed.sync is SyncStatus.SYNCED
     assert closed.pending is None
     assert closed.skill_id is None
-    assert closed.notes[-1] == "knowledge is retired; never registered"
-    assert gateway.calls == ["find", "register"]
+    assert closed.notes[-2:] == ("knowledge is retired", "never registered in AGSkillManager")
+    assert gateway.calls == ["find", "register", "find"]
 
 
 async def test_removal_is_claimed_only_after_the_manager_confirms(
@@ -945,16 +1073,17 @@ async def test_reconciliation_flags_missed_withdrawals_by_policy(
     with listener_down(lw):
         await change(lw, active.id, LifecycleAction.SUSPEND)
     report = await reconcile(lw)
-    assert report.flagged == ((await link(lw)).id,)
+    flagged = await link(lw)
+    assert report.flagged == (flagged.id,)
     assert len(gateway.skills) == 1
+    assert (await reconcile(lw)).flagged == report.flagged
+    assert await link(lw) == flagged
 
 
-async def test_knowledge_revisions_keep_the_link_current(
+async def test_unchanged_revisions_keep_the_skill_and_its_link_current(
     lw: LearnWeave, clock: Clock, gateway: FakeGateway
 ) -> None:
     active, result = await promoted(lw, clock)
-    claim = active.claim
-
     same = await rewrite(lw, active.id)
     kept = await link(lw)
     assert kept.sync is SyncStatus.SYNCED
@@ -963,13 +1092,84 @@ async def test_knowledge_revisions_keep_the_link_current(
     assert [p.approval for p in await lw.skills.proposals(ListProposalsRequest(scope=SCOPE))] == [
         ApprovalState.APPROVED
     ]
+    assert len(gateway.skills) == 1
+
+
+def _changes(artifact: KnowledgeArtifact) -> dict[str, dict[str, Any]]:
+    steps = [*procedure_steps(artifact), "page the on-call engineer"]
+    return {
+        "risk": {"risk": RiskLevel.HIGH},
+        "volatility": {"volatility": Volatility.VOLATILE},
+        "conditions": {
+            "conditions": (*artifact.conditions, Condition(attribute="region", value="eu"))
+        },
+        "representation": {"representation": {**artifact.representation, "steps": steps}},
+        "claim": {"claim": "Retry 503s with backoff, then verify health."},
+        "expiry": {
+            "temporal": artifact.temporal.evolve(
+                expires_at=artifact.created_at + timedelta(days=400)
+            )
+        },
+        "dependencies": {"dependencies": {"tool_version": 3}},
+    }
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["risk", "volatility", "conditions", "representation", "claim", "expiry", "dependencies"],
+)
+async def test_any_change_to_what_a_skill_reflects_removes_it(
+    lw: LearnWeave, clock: Clock, gateway: FakeGateway, field: str
+) -> None:
+    active, _ = await promoted(lw, clock)
+    changed = await rewrite(lw, active.id, **_changes(active)[field])
+
+    removed = await link(lw)
+    assert gateway.skills == {}
+    assert removed.lifecycle == "REMOVED"
+    assert removed.artifact_version == active.version
+    assert removed.notes[-2:] == (
+        f"source knowledge v{changed.version} changed what the skill reflects",
+        "removed from AGSkillManager",
+    )
+    (withdrawn,) = await lw.skills.proposals(ListProposalsRequest(scope=SCOPE))
+    assert withdrawn.approval is ApprovalState.WITHDRAWN
+
+
+async def test_a_skill_whose_knowledge_left_active_is_removed(
+    lw: LearnWeave, clock: Clock, gateway: FakeGateway
+) -> None:
+    active, _ = await promoted(lw, clock)
+    await rewrite(lw, active.id, status=KnowledgeStatus.PENDING_REVIEW)
+    assert gateway.skills == {}
+    assert (await link(lw)).notes[-2] == "knowledge is pending_review"
+
+
+async def test_a_skill_whose_knowledge_lost_eligibility_is_removed(
+    lw: LearnWeave, clock: Clock, gateway: FakeGateway
+) -> None:
+    active, _ = await promoted(lw, clock)
+    await rewrite(lw, active.id, evidence=active.evidence.evolve(strength=0.1))
+    assert gateway.skills == {}
+    reason = (await link(lw)).notes[-2]
+    assert reason.startswith("source knowledge is no longer eligible: evidence strength 0.10")
+
+
+async def test_flag_policy_tracks_revisions_without_touching_the_skill(
+    make: Factory, clock: Clock, gateway: FakeGateway
+) -> None:
+    lw = await make(config(on_knowledge_withdrawn=WithdrawalAction.FLAG))
+    active, result = await promoted(lw, clock)
 
     reworded = await rewrite(lw, active.id, claim="Retry 503s with backoff, then verify health.")
     outdated = await link(lw)
     assert outdated.sync is SyncStatus.OUTDATED
-    assert outdated.notes[-1] == f"knowledge v{reworded.version} changed the claim"
+    assert outdated.notes[-1] == (
+        f"source knowledge v{reworded.version} changed what the skill reflects; "
+        "skill left unchanged by policy"
+    )
 
-    restored = await rewrite(lw, active.id, claim=claim)
+    restored = await rewrite(lw, active.id, claim=active.claim)
     confirmed = await link(lw)
     assert confirmed.sync is SyncStatus.SYNCED
     assert confirmed.artifact_version == restored.version
@@ -978,11 +1178,241 @@ async def test_knowledge_revisions_keep_the_link_current(
     review = await rewrite(lw, active.id, status=KnowledgeStatus.PENDING_REVIEW)
     flagged = await link(lw)
     assert flagged.sync is SyncStatus.FLAGGED
-    assert flagged.notes[-1] == "knowledge is pending_review; review the skill"
+    assert flagged.notes[-1] == "knowledge is pending_review; skill left unchanged by policy"
 
     reactivated = await approve(lw, review)
     assert (await link(lw)).notes[-1] == f"confirmed by v{reactivated.version}"
-    assert len(gateway.skills) == 1
+    assert gateway.skills[result.link.skill_id or ""]["lifecycle"] == "ACTIVE"
+    assert "remove" not in gateway.calls
+
+
+async def test_reconciliation_removes_a_skill_a_failed_listener_left_stale(
+    lw: LearnWeave, clock: Clock, gateway: FakeGateway
+) -> None:
+    active, result = await promoted(lw, clock)
+    with listener_down(lw):
+        await rewrite(lw, active.id, risk=RiskLevel.HIGH)
+    assert (await link(lw)).sync is SyncStatus.SYNCED
+    assert result.link.skill_id in gateway.skills
+
+    report = await reconcile(lw)
+    assert report.synced == (result.link.id,)
+    assert gateway.skills == {}
+    assert (await link(lw)).lifecycle == "REMOVED"
+
+
+async def test_reconciliation_removes_skills_whose_knowledge_expired(
+    lw: LearnWeave, clock: Clock, gateway: FakeGateway
+) -> None:
+    learned = await active_procedure(lw, clock)
+    active = await rewrite(
+        lw, learned.id, temporal=learned.temporal.evolve(expires_at=clock() + timedelta(days=1))
+    )
+    proposal = await propose(lw, active)
+    await decide(lw, proposal.id)
+    assert (await promote(lw, proposal.id)).completed
+
+    clock.advance(days=3)
+    await reconcile(lw)
+    assert gateway.skills == {}
+    expired = await link(lw)
+    assert expired.notes[-2] == "source knowledge is no longer eligible: temporally expired"
+
+
+async def test_removal_is_verified_and_retried_until_the_skill_is_gone(
+    lw: LearnWeave, clock: Clock, gateway: FakeGateway
+) -> None:
+    active, result = await promoted(lw, clock)
+    gateway.ignored_removals = 1
+    await change(lw, active.id, LifecycleAction.SUSPEND)
+
+    stuck = await link(lw)
+    assert stuck.sync is SyncStatus.FAILED
+    assert stuck.pending is SkillAction.REMOVE
+    assert stuck.lifecycle == "ACTIVE"
+    assert stuck.last_error == "SkillIntegrationError"
+    assert result.link.skill_id in gateway.skills
+
+    # The next knowledge change retries the outstanding removal.
+    await change(lw, active.id, LifecycleAction.REACTIVATE)
+    assert gateway.skills == {}
+    assert (await link(lw)).lifecycle == "REMOVED"
+
+
+# -- revalidation on every promotion attempt -------------------------------------
+
+
+@pytest.mark.parametrize("source", ["suspended", "revoked", "new version", "expired"])
+async def test_a_promotion_retry_revalidates_its_source(
+    make: Factory, clock: Clock, gateway: FakeGateway, source: str
+) -> None:
+    lw = await make(NO_APPROVAL)
+    active = await active_procedure(lw, clock)
+    if source == "expired":
+        active = await rewrite(
+            lw, active.id, temporal=active.temporal.evolve(expires_at=clock() + timedelta(days=1))
+        )
+    proposal = await propose(lw, active)
+    gateway.fail("register", DOWN)
+    assert (await promote(lw, proposal.id)).link.pending is SkillAction.REGISTER
+
+    with listener_down(lw):
+        if source == "suspended":
+            await change(lw, active.id, LifecycleAction.SUSPEND)
+        elif source == "revoked":
+            await change(lw, active.id, LifecycleAction.REVOKE)
+        elif source == "new version":
+            await rewrite(lw, active.id)
+        else:
+            clock.advance(days=3)
+    expected = {
+        "suspended": "knowledge is suspended",
+        "revoked": "knowledge is revoked",
+        "new version": f"source knowledge moved from v{active.version} to v{active.version + 1}",
+        "expired": "source knowledge is no longer eligible: temporally expired",
+    }[source]
+
+    with pytest.raises(GovernanceError, match=f"^{expected}; propose again$"):
+        await promote(lw, proposal.id)
+    assert gateway.skills == {}
+    assert gateway.calls == ["find", "register", "find"]
+    closed = await link(lw)
+    assert closed.pending is None
+    assert closed.notes[-2:] == (expected, "never registered in AGSkillManager")
+    with pytest.raises(GovernanceError, match="proposal is withdrawn"):
+        await promote(lw, proposal.id)
+
+
+@pytest.mark.parametrize("entry", ["promote", "reconcile"])
+async def test_a_failed_publication_is_never_completed_for_an_unsafe_source(
+    lw: LearnWeave, clock: Clock, gateway: FakeGateway, entry: str
+) -> None:
+    gateway.fail("approve", DOWN)
+    active, result = await promoted(lw, clock)
+    assert result.link.pending is SkillAction.APPROVE
+    with listener_down(lw):
+        await change(lw, active.id, LifecycleAction.SUSPEND)
+
+    if entry == "promote":
+        with pytest.raises(GovernanceError, match="knowledge is suspended"):
+            await promote(lw, result.proposal.id)
+    else:
+        await reconcile(lw)
+    rejected = await link(lw)
+    assert rejected.lifecycle == "REJECTED"
+    assert gateway.skills[rejected.skill_id or ""]["lifecycle"] == "REJECTED"
+    assert gateway.calls.count("approve") == 1
+
+
+async def test_a_source_change_during_registration_stops_publication(
+    lw: LearnWeave, clock: Clock, gateway: FakeGateway, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    active = await active_procedure(lw, clock)
+    proposal = await propose(lw, active)
+    await decide(lw, proposal.id)
+    register = gateway.register
+
+    async def register_then_suspend(item: SkillPromotionProposal) -> Any:
+        state = await register(item)
+        with listener_down(lw):
+            await change(lw, active.id, LifecycleAction.SUSPEND)
+        return state
+
+    monkeypatch.setattr(gateway, "register", register_then_suspend)
+    result = await promote(lw, proposal.id)
+    assert result.link.lifecycle == "REJECTED"
+    assert "approve" not in gateway.calls
+    assert result.link.notes[-2:] == ("knowledge is suspended", "rejected in AGSkillManager")
+
+
+async def test_a_live_listener_during_registration_withdraws_cleanly(
+    lw: LearnWeave, clock: Clock, gateway: FakeGateway, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    active = await active_procedure(lw, clock)
+    proposal = await propose(lw, active)
+    await decide(lw, proposal.id)
+    register = gateway.register
+
+    async def register_then_suspend(item: SkillPromotionProposal) -> Any:
+        state = await register(item)
+        await change(lw, active.id, LifecycleAction.SUSPEND)
+        return state
+
+    monkeypatch.setattr(gateway, "register", register_then_suspend)
+    result = await promote(lw, proposal.id)
+    assert result.link.pending is None
+    assert result.link.lifecycle == "REJECTED"
+    assert "found unrecorded sk_1 in AGSkillManager" in result.link.notes
+    assert gateway.skills["sk_1"]["lifecycle"] == "REJECTED"
+    assert "approve" not in gateway.calls
+    report = await lw.skills.reconcile(ReconcileSkillsRequest(scope=SCOPE))
+    assert report.failed == ()
+    (stored,) = await lw.skills.proposals(ListProposalsRequest(scope=SCOPE))
+    assert stored.approval is ApprovalState.WITHDRAWN
+
+
+async def test_a_listener_that_crashes_mid_withdrawal_during_registration_is_completed(
+    lw: LearnWeave, clock: Clock, gateway: FakeGateway, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    active = await active_procedure(lw, clock)
+    proposal = await propose(lw, active)
+    await decide(lw, proposal.id)
+    register = gateway.register
+
+    async def crash(*_: object, **__: object) -> SkillLink:
+        raise RuntimeError("listener crashed")
+
+    async def register_then_suspend(item: SkillPromotionProposal) -> Any:
+        state = await register(item)
+        with monkeypatch.context() as patch:
+            patch.setattr(lw._skills, "_withdraw_link", crash)
+            await change(lw, active.id, LifecycleAction.SUSPEND)
+        return state
+
+    monkeypatch.setattr(gateway, "register", register_then_suspend)
+    result = await promote(lw, proposal.id)
+    assert result.link.lifecycle == "REJECTED"
+    assert "approve" not in gateway.calls
+    (stored,) = await lw.skills.proposals(ListProposalsRequest(scope=SCOPE))
+    assert stored.approval is ApprovalState.WITHDRAWN
+    assert stored.decision_reason == "knowledge is suspended"
+
+
+async def test_knowledge_missing_from_storage_withdraws_the_skill(
+    make: Factory, clock: Clock, gateway: FakeGateway
+) -> None:
+    repository = InMemoryRepository()
+    lw = await make(repository=repository)
+    active = await active_procedure(lw, clock)
+    proposal = await propose(lw, active)
+    await decide(lw, proposal.id)
+    await promote(lw, proposal.id)
+    await Store(repository).commit([Store.delete(KnowledgeArtifact, SCOPE, active.id)])
+
+    await lw.skills.reconcile(ReconcileSkillsRequest(scope=SCOPE))
+    (link,) = await lw.skills.links(ListSkillLinksRequest(scope=SCOPE))
+    assert link.lifecycle == "REMOVED"
+    assert link.notes[-2] == "source knowledge no longer exists"
+    assert gateway.skills == {}
+
+
+async def test_policy_approval_is_rechecked_when_configuration_tightens(
+    make: Factory, clock: Clock, gateway: FakeGateway, tmp_path: Path
+) -> None:
+    path = tmp_path / "lw.db"
+    first = await make(
+        LearnWeaveConfig(
+            storage=StorageConfig(path=path), skills=SkillsConfig(require_proposal_approval=False)
+        )
+    )
+    proposal = await propose(first, await active_procedure(first, clock))
+    assert proposal.approved_by == "policy"
+    await first.close()
+
+    second = await make(LearnWeaveConfig(storage=StorageConfig(path=path)))
+    with pytest.raises(GovernanceError, match="promotion now requires human approval"):
+        await promote(second, proposal.id)
+    assert gateway.calls == []
 
 
 async def test_reconciliation_verifies_skills_still_exist(

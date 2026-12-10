@@ -3,19 +3,26 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+
+import pytest
 
 from learnweave.config import DetectionConfig
 from learnweave.core import Provenance, SourceKind
-from learnweave.core.models import ConditionOperator, RiskLevel, Volatility
+from learnweave.core.models import CollectionMethod, ConditionOperator, RiskLevel, Volatility
+from learnweave.evidence.models import TrendDirection, fit_trend
 from learnweave.experiences.models import (
     EvaluationMethod,
     Experience,
     ExperienceType,
     ExperienceView,
     Metric,
+    Observation,
+    ObservationBasis,
+    ObservationCategory,
     Outcome,
     OutcomeStatus,
+    VerificationStatus,
 )
 from learnweave.intelligence import (
     AnomalyDetector,
@@ -54,6 +61,9 @@ def view(
     metrics: Iterable[Metric] = (),
     method: EvaluationMethod = EvaluationMethod.DIRECT,
     actor: str | None = None,
+    source: Provenance | None = None,
+    evaluated_by: Provenance | None = None,
+    observed: tuple[ObservationBasis, VerificationStatus, Provenance] | None = None,
 ) -> ExperienceView:
     when = at or START + timedelta(hours=i)
     experience = Experience(
@@ -66,7 +76,7 @@ def view(
         occurred_at=when,
         recorded_at=when,
         context=dict(context or {}),
-        provenance=Provenance(source_id=f"src-{i % 3}", source_kind=SourceKind.AGENT),
+        provenance=source or Provenance(source_id=f"src-{i % 3}", source_kind=SourceKind.AGENT),
         external_id=None,
         actor_ref=actor,
         execution_ref=None,
@@ -86,11 +96,28 @@ def view(
             method=method,
             metrics=tuple(metrics),
             summary=None,
-            provenance=experience.provenance,
+            provenance=evaluated_by or experience.provenance,
             recorded_at=when,
         )
     )
-    return ExperienceView(experience=experience, outcome=outcome)
+    observations = ()
+    if observed is not None:
+        basis, verification, by = observed
+        observations = (
+            Observation(
+                id=f"obs-{i}",
+                scope=SCOPE,
+                experience_id=experience.id,
+                category=ObservationCategory.MEASUREMENT,
+                basis=basis,
+                description="health endpoint returned 200",
+                values={},
+                verification=verification,
+                provenance=by,
+                recorded_at=when,
+            ),
+        )
+    return ExperienceView(experience=experience, outcome=outcome, observations=observations)
 
 
 def detect(
@@ -285,6 +312,135 @@ def test_procedure_detector_groups_identical_steps_per_goal() -> None:
     assert sequence.explanation.endswith("success rate 100%.")
 
 
+AGENT = Provenance(source_id="agent-1", source_kind=SourceKind.AGENT)
+HUMAN = Provenance(source_id="alice", source_kind=SourceKind.HUMAN)
+MONITOR = Provenance(source_id="http-monitor", source_kind=SourceKind.TOOL)
+MODEL = Provenance(source_id="llm", source_kind=SourceKind.MODEL)
+EXTRACTED = Provenance(
+    source_id="parser", source_kind=SourceKind.APPLICATION, method=CollectionMethod.MODEL_EXTRACTION
+)
+DIRECT = EvaluationMethod.DIRECT
+VERIFIED = VerificationStatus.VERIFIED
+
+
+@pytest.mark.parametrize(
+    ("settings", "model_derived", "verified"),
+    [
+        pytest.param(
+            {"source": MODEL, "evaluated_by": MONITOR}, 1.0, 0.0, id="model-origin-direct"
+        ),
+        pytest.param(
+            {"source": EXTRACTED, "evaluated_by": MONITOR}, 1.0, 0.0, id="model-extracted"
+        ),
+        pytest.param(
+            {"source": HUMAN, "evaluated_by": HUMAN, "method": EvaluationMethod.MODEL_ASSISTED},
+            0.0,
+            0.0,
+            id="human-origin-model-assisted",
+        ),
+        pytest.param({"source": AGENT, "evaluated_by": MODEL}, 1.0, 0.0, id="model-evaluated"),
+        pytest.param({"source": AGENT}, 0.0, 0.0, id="self-reported-direct"),
+        pytest.param({"source": MONITOR}, 0.0, 0.0, id="system-self-reported"),
+        pytest.param(
+            {"source": AGENT, "evaluated_by": MONITOR}, 0.0, 1.0, id="independent-monitor"
+        ),
+        pytest.param(
+            {"source": AGENT, "evaluated_by": HUMAN, "method": EvaluationMethod.HUMAN},
+            0.0,
+            1.0,
+            id="human-evaluated",
+        ),
+        pytest.param(
+            {"source": AGENT, "observed": (ObservationBasis.DIRECT, VERIFIED, MONITOR)},
+            0.0,
+            1.0,
+            id="verified-direct-observation",
+        ),
+        pytest.param(
+            {
+                "source": AGENT,
+                "observed": (ObservationBasis.DIRECT, VerificationStatus.UNVERIFIED, MONITOR),
+            },
+            0.0,
+            0.0,
+            id="unverified-direct-observation",
+        ),
+        pytest.param(
+            {"source": AGENT, "observed": (ObservationBasis.DERIVED, VERIFIED, MONITOR)},
+            0.0,
+            0.0,
+            id="verified-derived-observation",
+        ),
+        pytest.param(
+            {"source": MODEL, "observed": (ObservationBasis.DIRECT, VERIFIED, MONITOR)},
+            1.0,
+            0.0,
+            id="model-origin-verified-observation",
+        ),
+    ],
+)
+def test_pattern_support_separates_provenance_from_evaluation_method(
+    settings: dict[str, Any], model_derived: float, verified: float
+) -> None:
+    views = [view(i, context={"task": "deploy"}, steps=("ship",), **settings) for i in range(4)]
+
+    (draft,) = detect(ProcedureDetector(), views).values()
+
+    assert draft.support.model_derived_share == model_derived
+    assert draft.support.verified_share == verified
+
+
+@pytest.mark.parametrize(
+    ("observed", "verified"),
+    [
+        pytest.param((ObservationBasis.DIRECT, VERIFIED, HUMAN), 1.0, id="verified-statement"),
+        pytest.param(
+            (ObservationBasis.DIRECT, VerificationStatus.UNVERIFIED, HUMAN), 0.0, id="unverified"
+        ),
+        pytest.param(None, 0.0, id="no-observation"),
+    ],
+)
+def test_experiences_without_an_outcome_are_verified_only_by_direct_observation(
+    observed: tuple[ObservationBasis, VerificationStatus, Provenance] | None, verified: float
+) -> None:
+    views = [
+        view(
+            i,
+            None,
+            kind=ExperienceType.FEEDBACK,
+            categories={"preference"},
+            context={"preference": "email"},
+            actor="alice",
+            source=HUMAN,
+            observed=observed,
+        )
+        for i in range(4)
+    ]
+
+    (draft,) = detect(PreferenceDetector(), views).values()
+
+    assert draft.support.verified_share == verified
+
+
+def test_mixed_origin_support_is_only_partly_verified() -> None:
+    views = [
+        view(
+            i,
+            context={"task": "deploy"},
+            steps=("ship",),
+            source=MODEL if i % 2 else AGENT,
+            evaluated_by=MONITOR,
+        )
+        for i in range(4)
+    ]
+
+    (draft,) = detect(ProcedureDetector(), views).values()
+
+    assert draft.support.model_assisted_share == 0.0
+    assert draft.support.model_derived_share == 0.5
+    assert draft.support.verified_share == 0.5
+
+
 def test_small_support_settings_still_need_two_occurrences() -> None:
     views = [view(i, context={"task": "deploy"}, steps=("ship",)) for i in range(2)]
 
@@ -367,8 +523,91 @@ def test_trend_detector_finds_steady_changes_overall_and_per_segment() -> None:
     assert latency.claim.startswith("latency has been increasing")
     assert "+10 ms per day" in latency.claim
     assert latency.support.rate == 1.0
+    assert latency.support.trend is not None
+    assert latency.support.trend.direction is TrendDirection.INCREASING
+    assert latency.support.trend.slope == pytest.approx(10.0)
+    assert "coefficient of determination 1.00" in latency.explanation
     assert drafts["trend", "latency", "region='eu'"].subject == "latency when region == eu"
     assert "decreasing" in drafts["trend", "throughput"].claim
+
+
+def test_trend_detector_ignores_a_trend_made_by_one_outlier() -> None:
+    values = [10, 10.2, 9.9, 10.1, 10, 9.8, 10.1, 30]
+    views = [
+        view(i, at=START + timedelta(days=i), metrics=[Metric(name="latency", value=v)])
+        for i, v in enumerate(values)
+    ]
+    rising = [
+        view(i, at=START + timedelta(days=i), metrics=[Metric(name="latency", value=10 + i)])
+        for i in range(8)
+    ]
+
+    assert detect(TrendDetector(), views) == {}
+    assert set(detect(TrendDetector(), rising)) == {("trend", "latency")}
+
+
+def test_fit_trend_of_a_perfect_line_is_certain() -> None:
+    fit = fit_trend([0, 1, 2, 3], [5, 3, 1, -1])
+
+    assert fit is not None
+    assert (fit.slope, fit.slope_standard_error, fit.r_squared) == (-2.0, 0.0, 1.0)
+    assert (fit.slope_low, fit.slope_high, fit.residual_std) == (-2.0, -2.0, 0.0)
+    assert fit.direction is TrendDirection.DECREASING
+    assert fit.confidence == 1.0
+    assert fit.robust
+
+
+def test_fit_trend_of_a_noisy_rise_reports_its_uncertainty() -> None:
+    fit = fit_trend([0, 1, 2, 3, 4, 5], [1.0, 2.6, 2.4, 4.4, 4.6, 6.4])
+
+    assert fit is not None
+    assert fit.direction is TrendDirection.INCREASING
+    assert fit.slope_low > 0 < fit.slope_standard_error
+    assert fit.slope_low < fit.slope < fit.slope_high
+    assert 0.9 < fit.r_squared < 1.0
+    assert 0.99 < fit.confidence < 1.0
+    assert fit.robust
+
+
+def test_fit_trend_of_a_flat_series_has_no_direction() -> None:
+    fit = fit_trend([0, 1, 2, 3, 4, 5], [5.0, 5.2, 4.9, 5.1, 4.8, 5.1])
+
+    assert fit is not None
+    assert fit.direction is TrendDirection.FLAT
+    assert fit.slope_low < 0 < fit.slope_high
+    assert fit.confidence < 0.9
+
+
+def test_fit_trend_flags_an_outlier_driven_slope_as_not_robust() -> None:
+    fit = fit_trend([0, 1, 2, 3, 4, 5], [1.0, 1.0, 1.0, 1.0, 1.0, 9.0])
+
+    assert fit is not None
+    assert fit.slope > 0
+    assert not fit.robust
+
+
+def test_fit_trend_of_a_small_sample_has_a_wide_interval() -> None:
+    small = fit_trend([0, 1, 2], [1.0, 2.2, 2.9])
+    large = fit_trend(
+        [i / 3 for i in range(9)], [1.0 + 0.95 * i / 3 + (-0.1) ** i for i in range(9)]
+    )
+
+    assert small is not None
+    assert large is not None
+    assert small.points == 3
+    assert small.slope_high - small.slope_low > 3 * (large.slope_high - large.slope_low)
+
+
+@pytest.mark.parametrize(
+    ("xs", "ys"),
+    [
+        pytest.param([0, 1], [1.0, 2.0], id="insufficient-points"),
+        pytest.param([0, 1, 2, 3], [4.0, 4.0, 4.0, 4.0], id="zero-variance"),
+        pytest.param([2, 2, 2], [1.0, 2.0, 3.0], id="one-instant"),
+    ],
+)
+def test_fit_trend_needs_a_fittable_series(xs: list[float], ys: list[float]) -> None:
+    assert fit_trend(xs, ys) is None
 
 
 def test_anomaly_detector_flags_outliers_and_critical_ones() -> None:

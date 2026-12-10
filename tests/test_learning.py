@@ -2,19 +2,22 @@
 
 from __future__ import annotations
 
+import contextlib
 from datetime import timedelta
-from typing import TYPE_CHECKING
+from itertools import count
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from learnweave import LearnWeaveConfig
 from learnweave.config import GovernanceConfig, GovernancePolicy
 from learnweave.core import SourceKind
-from learnweave.core.models import ModelValidation, Provenance, RiskLevel
+from learnweave.core.models import ModelValidation, Provenance, RiskLevel, Volatility
 from learnweave.errors import (
     InvalidRequestError,
     ModelIntegrationError,
     NotFoundError,
+    StorageError,
 )
 from learnweave.evidence import AssessEvidenceRequest, RecordEvidenceRequest
 from learnweave.evidence.models import (
@@ -24,13 +27,21 @@ from learnweave.evidence.models import (
     VerificationStatus,
 )
 from learnweave.governance import AuditTrailRequest, ReviewDecision, ReviewKnowledgeRequest
+from learnweave.governance.policy import PolicyCheck, governance_changes, revised_status
 from learnweave.intelligence import (
     DiscoverPatternsRequest,
     GetPatternRequest,
     PatternStatus,
     PatternType,
 )
-from learnweave.knowledge import GetKnowledgeRequest, KnowledgeStatus, KnowledgeType
+from learnweave.knowledge import (
+    GetKnowledgeRequest,
+    KnowledgeArtifact,
+    KnowledgeHistoryRequest,
+    KnowledgeStatus,
+    KnowledgeType,
+    ListKnowledgeRequest,
+)
 from learnweave.knowledge.models import CandidateState, SynthesisMethod
 from learnweave.learning import (
     ListCandidatesRequest,
@@ -38,14 +49,13 @@ from learnweave.learning import (
     SynthesizeKnowledgeRequest,
 )
 from tests.conftest import MODEL
-from tests.support import SCOPE, START, provenance
+from tests.support import SCOPE, START, RacingRepository, approve, provenance
 from tests.test_assistant import ENTAILS, ScriptedNLI
 from tests.test_patterns import Scripted, draft, support
 
 if TYPE_CHECKING:
     from learnweave import LearnWeave
     from learnweave.intelligence import PatternDraft
-    from learnweave.knowledge.models import KnowledgeArtifact
     from learnweave.learning import SynthesisResult
     from tests.conftest import Factory
     from tests.support import Clock, ScriptedProvider
@@ -228,7 +238,7 @@ async def test_rejected_knowledge_is_superseded_by_a_newer_pattern_version(
             artifact_id=pending.id,
             expected_version=pending.version,
             decision=ReviewDecision.REJECT,
-            reviewer="lead",
+            principal="lead",
             reason="not convincing",
         )
     )
@@ -261,7 +271,7 @@ async def test_revisions_keep_usable_knowledge_only_while_policy_allows(harness:
         draft("x", risk=RiskLevel.HIGH, claim="Claim x held in 8 of 8 cases.")
     )
     assert reviewed.status is KnowledgeStatus.PENDING_REVIEW
-    assert reviewed.status_reason == "revised claim requires review"
+    assert reviewed.status_reason == "revision changed claim, risk, policy; review required"
     assert reviewed.policy == "strict"
 
     routed = await harness.only(
@@ -271,15 +281,85 @@ async def test_revisions_keep_usable_knowledge_only_while_policy_allows(harness:
     assert routed.status_reason == "meets policy strict; human review required"
 
 
-async def test_unchanged_wording_stays_active_even_when_review_is_required(
+async def test_risk_escalation_with_unchanged_wording_requires_review(
     harness: Harness,
 ) -> None:
     active = await harness.only(draft("x"))
 
     revised = await harness.only(draft("x", risk=RiskLevel.HIGH, support=support(matches=7)))
 
-    assert (revised.id, revised.status) == (active.id, KnowledgeStatus.ACTIVE)
+    assert (revised.id, revised.claim) == (active.id, active.claim)
+    assert revised.status is KnowledgeStatus.PENDING_REVIEW
     assert revised.risk is RiskLevel.HIGH
+    assert revised.status_reason == "revision changed risk, policy; review required"
+
+
+async def test_approved_knowledge_returns_to_review_when_only_volatility_changes(
+    harness: Harness,
+) -> None:
+    risky = draft("r", risk=RiskLevel.HIGH)
+    active = await approve(harness.lw, await harness.only(risky))
+    assert active.status is KnowledgeStatus.ACTIVE
+
+    revised = await harness.only(
+        risky.evolve(volatility=Volatility.VOLATILE, support=support(matches=7))
+    )
+
+    assert (revised.id, revised.claim, revised.representation) == (
+        active.id,
+        active.claim,
+        active.representation,
+    )
+    assert revised.status is KnowledgeStatus.PENDING_REVIEW
+    assert revised.status_reason == "revision changed volatility; review required"
+
+
+async def test_risk_reduction_into_a_policy_without_review_keeps_knowledge_usable(
+    harness: Harness,
+) -> None:
+    active = await approve(harness.lw, await harness.only(draft("r", risk=RiskLevel.HIGH)))
+
+    reduced = await harness.only(draft("r", risk=RiskLevel.LOW, support=support(matches=7)))
+
+    assert reduced.id == active.id
+    assert (reduced.status, reduced.policy) == (KnowledgeStatus.ACTIVE, "open")
+
+
+@pytest.mark.parametrize(
+    ("field", "change"),
+    [
+        ("risk", {"risk": RiskLevel.HIGH}),
+        ("volatility", {"volatility": Volatility.VOLATILE}),
+        ("dependencies", {"dependencies": {"runtime": "python 3.13"}}),
+        ("conditions", {"conditions": ({"attribute": "region", "value": "eu"},)}),
+        ("knowledge_type", {"knowledge_type": KnowledgeType.PROCEDURAL}),
+        ("policy", {"policy": "strict"}),
+        ("valid_from", {"temporal": {"valid_from": START + timedelta(days=1)}}),
+        ("valid_until", {"temporal": {"valid_until": START + timedelta(days=9)}}),
+        ("expires_at", {"temporal": {"expires_at": START + timedelta(days=9)}}),
+    ],
+)
+async def test_every_governance_significant_change_returns_active_knowledge_to_review(
+    harness: Harness, field: str, change: dict[str, object]
+) -> None:
+    active = await harness.only(draft("x"))
+    if "temporal" in change:
+        change = {"temporal": active.temporal.evolve(**change["temporal"])}  # type: ignore[arg-type]
+    revised = active.evolve(**change)
+    reviewing = GovernancePolicy(name="strict", **LENIENT)
+    check = PolicyCheck(reviewing, active.evidence, active.confidence, failures=())
+
+    assert governance_changes(active, revised) == (field,)
+    assert revised_status(active, revised, check) == (
+        KnowledgeStatus.PENDING_REVIEW,
+        f"revision changed {field}; review required",
+    )
+    assert revised_status(active, active.evolve(explanation="reworded"), check) == (
+        KnowledgeStatus.ACTIVE,
+        "revised; still meets policy",
+    )
+    failing = PolicyCheck(reviewing, active.evidence, active.confidence, failures=("too weak",))
+    assert revised_status(active, active, failing) == (KnowledgeStatus.PENDING_REVIEW, "too weak")
 
 
 async def test_critical_contradictions_suspend_revised_knowledge(harness: Harness) -> None:
@@ -297,7 +377,7 @@ async def test_critical_contradictions_suspend_revised_knowledge(harness: Harnes
 
     review = await harness.only(draft("x", risk=RiskLevel.HIGH, support=support(matches=6)))
     assert review.status is KnowledgeStatus.PENDING_REVIEW
-    assert review.status_reason == "revised claim requires review"
+    assert review.status_reason == "revision changed risk, policy; review required"
 
 
 async def test_active_knowledge_failing_a_stricter_policy_goes_back_to_review(
@@ -483,8 +563,10 @@ async def test_proposals_are_governed_like_synthesized_knowledge(harness: Harnes
     assert candidate.method is SynthesisMethod.HUMAN_AUTHORED
     assert candidate.artifact_id == active.id
 
+    repeated = await lw.learning.propose(proposal())
+    assert (repeated.id, repeated.version) == (active.id, active.version)
     with pytest.raises(InvalidRequestError, match="already been proposed"):
-        await lw.learning.propose(proposal())
+        await lw.learning.propose(proposal(explanation="A different rationale."))
 
     reused = await lw.learning.propose(
         proposal(
@@ -506,6 +588,23 @@ async def test_proposals_are_governed_like_synthesized_knowledge(harness: Harnes
 
     with pytest.raises(NotFoundError, match="referenced evidence"):
         await lw.learning.propose(proposal(claim="Unknown support.", evidence_ids=("evd_missing",)))
+
+
+async def test_a_proposal_racing_an_identical_one_returns_the_winner(make: Factory) -> None:
+    repository = RacingRepository()
+    lw = await make(repository=repository)
+    won: list[KnowledgeArtifact] = []
+
+    async def competitor() -> None:
+        won.append(await lw.learning.propose(proposal()))
+
+    repository.race = (KnowledgeArtifact.KIND, competitor)
+    proposed = await lw.learning.propose(proposal())
+    assert proposed == won[0]
+    history = await lw.knowledge.history(
+        KnowledgeHistoryRequest(scope=SCOPE, artifact_id=proposed.id)
+    )
+    assert [item.version for item in history] == list(range(1, proposed.version + 1))
 
 
 async def test_proposals_without_enough_independent_sources_stay_assessed(
@@ -531,7 +630,7 @@ async def test_proposals_without_enough_independent_sources_stay_assessed(
     [
         (
             {"provenance": Provenance(source_id="gpt", source_kind=SourceKind.MODEL)},
-            "model output cannot be proposed",
+            "model-derived content cannot be proposed",
         ),
         ({"evidence": ()}, "requires evidence"),
         (
@@ -558,3 +657,138 @@ async def test_inline_proposal_evidence_is_about_the_proposed_knowledge(
     (record,) = report.evidence
     assert active.evidence_ids == (record.id,)
     assert record.subject_ids == (active.id,)
+
+
+class FailAt:
+    """Fails the ``n``-th store commit once, then lets every commit through."""
+
+    def __init__(self, lw: LearnWeave, n: int, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.calls = 0
+        self.failed = False
+        store = lw._store
+        commit = store.commit
+
+        async def failing(operations: Any) -> None:
+            self.calls += 1
+            if self.calls == n:
+                self.failed = True
+                raise StorageError("storage unavailable")
+            await commit(operations)
+
+        monkeypatch.setattr(store, "commit", failing)
+
+
+async def snapshot(lw: LearnWeave) -> list[tuple[object, ...]]:
+    """Every artifact version and the audit trail of each, ignoring timestamps."""
+    state: list[tuple[object, ...]] = []
+    for artifact in await lw.knowledge.list(ListKnowledgeRequest(scope=SCOPE)):
+        history = await lw.knowledge.history(
+            KnowledgeHistoryRequest(scope=SCOPE, artifact_id=artifact.id)
+        )
+        trail = await lw.governance.audit_trail(
+            AuditTrailRequest(scope=SCOPE, subject_id=artifact.id)
+        )
+        state.append(
+            (
+                artifact.id,
+                tuple((v.version, v.status, v.status_reason) for v in history),
+                tuple(sorted(e.action for e in trail)),
+            )
+        )
+    candidates = await lw.learning.candidates(ListCandidatesRequest(scope=SCOPE))
+    state.append(tuple(sorted((c.id, c.artifact_id) for c in candidates)))
+    return sorted(state, key=repr)
+
+
+SYNTHESIZED = (draft("routine"), draft("risky", risk=RiskLevel.HIGH))
+
+
+async def test_a_failed_synthesis_write_is_recovered_by_retrying(
+    make: Factory, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    expected = None
+    for n in count(0):
+        detector = Scripted()
+        harness = Harness(await make(CONFIG, detectors=(detector,)), detector, clock)
+        if expected is None:
+            await harness.synthesize(*SYNTHESIZED)
+            expected = await snapshot(harness.lw)
+            continue
+        harness.detector.drafts = list(SYNTHESIZED)
+        await harness.lw.patterns.discover(DiscoverPatternsRequest(scope=SCOPE))
+        fault = FailAt(harness.lw, n, monkeypatch)
+        with contextlib.suppress(StorageError):
+            await harness.lw.learning.synthesize(SynthesizeKnowledgeRequest(scope=SCOPE))
+        if not fault.failed:
+            break
+        retried = await harness.lw.learning.synthesize(SynthesizeKnowledgeRequest(scope=SCOPE))
+        assert retried.resumed == ()
+        assert await snapshot(harness.lw) == expected, f"after a failure at commit {n}"
+        again = await harness.lw.learning.synthesize(SynthesizeKnowledgeRequest(scope=SCOPE))
+        assert (again.created, again.revised, again.resumed) == ((), (), ())
+        assert await snapshot(harness.lw) == expected
+    assert n > 2
+
+
+async def test_a_failed_proposal_write_is_recovered_by_retrying(
+    make: Factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    expected = None
+    for n in count(0):
+        lw = await make(CONFIG)
+        if expected is None:
+            await lw.learning.propose(proposal(risk=RiskLevel.HIGH))
+            expected = await snapshot(lw)
+            continue
+        fault = FailAt(lw, n, monkeypatch)
+        with contextlib.suppress(StorageError):
+            await lw.learning.propose(proposal(risk=RiskLevel.HIGH))
+        if not fault.failed:
+            break
+        retried = await lw.learning.propose(proposal(risk=RiskLevel.HIGH))
+        assert retried.status is KnowledgeStatus.PENDING_REVIEW
+        assert await snapshot(lw) == expected, f"after a failure at commit {n}"
+    assert n > 2
+
+
+async def test_knowledge_left_as_a_candidate_resumes_governance_on_retry(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A candidate whose routing never committed is assessed and routed on retry."""
+    from learnweave.learning.service import LearningService
+
+    monkeypatch.setattr(LearningService, "_routing", lambda self, artifact, check: ())
+    result = await harness.synthesize(draft("routine"), draft("risky", risk=RiskLevel.HIGH))
+    proposed = await harness.lw.learning.propose(proposal(risk=RiskLevel.HIGH))
+    assert proposed.status is KnowledgeStatus.CANDIDATE
+    monkeypatch.undo()
+    stalled = {artifact_id: await harness.artifact(artifact_id) for artifact_id in result.created}
+    assert {a.status for a in stalled.values()} == {KnowledgeStatus.CANDIDATE}
+
+    resumed = await harness.lw.learning.synthesize(SynthesizeKnowledgeRequest(scope=SCOPE))
+
+    assert sorted(resumed.resumed) == sorted(result.created)
+    assert (resumed.created, resumed.revised, resumed.unchanged) == ((), (), ())
+    statuses = {
+        (await harness.artifact(i)).subject: (await harness.artifact(i)).status
+        for i in result.created
+    }
+    assert statuses == {
+        "subject routine": KnowledgeStatus.ACTIVE,
+        "subject risky": KnowledgeStatus.PENDING_REVIEW,
+    }
+    again = await harness.lw.learning.synthesize(SynthesizeKnowledgeRequest(scope=SCOPE))
+    assert sorted(again.unchanged) == sorted(result.created)
+    assert again.resumed == ()
+
+    proposal_resumed = await harness.lw.learning.propose(proposal(risk=RiskLevel.HIGH))
+    assert proposal_resumed.status is KnowledgeStatus.PENDING_REVIEW
+    trail = await harness.lw.governance.audit_trail(
+        AuditTrailRequest(scope=SCOPE, subject_id=proposed.id)
+    )
+    assert [e.action for e in trail] == [
+        "knowledge.proposed",
+        "knowledge.assessed",
+        "knowledge.pending_review",
+    ]
+    assert (await harness.lw.learning.propose(proposal(risk=RiskLevel.HIGH))) == proposal_resumed

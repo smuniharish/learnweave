@@ -434,7 +434,9 @@ def test_pattern_caveats_cover_every_limitation(pattern: Pattern) -> None:
     risky = pattern.model_copy(
         update={
             "stability": pattern.stability.model_copy(update={"stable": False, "drift": 0.25}),
-            "support": pattern.support.model_copy(update={"model_assisted_share": 0.5}),
+            "support": pattern.support.model_copy(
+                update={"model_assisted_share": 0.5, "model_derived_share": 0.25}
+            ),
             "counter_experience_ids": ("exp_1", "exp_2"),
             "causal": False,
         }
@@ -442,7 +444,9 @@ def test_pattern_caveats_cover_every_limitation(pattern: Pattern) -> None:
     clean = pattern.model_copy(
         update={
             "stability": pattern.stability.model_copy(update={"stable": True}),
-            "support": pattern.support.model_copy(update={"model_assisted_share": 0.0}),
+            "support": pattern.support.model_copy(
+                update={"model_assisted_share": 0.0, "model_derived_share": 0.0}
+            ),
             "counter_experience_ids": (),
             "causal": True,
         }
@@ -455,6 +459,7 @@ def test_pattern_caveats_cover_every_limitation(pattern: Pattern) -> None:
         "This is an association; it does not establish causation.",
         "The pattern drifted by 25% over time.",
         "50% of supporting outcomes were model-assessed.",
+        "25% of supporting experiences were produced or extracted by a model.",
         "2 experiences contradict it.",
     )
     assert len(pattern_caveats(clean)) == 1

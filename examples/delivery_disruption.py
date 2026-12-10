@@ -92,6 +92,7 @@ def disruption(
         outcome=OutcomeInput(
             status=OutcomeStatus.SUCCESS if on_time >= 0.9 else OutcomeStatus.FAILURE,
             evaluator="route-planner",
+            provenance=Provenance(source_id="route-planner", source_kind=SourceKind.APPLICATION),
             metrics=(Metric(name="on_time_rate", value=on_time),),
         ),
     )
@@ -115,7 +116,7 @@ def approval(artifact: KnowledgeArtifact, reason: str) -> ReviewKnowledgeRequest
         artifact_id=artifact.id,
         expected_version=artifact.version,
         decision=ReviewDecision.APPROVE,
-        reviewer="regional-operations-manager",
+        principal="regional-operations-manager",
         reason=reason,
     )
 

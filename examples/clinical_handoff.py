@@ -25,6 +25,7 @@ from learnweave.config import SkillsConfig
 from learnweave.consumption import RetrieveKnowledgeRequest
 from learnweave.core import Provenance, SourceKind
 from learnweave.experiences import (
+    EvaluationMethod,
     ExperienceInput,
     ExperienceType,
     IngestExperiencesRequest,
@@ -61,6 +62,8 @@ def handoff(index: int, method: str, missed: int) -> ExperienceInput:
         outcome=OutcomeInput(
             status=OutcomeStatus.SUCCESS if missed == 0 else OutcomeStatus.FAILURE,
             evaluator="next-shift-audit",
+            method=EvaluationMethod.HUMAN,
+            provenance=Provenance(source_id="next-shift-audit", source_kind=SourceKind.HUMAN),
             metrics=(Metric(name="missed_tasks", value=missed),),
         ),
     )
@@ -98,7 +101,7 @@ async def main() -> None:
                 artifact_id=checklist.id,
                 expected_version=checklist.version,
                 decision=ReviewDecision.APPROVE,
-                reviewer="nursing-quality-lead",
+                principal="nursing-quality-lead",
                 reason="consistent with the ward handoff audit",
             )
         )

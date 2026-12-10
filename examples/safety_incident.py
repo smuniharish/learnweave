@@ -26,6 +26,7 @@ from learnweave.evidence import (
     RecordEvidenceRequest,
 )
 from learnweave.experiences import (
+    EvaluationMethod,
     ExperienceInput,
     ExperienceType,
     IngestExperiencesRequest,
@@ -66,7 +67,12 @@ def jam_cleared(index: int) -> ExperienceInput:
         provenance=Provenance(source_id=f"technician-{index % 4}", source_kind=SourceKind.HUMAN),
         external_id=f"jam-{index}",
         steps=STEPS,
-        outcome=OutcomeInput(status=OutcomeStatus.SUCCESS, evaluator="shift-supervisor"),
+        outcome=OutcomeInput(
+            status=OutcomeStatus.SUCCESS,
+            evaluator="shift-supervisor",
+            method=EvaluationMethod.HUMAN,
+            provenance=Provenance(source_id="shift-supervisor", source_kind=SourceKind.HUMAN),
+        ),
     )
 
 
@@ -114,7 +120,7 @@ async def main() -> None:
                 artifact_id=pending.id,
                 expected_version=pending.version,
                 decision=ReviewDecision.APPROVE,
-                reviewer="maintenance-manager",
+                principal="maintenance-manager",
                 reason="matches the work instruction",
             )
         )

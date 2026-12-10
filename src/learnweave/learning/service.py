@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Annotated, Self
 
 from pydantic import AwareDatetime, Field, model_validator
+from pydantic_core import to_jsonable_python
 
 from learnweave.core.models import (
     Condition,
@@ -14,6 +15,7 @@ from learnweave.core.models import (
     Label,
     Payload,
     Provenance,
+    ProvenanceOrigin,
     Request,
     RiskLevel,
     Scope,
@@ -24,12 +26,18 @@ from learnweave.core.models import (
     stable_id,
 )
 from learnweave.core.runtime import Action
-from learnweave.errors import InvalidRequestError, NotFoundError
+from learnweave.errors import (
+    AccessDeniedError,
+    ConflictError,
+    InvalidRequestError,
+    NotFoundError,
+)
 from learnweave.evidence.models import Evidence, EvidenceInput
 from learnweave.experiences.models import deleted_experiences, withdrawn
-from learnweave.governance.policy import routed_status
+from learnweave.governance.policy import revised_status, routed_status
 from learnweave.integrations.assistant import DraftedClaim
 from learnweave.intelligence.models import Pattern, PatternStatus, PatternType
+from learnweave.knowledge.ledger import Chain, Transition
 from learnweave.knowledge.models import (
     CandidateState,
     KnowledgeArtifact,
@@ -80,20 +88,25 @@ class SynthesisResult(FrozenModel):
         created: Artifacts created.
         revised: Artifacts that received a new version from a newer pattern version.
         unchanged: Artifacts already synthesized from the current pattern version.
+        resumed: Artifacts from the current pattern version whose entry into
+            governance had not completed and was resumed.
         skipped: Patterns skipped, with the reason.
     """
 
     created: tuple[str, ...] = ()
     revised: tuple[str, ...] = ()
     unchanged: tuple[str, ...] = ()
+    resumed: tuple[str, ...] = ()
     skipped: dict[str, str] = {}
 
 
 class ProposeKnowledgeRequest(Request):
-    """Propose human-authored knowledge backed by explicit evidence.
+    """Propose human- or system-authored knowledge backed by explicit evidence.
 
     The proposal is assessed and governed exactly like synthesized knowledge;
-    authorship alone never validates it.
+    authorship alone never validates it. Model-derived content, whatever
+    source kind it declares, cannot be proposed. Repeating a proposal returns
+    the existing knowledge, resuming its entry into governance if needed.
 
     Attributes:
         scope: Scope of the knowledge.
@@ -114,7 +127,9 @@ class ProposeKnowledgeRequest(Request):
         valid_from: Start of validity in the world.
         valid_until: End of validity in the world.
         expires_at: Explicit hard expiry.
-        provenance: Author of the claim; must not be a model.
+        provenance: Author of the claim; must not be model-derived. Human
+            authorship is refused when the authenticated principal is
+            identified as something other than a human.
     """
 
     scope: Scope
@@ -138,9 +153,10 @@ class ProposeKnowledgeRequest(Request):
 
     @model_validator(mode="after")
     def _human_authored(self) -> Self:
-        if self.provenance.source_kind is SourceKind.MODEL:
+        if self.provenance.model_derived:
             raise ValueError(
-                "model output cannot be proposed as knowledge; a person or system must author it"
+                "model-derived content cannot be proposed as knowledge; "
+                "a person or system must author it"
             )
         if not self.evidence and not self.evidence_ids:
             raise ValueError("a knowledge proposal requires evidence")
@@ -188,6 +204,7 @@ class LearningService:
         created: list[str] = []
         revised: list[str] = []
         unchanged: list[str] = []
+        resumed: list[str] = []
         skipped: dict[str, str] = {}
         actor = request.principal or "learnweave"
         deleted = await deleted_experiences(runtime.store, request.scope)
@@ -199,12 +216,18 @@ class LearningService:
                 continue
             existing = await self._ledger.find(request.scope, field="pattern", value=pattern.id)
             live = [artifact for artifact in existing if not artifact.status.is_terminal]
-            if any(pattern.version_id in artifact.source_pattern_ids for artifact in existing):
-                unchanged.extend(
-                    artifact.id
-                    for artifact in existing
-                    if pattern.version_id in artifact.source_pattern_ids
-                )
+            current = [
+                artifact
+                for artifact in existing
+                if pattern.version_id in artifact.source_pattern_ids
+            ]
+            if current:
+                for artifact in current:
+                    if artifact.status is KnowledgeStatus.CANDIDATE:
+                        await self._resume(artifact, actor)
+                        resumed.append(artifact.id)
+                    else:
+                        unchanged.append(artifact.id)
                 continue
             wording = await self._wording(pattern, enabled=request.model_wording)
             if live:
@@ -216,19 +239,34 @@ class LearningService:
             created=tuple(created),
             revised=tuple(revised),
             unchanged=tuple(dict.fromkeys(unchanged)),
+            resumed=tuple(resumed),
             skipped=skipped,
         )
 
     async def propose(self, request: ProposeKnowledgeRequest) -> KnowledgeArtifact:
-        """Record a human-authored claim and route it through governance."""
+        """Record an authored claim and route it through governance.
+
+        Repeating an identical proposal returns the existing knowledge and
+        resumes its entry into governance if an earlier attempt stopped
+        early; a different proposal of the same claim is refused.
+
+        Raises:
+            AccessDeniedError: Human authorship is claimed by a principal the
+                access policy identifies as something other than a human.
+            InvalidRequestError: The claim was already proposed differently.
+            NotFoundError: Referenced evidence does not exist.
+        """
         runtime = self._runtime
         await runtime.authorize(request.principal, request.scope, Action.WRITE, "learning.propose")
+        human = request.provenance.origin is ProvenanceOrigin.HUMAN_AUTHORED
+        if human and request.principal is not None:
+            identity = await runtime.identify(request.principal)
+            if identity is not None and identity.kind is not SourceKind.HUMAN:
+                raise AccessDeniedError(
+                    f"a {identity.kind.value} principal cannot propose human-authored knowledge"
+                )
         now = runtime.clock()
         artifact_id = stable_id("kn", request.scope.key, "proposal", request.claim, request.subject)
-        if await self._ledger.get(request.scope, artifact_id) is not None:
-            raise InvalidRequestError(
-                "this claim has already been proposed; reassess or supersede it instead"
-            )
         new_evidence = []
         for proposed in request.evidence:
             item = EvidenceInput.model_validate(
@@ -248,6 +286,9 @@ class LearningService:
         evidence_ids = tuple(
             dict.fromkeys((*request.evidence_ids, *(record.id for record in new_evidence)))
         )
+        actor = request.principal or request.provenance.source_id
+        if (existing_artifact := await self._ledger.get(request.scope, artifact_id)) is not None:
+            return await self._repeated(existing_artifact, request, evidence_ids, actor)
         await runtime.store.commit([Store.insert(record) for record in new_evidence])
         evidence = await self._assessor.evidence(
             request.scope, artifact_id=artifact_id, pattern_refs=(), evidence_ids=evidence_ids
@@ -270,7 +311,11 @@ class LearningService:
             source_experience_ids=request.experience_ids,
             source_pattern_ids=(),
             evidence_ids=evidence_ids,
-            method=SynthesisMethod.HUMAN_AUTHORED,
+            method=(
+                SynthesisMethod.HUMAN_AUTHORED
+                if request.provenance.origin is ProvenanceOrigin.HUMAN_AUTHORED
+                else SynthesisMethod.SYSTEM_AUTHORED
+            ),
             assessment=check.assessment,
             confidence=check.confidence,
             provenance=request.provenance,
@@ -310,12 +355,67 @@ class LearningService:
             ),
             policy=check.policy.name,
             provenance=request.provenance,
-            changed_by=request.principal or request.provenance.source_id,
+            changed_by=actor,
             created_at=now,
         )
-        return await self._enter_governance(
-            artifact, check, candidate, request.principal or request.provenance.source_id
+        try:
+            return await self._enter_governance(artifact, check, candidate, actor)
+        except ConflictError:
+            # A concurrent identical proposal won; anything else is a different proposal.
+            winner = await self._ledger.require(request.scope, artifact_id)
+            return await self._repeated(winner, request, evidence_ids, actor)
+
+    async def _repeated(
+        self,
+        existing: KnowledgeArtifact,
+        request: ProposeKnowledgeRequest,
+        evidence_ids: tuple[str, ...],
+        actor: str,
+    ) -> KnowledgeArtifact:
+        """Return the knowledge an identical earlier proposal created, resuming it if needed."""
+        first = await self._ledger.version(existing.scope, existing.id, 1)
+        proposed = (
+            request.knowledge_type,
+            request.category,
+            request.explanation,
+            request.representation,
+            request.conditions,
+            request.dependencies,
+            evidence_ids,
+            request.experience_ids,
+            request.risk,
+            request.volatility,
+            request.valid_from,
+            request.valid_until,
+            request.expires_at,
+            request.provenance,
         )
+        if first is None or fingerprint(to_jsonable_python(proposed)) != fingerprint(
+            to_jsonable_python(
+                (
+                    first.knowledge_type,
+                    first.category,
+                    first.explanation,
+                    first.representation,
+                    first.conditions,
+                    first.dependencies,
+                    first.evidence_ids,
+                    first.source_experience_ids,
+                    first.risk,
+                    first.volatility,
+                    first.temporal.valid_from,
+                    first.temporal.valid_until,
+                    first.temporal.expires_at,
+                    first.provenance,
+                )
+            )
+        ):
+            raise InvalidRequestError(
+                "this claim has already been proposed; reassess or supersede it instead"
+            )
+        if existing.status is KnowledgeStatus.CANDIDATE:
+            return await self._resume(existing, actor)
+        return existing
 
     async def candidates(self, request: ListCandidatesRequest) -> tuple[KnowledgeCandidate, ...]:
         """Return knowledge candidates, newest first."""
@@ -463,49 +563,55 @@ class LearningService:
         candidate: KnowledgeCandidate,
         actor: str,
     ) -> KnowledgeArtifact:
-        stored = await self._ledger.write(
-            artifact,
-            None,
-            action="knowledge.proposed",
-            actor=actor,
-            extra=[Store.insert(candidate)],
+        """Commit proposal, assessment, routing and any activation as one transaction."""
+        transitions = (
+            Transition(artifact, "knowledge.proposed"),
+            *self._routing(artifact, check),
         )
+        (stored,) = await self._ledger.commit(
+            [Chain(None, transitions)], actor=actor, extra=[Store.insert(candidate)]
+        )
+        return stored[-1]
+
+    async def _resume(self, artifact: KnowledgeArtifact, actor: str) -> KnowledgeArtifact:
+        """Finish governance entry of a candidate against current evidence and policy."""
+        check = await self._assessor.check_artifact(artifact)
+        base = artifact.evolve(
+            evidence=check.assessment, confidence=check.confidence, policy=check.policy.name
+        )
+        (stored,) = await self._ledger.commit(
+            [Chain(artifact, self._routing(base, check))], actor=actor
+        )
+        return stored[-1]
+
+    def _routing(self, artifact: KnowledgeArtifact, check: PolicyCheck) -> tuple[Transition, ...]:
+        """Return the transitions from candidate through assessment to the routed status."""
         status, reason = routed_status(check)
-        assessed = await self._ledger.write(
-            stored.evolve(
-                status=KnowledgeStatus.ASSESSED,
-                status_reason=reason
-                if status is KnowledgeStatus.ASSESSED
-                else "evidence assessed against policy",
-            ),
-            stored,
-            action="knowledge.assessed",
-            actor=actor,
-            reason=reason,
+        assessed = artifact.evolve(
+            status=KnowledgeStatus.ASSESSED,
+            status_reason=reason
+            if status is KnowledgeStatus.ASSESSED
+            else "evidence assessed against policy",
         )
+        transitions = [Transition(assessed, "knowledge.assessed", reason)]
         if status is KnowledgeStatus.ASSESSED:
-            return assessed
-        routed = await self._ledger.write(
-            assessed.evolve(status=status, status_reason=reason),
-            assessed,
-            action=f"knowledge.{status.value}",
-            actor=actor,
-            reason=reason,
-        )
+            return tuple(transitions)
+        routed = assessed.evolve(status=status, status_reason=reason)
+        transitions.append(Transition(routed, f"knowledge.{status.value}", reason))
         if status is KnowledgeStatus.VALIDATED and check.policy.auto_activate:
             reason = f"activated automatically by policy {check.policy.name}"
-            return await self._ledger.write(
-                routed.evolve(
-                    status=KnowledgeStatus.ACTIVE,
-                    status_reason=reason,
-                    temporal=self._validated(routed),
-                ),
-                routed,
-                action="knowledge.activated",
-                actor=actor,
-                reason=reason,
+            transitions.append(
+                Transition(
+                    routed.evolve(
+                        status=KnowledgeStatus.ACTIVE,
+                        status_reason=reason,
+                        temporal=self._validated(routed),
+                    ),
+                    "knowledge.activated",
+                    reason,
+                )
             )
-        return routed
+        return tuple(transitions)
 
     def _validated(self, artifact: KnowledgeArtifact) -> TemporalValidity:
         from learnweave.temporal.assessment import schedule
@@ -534,30 +640,7 @@ class LearningService:
             risk=pattern.risk,
             volatility=pattern.volatility,
         )
-        content_changed = fingerprint(
-            [claim, pattern.conditions, pattern.representation]
-        ) != fingerprint([current.claim, current.conditions, current.representation])
-        usable = current.status in {KnowledgeStatus.ACTIVE, KnowledgeStatus.VALIDATED}
-        if check.critical_contradiction and usable:
-            status, reason = KnowledgeStatus.SUSPENDED, "critical contradicting evidence"
-        elif usable and check.met and not (content_changed and check.policy.require_human_review):
-            status, reason = (
-                current.status,
-                "revised from a newer pattern version; still meets policy",
-            )
-        elif usable or current.status is KnowledgeStatus.SUSPENDED:
-            status = KnowledgeStatus.PENDING_REVIEW if check.met else KnowledgeStatus.ASSESSED
-            reason = "revised claim requires review" if check.met else "; ".join(check.failures)
-        else:
-            status, reason = routed_status(check)
-        if status is KnowledgeStatus.ASSESSED and current.status is KnowledgeStatus.SUSPENDED:
-            status = KnowledgeStatus.SUSPENDED
-        elif status is KnowledgeStatus.ASSESSED and current.status is KnowledgeStatus.ACTIVE:
-            # Active knowledge leaves use only through review, which records the policy failures.
-            status = KnowledgeStatus.PENDING_REVIEW
         revised = current.evolve(
-            status=status,
-            status_reason=reason,
             claim=claim,
             representation=pattern.representation,
             explanation=pattern.explanation,
@@ -569,12 +652,18 @@ class LearningService:
             confidence=check.confidence,
             risk=pattern.risk,
             volatility=pattern.volatility,
-            temporal=current.temporal.evolve(recorded_at=self._runtime.clock()),
             policy=check.policy.name,
             model=model,
         )
+        status, reason = revised_status(
+            current, revised, check, source="revised from a newer pattern version"
+        )
         await self._ledger.write(
-            revised, current, action="knowledge.revised", actor=actor, reason=reason
+            revised.evolve(status=status, status_reason=reason),
+            current,
+            action="knowledge.revised",
+            actor=actor,
+            reason=reason,
         )
         return current.id
 

@@ -8,6 +8,8 @@ freshness, applicability and effectiveness are separate values. Import from
 
 ::: learnweave.evidence.models.ClaimConfidence
 
+::: learnweave.evidence.models.EffectDirection
+
 ::: learnweave.evidence.models.Evidence
 
 ::: learnweave.evidence.models.EvidenceAssessment
@@ -22,8 +24,16 @@ freshness, applicability and effectiveness are separate values. Import from
 
 ::: learnweave.evidence.models.EvidenceType
 
+::: learnweave.evidence.models.ExcludedEvidence
+
+::: learnweave.evidence.models.ExclusionReason
+
 ::: learnweave.evidence.service.RecordEvidenceRequest
 
 ::: learnweave.evidence.service.RecordEvidenceResult
 
 ::: learnweave.evidence.models.Statistic
+
+::: learnweave.evidence.models.TrendDirection
+
+::: learnweave.evidence.models.TrendStatistic

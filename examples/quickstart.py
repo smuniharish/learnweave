@@ -47,6 +47,7 @@ def attempt(index: int) -> ExperienceInput:
         outcome=OutcomeInput(
             status=OutcomeStatus.SUCCESS if index != 3 else OutcomeStatus.FAILURE,
             evaluator="http-monitor",
+            provenance=Provenance(source_id="http-monitor", source_kind=SourceKind.TOOL),
         ),
     )
 
@@ -72,7 +73,7 @@ async def main() -> None:
                 artifact_id=candidate.id,
                 expected_version=candidate.version,
                 decision=ReviewDecision.APPROVE,
-                reviewer="sre-lead",
+                principal="sre-lead",
                 reason="matches the runbook",
             )
         )

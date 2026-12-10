@@ -24,9 +24,9 @@ example, `synthesize` is skipped when `discover` failed.
 
 | Property | How |
 | --- | --- |
-| Idempotency | With an `idempotency_key`, repeating a run returns the finished run instead of doing the work again. |
+| Idempotency | With an `idempotency_key`, repeating a run returns the finished run instead of doing the work again. The key is bound to the request (kind, time window, model wording and principal): reusing it for a different request raises `ConflictError`. |
 | Resumability | A run with a key that was interrupted (crash, cancellation, timeout) resumes from the start on the next call. The stages are idempotent, so the work already done is recognized, and `attempts` increments. |
-| Serialization | Runs in the same scope run one at a time. |
+| Serialization | Runs in the same scope run one at a time. A keyed run holds a lease of `run_timeout` plus a grace period, so another process repeating the key gets the running run back instead of running it twice, and takes over only after the lease expires. |
 | Timeouts | `limits.run_timeout` bounds the whole run, and `limits.operation_timeout` bounds each external call. A timed-out run ends `partial` if any stage completed, otherwise `failed`. |
 | Cancellation | Cancelling the calling task records the run as `cancelled` and re-raises. |
 | Retries | External calls (RetrievalLoom, AGSkillManager, the model endpoint) retry transient failures with bounded exponential backoff and random jitter, so many callers do not retry in lockstep. Permanent failures are not retried, and only operations that are safe to repeat are retried. |

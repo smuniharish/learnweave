@@ -16,6 +16,11 @@ from learnweave.core.runtime import AllowAllPolicy, Runtime
 from learnweave.errors import ConflictError, InvalidTransitionError, NotFoundError
 from learnweave.evaluation import RecordUsageRequest
 from learnweave.evidence.models import EvidenceInput, EvidenceType, VerificationStatus
+from learnweave.governance import (
+    ChangeLifecycleRequest,
+    LifecycleAction,
+    SupersedeKnowledgeRequest,
+)
 from learnweave.knowledge import (
     Applicability,
     ApplicabilityRequest,
@@ -28,11 +33,12 @@ from learnweave.knowledge import (
     UsageOutcome,
 )
 from learnweave.knowledge.applicability import assess_applicability
-from learnweave.knowledge.ledger import KnowledgeLedger
+from learnweave.knowledge.ledger import Chain, KnowledgeLedger, Transition
 from learnweave.knowledge.models import TemporalValidity
 from learnweave.learning import ProposeKnowledgeRequest
 from learnweave.repositories.base import Store
 from learnweave.repositories.memory import InMemoryRepository
+from learnweave.temporal import ReassessKnowledgeRequest, ReassessmentTrigger
 from tests.support import SCOPE, START, approve, provenance
 
 if TYPE_CHECKING:
@@ -136,6 +142,119 @@ async def test_knowledge_versions_are_readable_by_version_and_recording_time(
     assert now.status is KnowledgeStatus.ACTIVE
     with pytest.raises(NotFoundError, match="did not exist"):
         await lw.knowledge.as_of(as_of(proposed_at - timedelta(seconds=1)))
+
+
+async def test_every_version_records_when_it_entered_the_ledger(
+    lw: LearnWeave, clock: Clock
+) -> None:
+    created = clock()
+    pending = await propose(lw)
+    replacement = await propose(lw, "Drain the node and wait for zero connections.")
+    times = {"proposed": created}
+    for step, change in (
+        ("approved", None),
+        ("suspended", LifecycleAction.SUSPEND),
+        ("reactivated", LifecycleAction.REACTIVATE),
+    ):
+        clock.advance(hours=1)
+        times[step] = clock()
+        latest = await lw.knowledge.get(GetKnowledgeRequest(scope=SCOPE, artifact_id=pending.id))
+        if change is None:
+            await approve(lw, latest)
+        else:
+            await lw.governance.change(
+                ChangeLifecycleRequest(
+                    scope=SCOPE,
+                    artifact_id=pending.id,
+                    action=change,
+                    actor="sre-lead",
+                    principal="sre-lead",
+                    reason=step,
+                )
+            )
+    clock.advance(hours=1)
+    times["reassessed"] = clock()
+    await lw.temporal.reassess(
+        ReassessKnowledgeRequest(
+            scope=SCOPE,
+            trigger=ReassessmentTrigger.HUMAN,
+            reason="quarterly review",
+            artifact_ids=frozenset({pending.id}),
+            require_review=True,
+        )
+    )
+    await approve(
+        lw, await lw.knowledge.get(GetKnowledgeRequest(scope=SCOPE, artifact_id=pending.id))
+    )
+    await approve(lw, replacement)
+    clock.advance(hours=1)
+    times["superseded"] = clock()
+    await lw.governance.supersede(
+        SupersedeKnowledgeRequest(
+            scope=SCOPE,
+            artifact_id=pending.id,
+            replacement_id=replacement.id,
+            principal="sre-lead",
+            reason="wait for connections",
+        )
+    )
+    clock.advance(hours=-5)
+    await lw.governance.change(
+        ChangeLifecycleRequest(
+            scope=SCOPE,
+            artifact_id=replacement.id,
+            action=LifecycleAction.SUSPEND,
+            principal="sre-lead",
+            reason="clock went backwards",
+        )
+    )
+
+    history = await lw.knowledge.history(
+        KnowledgeHistoryRequest(scope=SCOPE, artifact_id=pending.id)
+    )
+    recorded = [version.temporal.recorded_at for version in history]
+    assert recorded == sorted(recorded)
+    assert {v.temporal.valid_from for v in history} == {history[0].temporal.valid_from}
+    by_status = {(v.status, v.temporal.recorded_at) for v in history}
+    assert {
+        (KnowledgeStatus.CANDIDATE, times["proposed"]),
+        (KnowledgeStatus.PENDING_REVIEW, times["proposed"]),
+        (KnowledgeStatus.ACTIVE, times["approved"]),
+        (KnowledgeStatus.SUSPENDED, times["suspended"]),
+        (KnowledgeStatus.ACTIVE, times["reactivated"]),
+        (KnowledgeStatus.PENDING_REVIEW, times["reassessed"]),
+        (KnowledgeStatus.SUPERSEDED, times["superseded"]),
+    } <= by_status
+    replaced = await lw.knowledge.history(
+        KnowledgeHistoryRequest(scope=SCOPE, artifact_id=replacement.id)
+    )
+    assert replaced[-1].status is KnowledgeStatus.SUSPENDED
+    assert replaced[-1].temporal.recorded_at == times["superseded"]
+
+    async def at(moment: object) -> KnowledgeArtifact:
+        return await lw.knowledge.as_of(
+            KnowledgeAsOfRequest.model_validate(
+                {"scope": SCOPE, "artifact_id": pending.id, "recorded_at": moment}
+            )
+        )
+
+    with pytest.raises(NotFoundError, match="did not exist"):
+        await at(created - timedelta(microseconds=1))
+    same_instant = [v for v in history if v.temporal.recorded_at == created]
+    assert len(same_instant) > 1
+    assert (await at(created)).version == max(v.version for v in same_instant)
+    for step, status in (
+        ("approved", KnowledgeStatus.ACTIVE),
+        ("suspended", KnowledgeStatus.SUSPENDED),
+        ("reactivated", KnowledgeStatus.ACTIVE),
+        ("reassessed", KnowledgeStatus.ACTIVE),
+    ):
+        between = await at(times[step] + timedelta(minutes=30))
+        assert between.status is status
+        assert between.temporal.recorded_at <= times[step] + timedelta(minutes=30)
+        before = await at(times[step] - timedelta(microseconds=1))
+        assert before.temporal.recorded_at < times[step]
+    assert (await at(times["superseded"] + timedelta(days=365))).version == history[-1].version
 
 
 async def test_knowledge_lists_filter_by_status_type_and_subject(
@@ -296,6 +415,24 @@ async def test_ledger_enforces_lifecycle_transitions(
     )
     with pytest.raises(InvalidTransitionError, match="in status rejected cannot change"):
         await ledger.write(rejected, rejected, action="edit", actor="tester")
+
+
+async def test_ledger_chains_continue_one_artifact(ledger: KnowledgeLedger, lw: LearnWeave) -> None:
+    stored = await ledger.write(await candidate(lw), None, action="proposed", actor="a")
+    other = stored.evolve(id="kn_other", status=KnowledgeStatus.ASSESSED)
+    with pytest.raises(InvalidTransitionError, match="must continue the same artifact"):
+        await ledger.write(other, stored, action="assessed", actor="a")
+    seen: list[int] = []
+
+    async def recorder(previous: KnowledgeArtifact | None, current: KnowledgeArtifact) -> None:
+        seen.append(current.version)
+
+    ledger.subscribe(recorder)
+    assessed = Transition(stored.evolve(status=KnowledgeStatus.ASSESSED), "assessed")
+    # A chain without transitions stores and announces nothing.
+    results = await ledger.commit([Chain(stored, ()), Chain(stored, (assessed,))], actor="a")
+    assert [[item.version for item in chain] for chain in results] == [[], [2]]
+    assert seen == [2]
 
 
 async def test_ledger_detects_concurrent_writers(ledger: KnowledgeLedger, lw: LearnWeave) -> None:

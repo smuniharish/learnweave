@@ -107,7 +107,11 @@ class KnowledgeService:
         return tuple(versions)
 
     async def as_of(self, request: KnowledgeAsOfRequest) -> KnowledgeArtifact:
-        """Return the version that was current at ``recorded_at``.
+        """Return the version that was current at system time ``recorded_at``.
+
+        Versions are selected by when they entered the ledger, never by
+        their world validity, so a version recorded later is never returned;
+        versions recorded at the same instant are ordered by version number.
 
         Raises:
             NotFoundError: The knowledge did not exist yet at that time.
@@ -115,11 +119,14 @@ class KnowledgeService:
         await self._runtime.authorize(
             request.principal, request.scope, Action.READ, "knowledge.as_of"
         )
-        versions = [
-            artifact
-            for artifact in await self._ledger.history(request.scope, request.artifact_id)
-            if artifact.temporal.recorded_at <= request.recorded_at
-        ]
+        versions = sorted(
+            (
+                artifact
+                for artifact in await self._ledger.history(request.scope, request.artifact_id)
+                if artifact.temporal.recorded_at <= request.recorded_at
+            ),
+            key=lambda artifact: (artifact.temporal.recorded_at, artifact.version),
+        )
         if not versions:
             raise NotFoundError("knowledge did not exist at that time")
         return versions[-1]

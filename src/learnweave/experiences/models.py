@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from datetime import UTC
 from enum import StrEnum
 from typing import TYPE_CHECKING, Annotated, ClassVar, Self, override
 
@@ -15,10 +16,11 @@ from learnweave.core.models import (
     Label,
     Payload,
     Provenance,
+    ProvenanceOrigin,
     SafeMetadata,
-    SourceKind,
     Text,
 )
+from learnweave.core.runtime import LearnWeaveEvent
 from learnweave.repositories.base import IndexValues, Record, index_of
 
 if TYPE_CHECKING:
@@ -155,12 +157,36 @@ class ObservationInput(FrozenModel):
 
     @model_validator(mode="after")
     def _no_self_verified_inference(self) -> Self:
-        machine = self.basis is ObservationBasis.INFERRED or (
-            self.provenance is not None and self.provenance.source_kind is SourceKind.MODEL
-        )
-        if machine and self.verification is VerificationStatus.VERIFIED:
-            raise ValueError("inferred or model-produced observations cannot start verified")
+        if problem := self_verification_problem(self.basis, self.provenance, self.verification):
+            raise ValueError(problem)
         return self
+
+
+def occurred_key(moment: datetime) -> str:
+    """Return the fixed-width UTC form of ``moment``, whose text order is time order."""
+    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def self_verification_problem(
+    basis: ObservationBasis, provenance: Provenance | None, verification: VerificationStatus
+) -> str | None:
+    """Return why an observation cannot be recorded as already verified, if it cannot.
+
+    Inferred observations and observations produced or extracted by a model
+    or an agent are never verified by their own producer; an independent
+    verifier must verify them later.
+    """
+    if verification is not VerificationStatus.VERIFIED:
+        return None
+    if basis is ObservationBasis.INFERRED:
+        return "inferred observations cannot start verified"
+    if provenance is None:
+        # Checked again against the provenance the observation inherits.
+        return None
+    origin = provenance.origin
+    if origin.model_derived or origin is ProvenanceOrigin.AGENT_GENERATED:
+        return f"{origin.value} observations cannot start verified"
+    return None
 
 
 class OutcomeInput(FrozenModel):
@@ -181,6 +207,26 @@ class OutcomeInput(FrozenModel):
     metrics: Annotated[tuple[Metric, ...], Field(max_length=64)] = ()
     summary: Text | None = None
     provenance: Provenance | None = None
+
+    @model_validator(mode="after")
+    def _human_evaluation_is_human(self) -> Self:
+        if self.provenance is not None and (
+            problem := evaluation_problem(self.method, self.provenance)
+        ):
+            raise ValueError(problem)
+        return self
+
+
+def evaluation_problem(method: EvaluationMethod, provenance: Provenance) -> str | None:
+    """Return why an outcome's evaluation method contradicts its provenance, if it does.
+
+    A ``human`` evaluation must come from human-authored provenance, so model
+    or agent judgement is never disguised as a human one.
+    """
+    origin = provenance.origin
+    if method is EvaluationMethod.HUMAN and origin is not ProvenanceOrigin.HUMAN_AUTHORED:
+        return f"a human evaluation cannot have {origin.value} provenance"
+    return None
 
 
 class ExperienceInput(FrozenModel):
@@ -218,6 +264,23 @@ class ExperienceInput(FrozenModel):
     observations: Annotated[tuple[ObservationInput, ...], Field(max_length=200)] = ()
     outcome: OutcomeInput | None = None
     metadata: SafeMetadata = {}
+
+    @model_validator(mode="after")
+    def _inherited_provenance_is_consistent(self) -> Self:
+        for observation in self.observations:
+            if observation.provenance is None and (
+                problem := self_verification_problem(
+                    observation.basis, self.provenance, observation.verification
+                )
+            ):
+                raise ValueError(problem)
+        if (
+            self.outcome is not None
+            and self.outcome.provenance is None
+            and (problem := evaluation_problem(self.outcome.method, self.provenance))
+        ):
+            raise ValueError(problem)
+        return self
 
 
 class Experience(Record):
@@ -265,6 +328,7 @@ class Experience(Record):
             execution=self.execution_ref,
             actor=self.actor_ref,
             source=self.provenance.source_id,
+            occurred=occurred_key(self.occurred_at),
         )
 
 
@@ -373,6 +437,61 @@ class DeletedExperience(Record):
     affected_patterns: tuple[str, ...] = ()
     affected_artifacts: tuple[str, ...] = ()
     resolved: bool = False
+
+
+class DeliveryState(StrEnum):
+    """Delivery state of a durable event."""
+
+    PENDING = "pending"
+    DELIVERED = "delivered"
+
+
+class DeletionEvent(Record):
+    """Durable, content-free announcement that an experience was deleted.
+
+    It is written in the same transaction as the deletion, so the deletion
+    cannot commit without it (a transactional outbox). It is marked
+    delivered only after the configured event sink acknowledged it by
+    returning normally; until then every delivery attempt retries it, also
+    after a process restart. Delivery is at least once: consumers deduplicate
+    by the event's stable ``id``.
+
+    Attributes:
+        experience_id: The deleted experience.
+        deleted_at: When the deletion committed.
+        reason: Reason code recorded with the deletion.
+        state: Whether the sink acknowledged the event.
+        attempts: Delivery attempts so far.
+        last_attempt_at: When delivery was last attempted.
+        last_error: Error type of the last failed attempt; never its message,
+            which could echo content.
+        delivered_at: When the sink acknowledged the event.
+    """
+
+    KIND: ClassVar[str] = "deletion_event"
+    experience_id: Identifier
+    deleted_at: AwareDatetime
+    reason: DeletionReason
+    state: DeliveryState = DeliveryState.PENDING
+    attempts: Annotated[int, Field(ge=0)] = 0
+    last_attempt_at: AwareDatetime | None = None
+    last_error: Label | None = None
+    delivered_at: AwareDatetime | None = None
+
+    @override
+    def index_values(self) -> IndexValues:
+        return index_of(state=self.state.value, experience=self.experience_id)
+
+    def event(self) -> LearnWeaveEvent:
+        """Return the ``experience.deleted`` event this record announces."""
+        return LearnWeaveEvent(
+            id=self.id,
+            type="experience.deleted",
+            scope=self.scope,
+            subject_id=self.experience_id,
+            occurred_at=self.deleted_at,
+            data={"reason": self.reason.value},
+        )
 
 
 async def deleted_experiences(store: Store, scope: Scope) -> dict[str, datetime]:

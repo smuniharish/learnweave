@@ -15,6 +15,8 @@ index reconciliation. Import from `learnweave.consumption`.
 
 ::: learnweave.consumption.service.ReconcileReport
 
+::: learnweave.consumption.service.ReconciliationStatus
+
 ::: learnweave.consumption.service.RetrievalReference
 
 ::: learnweave.consumption.service.RetrieveKnowledgeRequest
