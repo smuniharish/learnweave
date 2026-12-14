@@ -23,7 +23,7 @@ from learnweave.core.models import (
     RiskLevel,
     Volatility,
 )
-from learnweave.evidence.models import TrendDirection, TrendStatistic, fit_trend
+from learnweave.evidence.models import OutcomePolarity, TrendDirection, TrendStatistic, fit_trend
 from learnweave.experiences.models import (
     EvaluationMethod,
     ExperienceType,
@@ -115,6 +115,7 @@ def _support(
     rate: float | None = None,
     baseline_size: int = 0,
     trend: TrendStatistic | None = None,
+    polarity: OutcomePolarity = OutcomePolarity.NEUTRAL,
 ) -> SupportStatistics:
     observed = len(matches) / sample_size if rate is None else rate
     model_assisted = sum(
@@ -140,6 +141,7 @@ def _support(
         model_derived_share=round(model_derived / len(matches), 6) if matches else 0.0,
         verified_share=round(verified / len(matches), 6) if matches else 0.0,
         trend=trend,
+        polarity=polarity,
     )
 
 
@@ -231,6 +233,10 @@ def _knowledge_type(attribute: str, polarity: KnowledgeType) -> KnowledgeType:
 
 def _percent(value: float) -> str:
     return f"{value:.0%}"
+
+
+_POLARITY = {"success": OutcomePolarity.BENEFICIAL, "failure": OutcomePolarity.HARMFUL}
+"""Outcome polarity of the rate an outcome-association draft reports."""
 
 
 class OutcomeAssociationDetector(PatternDetector):
@@ -358,7 +364,14 @@ class OutcomeAssociationDetector(PatternDetector):
             conditions=conditions,
             experience_ids=_refs(matches),
             counter_experience_ids=_refs(counter),
-            support=_support(matches, len(group), baseline, rate, baseline_size),
+            support=_support(
+                matches,
+                len(group),
+                baseline,
+                rate,
+                baseline_size,
+                polarity=_POLARITY[polarity],
+            ),
             stability=_stability(group, flag, context.drift_threshold),
             detection=Detection(
                 detector=self.name,
@@ -454,7 +467,13 @@ class OutcomeAssociationDetector(PatternDetector):
                     conditions=(condition,),
                     experience_ids=_refs(matches),
                     counter_experience_ids=_refs(view for view in group if not _is_failure(view)),
-                    support=_support(matches, len(group), baseline, baseline_size=len(rest)),
+                    support=_support(
+                        matches,
+                        len(group),
+                        baseline,
+                        baseline_size=len(rest),
+                        polarity=OutcomePolarity.HARMFUL,
+                    ),
                     stability=_stability(group, _is_failure, context.drift_threshold),
                     detection=Detection(
                         detector=self.name,
@@ -599,6 +618,7 @@ class ProcedureDetector(PatternDetector):
                 len(attempts),
                 None if baseline is None else (baseline if success else 1 - baseline),
                 baseline_size=baseline_size,
+                polarity=OutcomePolarity.BENEFICIAL if success else OutcomePolarity.HARMFUL,
             ),
             stability=_stability(attempts, flag, context.drift_threshold),
             detection=Detection(
@@ -917,7 +937,7 @@ class CriticalEventDetector(PatternDetector):
                     representation={"category": category, "occurrences": len(views)},
                     conditions=conditions,
                     experience_ids=_refs(views),
-                    support=_support(views, len(views)),
+                    support=_support(views, len(views), polarity=OutcomePolarity.HARMFUL),
                     stability=StabilityAssessment(
                         early_rate=None, late_rate=None, drift=0.0, stable=True
                     ),
@@ -991,7 +1011,13 @@ class TemporalDetector(PatternDetector):
                     conditions=(condition,),
                     experience_ids=_refs(matches),
                     counter_experience_ids=_refs(view for view in group if not _is_failure(view)),
-                    support=_support(matches, len(group), baseline, baseline_size=len(rest)),
+                    support=_support(
+                        matches,
+                        len(group),
+                        baseline,
+                        baseline_size=len(rest),
+                        polarity=OutcomePolarity.HARMFUL,
+                    ),
                     stability=_stability(group, _is_failure, context.drift_threshold),
                     detection=Detection(
                         detector=self.name, method="time_window_rate", parameters={"window": label}

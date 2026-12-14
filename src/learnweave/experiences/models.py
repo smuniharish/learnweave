@@ -423,11 +423,13 @@ class DeletedExperience(Record):
         deleted_at: When the experience was deleted.
         reason: Reason code recorded with the deletion.
         actor: Pseudonymous reference to who requested it; see
-            [deletion_actor][learnweave.experiences.models.deletion_actor].
+            [deletion_actor][learnweave.experiences.deletion_actor].
         affected_patterns: Patterns re-evaluated because of the deletion.
         affected_artifacts: Knowledge reassessed because of the deletion.
-        resolved: Whether downstream knowledge has been reassessed; an
-            unresolved tombstone is resumed by repeating the deletion.
+        pending_patterns: Affected patterns not yet reassessed from the
+            complete surviving history; see `PatternStatus.PENDING_REASSESSMENT`.
+        resolved: Whether affected patterns and downstream knowledge have been
+            reassessed; an unresolved tombstone is resumed by repeating the deletion.
     """
 
     KIND: ClassVar[str] = "deleted_experience"
@@ -436,6 +438,7 @@ class DeletedExperience(Record):
     actor: Identifier
     affected_patterns: tuple[str, ...] = ()
     affected_artifacts: tuple[str, ...] = ()
+    pending_patterns: tuple[str, ...] = ()
     resolved: bool = False
 
 

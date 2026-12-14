@@ -16,7 +16,7 @@ from learnweave.core.models import (
     Text,
     Volatility,
 )
-from learnweave.evidence.models import TrendStatistic
+from learnweave.evidence.models import OutcomePolarity, TrendStatistic
 from learnweave.knowledge.types import KnowledgeType
 from learnweave.repositories.base import IndexValues, Record, index_of
 
@@ -54,6 +54,9 @@ class PatternStatus(StrEnum):
     """Accepted as a real regularity, but not suitable for knowledge synthesis."""
     ELIGIBLE_FOR_SYNTHESIS = "eligible_for_synthesis"
     """Accepted and suitable for synthesizing a knowledge candidate."""
+    PENDING_REASSESSMENT = "pending_reassessment"
+    """Supporting experiences were deleted and the surviving history has not yet
+    been reassessed completely; not usable for synthesis until it is."""
     SUPERSEDED = "superseded"
     RETIRED = "retired"
 
@@ -78,6 +81,8 @@ class SupportStatistics(FrozenModel):
             involvement, and a human evaluated the outcome, a system other than
             the producer measured it directly, or a direct observation was verified.
         trend: Least-squares fit, for trend patterns only.
+        polarity: What a higher ``rate`` means for outcomes: beneficial for a
+            success rate, harmful for a failure rate, neutral otherwise.
     """
 
     sample_size: Annotated[int, Field(ge=1)]
@@ -92,6 +97,7 @@ class SupportStatistics(FrozenModel):
     model_derived_share: Fraction = 0.0
     verified_share: Fraction = 0.0
     trend: TrendStatistic | None = None
+    polarity: OutcomePolarity = OutcomePolarity.NEUTRAL
 
 
 class StabilityAssessment(FrozenModel):

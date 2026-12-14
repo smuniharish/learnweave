@@ -3,48 +3,48 @@
 Promotion eligibility, opportunities, proposals, links to AGSkillManager
 skills, and the `SkillGateway` extension point. Import from `learnweave.skills`.
 
-::: learnweave.skills.models.ApprovalState
+::: learnweave.skills.ApprovalState
 
-::: learnweave.skills.service.AutoPromotionReport
+::: learnweave.skills.AutoPromotionReport
 
-::: learnweave.skills.service.DecideProposalRequest
+::: learnweave.skills.DecideProposalRequest
 
-::: learnweave.skills.service.IdentifyOpportunitiesRequest
+::: learnweave.skills.IdentifyOpportunitiesRequest
 
-::: learnweave.skills.service.ListOpportunitiesRequest
+::: learnweave.skills.ListOpportunitiesRequest
 
-::: learnweave.skills.service.ListProposalsRequest
+::: learnweave.skills.ListProposalsRequest
 
-::: learnweave.skills.service.ListSkillLinksRequest
+::: learnweave.skills.ListSkillLinksRequest
 
-::: learnweave.skills.models.OpportunityState
+::: learnweave.skills.OpportunityState
 
-::: learnweave.skills.service.PromoteSkillRequest
+::: learnweave.skills.PromoteSkillRequest
 
-::: learnweave.skills.service.PromotionResult
+::: learnweave.skills.PromotionResult
 
-::: learnweave.skills.service.ProposeSkillRequest
+::: learnweave.skills.ProposeSkillRequest
 
-::: learnweave.skills.service.ReconcileSkillsRequest
+::: learnweave.skills.ReconcileSkillsRequest
 
-::: learnweave.skills.service.SkillCapabilityStatus
+::: learnweave.skills.SkillCapabilityStatus
 
-::: learnweave.skills.service.SkillCapabilityStatusRequest
+::: learnweave.skills.SkillCapabilityStatusRequest
 
-::: learnweave.skills.models.SkillEligibility
+::: learnweave.skills.SkillEligibility
 
-::: learnweave.skills.service.SkillEligibilityRequest
+::: learnweave.skills.SkillEligibilityRequest
 
-::: learnweave.skills.gateway.SkillGateway
+::: learnweave.skills.SkillGateway
 
-::: learnweave.skills.models.SkillLink
+::: learnweave.skills.SkillLink
 
-::: learnweave.skills.models.SkillOpportunity
+::: learnweave.skills.SkillOpportunity
 
-::: learnweave.skills.models.SkillPromotionProposal
+::: learnweave.skills.SkillPromotionProposal
 
-::: learnweave.skills.service.SkillReconcileReport
+::: learnweave.skills.SkillReconcileReport
 
-::: learnweave.skills.gateway.SkillState
+::: learnweave.skills.SkillState
 
-::: learnweave.skills.models.SyncStatus
+::: learnweave.skills.SyncStatus

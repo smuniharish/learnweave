@@ -74,12 +74,10 @@ class _ConflictError(Exception):
 class SQLiteRepository(Repository):
     """Repository persisted in one SQLite database file.
 
-    Uses write-ahead logging with ``synchronous=FULL``, foreign keys and
-    ``BEGIN IMMEDIATE`` transactions; every `commit` batch is one transaction. Calls run in a
-    worker thread and are serialized, which keeps the event loop responsive;
-    a call whose caller is cancelled still finishes, or rolls back, before
-    the next call starts. Schema changes are applied by numbered migrations
-    recorded in ``schema_migrations``.
+    Every `commit` batch is one durable, atomic transaction. Calls are
+    serialized off the event loop, which keeps it responsive; a call whose
+    caller is cancelled still finishes, or rolls back, before the next call
+    starts. The schema is upgraded automatically when the database is opened.
 
     A new database file is created readable and writable by its owner only
     where the platform supports POSIX permissions, and new parent

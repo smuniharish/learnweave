@@ -261,6 +261,9 @@ class DeletionImpact(FrozenModel):
         retired_patterns: Patterns retired because the surviving experiences
             no longer support them.
         affected_artifacts: Knowledge flagged for reassessment.
+        pending_patterns: Affected patterns left pending reassessment because
+            more than ``max_reassessment_records`` experiences survive; repeat
+            the deletion with a higher bound to complete it.
         events_pending: ``experience.deleted`` events of this request that the
             event sink has not acknowledged yet; retry them with
             ``deliver_deletion_events``.
@@ -273,6 +276,7 @@ class DeletionImpact(FrozenModel):
     already_deleted: tuple[str, ...] = ()
     revised_patterns: tuple[str, ...] = ()
     retired_patterns: tuple[str, ...] = ()
+    pending_patterns: tuple[str, ...] = ()
     events_pending: tuple[str, ...] = ()
 
 

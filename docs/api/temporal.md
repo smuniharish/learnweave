@@ -2,20 +2,20 @@
 
 Freshness, due reviews and reassessment. Import from `learnweave.temporal`.
 
-::: learnweave.temporal.service.DueReview
+::: learnweave.temporal.DueReview
 
-::: learnweave.temporal.service.DueReviewsRequest
+::: learnweave.temporal.DueReviewsRequest
 
-::: learnweave.temporal.service.FreshnessRequest
+::: learnweave.temporal.FreshnessRequest
 
-::: learnweave.temporal.service.ReassessKnowledgeRequest
+::: learnweave.temporal.ReassessKnowledgeRequest
 
-::: learnweave.temporal.service.Reassessment
+::: learnweave.temporal.Reassessment
 
-::: learnweave.temporal.service.ReassessmentDecision
+::: learnweave.temporal.ReassessmentDecision
 
-::: learnweave.temporal.service.ReassessmentHistoryRequest
+::: learnweave.temporal.ReassessmentHistoryRequest
 
-::: learnweave.temporal.service.ReassessmentResult
+::: learnweave.temporal.ReassessmentResult
 
-::: learnweave.temporal.service.ReassessmentTrigger
+::: learnweave.temporal.ReassessmentTrigger

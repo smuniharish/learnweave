@@ -9,11 +9,11 @@ from learnweave.intelligence.models import Pattern
 from learnweave.temporal.service import ReassessmentTrigger
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Awaitable, Callable, Iterable
 
     from learnweave.core.models import Scope
     from learnweave.core.runtime import Runtime
-    from learnweave.experiences.models import ExperienceView
+    from learnweave.experiences.service import Population
     from learnweave.intelligence.service import PatternWriter
     from learnweave.knowledge.ledger import KnowledgeLedger
     from learnweave.repositories.base import Operation
@@ -32,6 +32,8 @@ class DeletionPlan:
         patterns: Patterns that referenced a deleted experience, by experience.
         revised: Patterns recomputed from the surviving experiences.
         retired: Patterns the surviving experiences no longer support.
+        pending: Patterns left pending reassessment because the surviving
+            history could not be loaded completely.
         artifacts: Knowledge derived from the deleted experiences or affected patterns.
     """
 
@@ -39,6 +41,7 @@ class DeletionPlan:
     patterns: dict[str, tuple[str, ...]] = field(default_factory=dict)
     revised: tuple[str, ...] = ()
     retired: tuple[str, ...] = ()
+    pending: tuple[str, ...] = ()
     artifacts: tuple[str, ...] = ()
 
 
@@ -61,15 +64,23 @@ class RetentionService:
         self,
         scope: Scope,
         deleted: frozenset[str],
-        survivors: Sequence[ExperienceView],
+        survivors: Callable[[], Awaitable[Population]],
         *,
+        retry: Iterable[str] = (),
         actor: str,
         reason: str,
     ) -> DeletionPlan:
         """Return the pattern operations and knowledge affected by deleting ``deleted``.
 
-        ``survivors`` are the experiences that remain after the deletion; deleted
-        experiences never contribute to recomputed support.
+        ``survivors`` loads the experiences that remain after the deletion; it
+        is called only when a pattern is affected, and deleted experiences
+        never contribute to recomputed support. ``retry`` adds patterns an
+        earlier deletion left pending reassessment.
+
+        Patterns are recomputed only from the complete surviving history.
+        When it exceeds ``max_reassessment_records``, judging them on part of
+        it could wrongly retire or revise them, so they are left pending
+        reassessment instead and reported in `DeletionPlan.pending`.
         """
         store = self._runtime.store
         by_experience: dict[str, tuple[str, ...]] = {}
@@ -90,9 +101,29 @@ class RetentionService:
                     scope, field="experience", value=experience_id
                 )
             )
-        affected = {pattern for ids in by_experience.values() for pattern in ids}
+        affected = {pattern for ids in by_experience.values() for pattern in ids} | set(retry)
+        if not affected:
+            return DeletionPlan(patterns=by_experience, artifacts=tuple(sorted(artifacts)))
+        population = await survivors()
+        if not population.complete:
+            bound = self._runtime.config.limits.max_reassessment_records
+            operations, pending = await self._writer.suspend(
+                scope,
+                affected,
+                actor=actor,
+                reason=(
+                    f"supporting experiences were deleted ({reason}); more than {bound} "
+                    "experiences survive, so reassessment from the complete history is pending"
+                ),
+            )
+            return DeletionPlan(
+                operations=operations,
+                patterns=by_experience,
+                pending=pending,
+                artifacts=tuple(sorted(artifacts)),
+            )
         operations, revised, retired = await self._writer.reevaluate(
-            scope, affected, survivors, actor=actor, reason=reason
+            scope, affected, population.views, actor=actor, reason=reason
         )
         return DeletionPlan(
             operations=operations,

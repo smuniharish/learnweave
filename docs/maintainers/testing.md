@@ -10,6 +10,9 @@ gateway where ranking is not under test, and a scripted model provider.
 | --- | --- |
 | `test_core.py`, `test_repositories.py` | Identifiers, scope, redaction, and the in-memory and SQLite repositories, including migrations and retention. |
 | `test_experiences.py` ... `test_evaluation.py` | One file per domain: experiences, patterns, detectors, learning, evidence, knowledge, governance, temporal, consumption and evaluation. |
+| `test_deletion.py`, `test_deletion_events.py` | Deletion and pattern reassessment over the complete surviving history, including histories larger than the run limits, paging failures, pending reassessment and retries; the deletion event outbox. |
+| `test_claims.py`, `test_provenance.py`, `test_security.py` | Fact preservation in reworded model claims; the provenance classification of human authorship; access control, isolation and production defaults. |
+| `test_exports.py` | Every exported name resolves, is unique and is documented, and every documented import path resolves. |
 | `test_orchestration.py`, `test_end_to_end.py`, `test_api.py` | Learning runs, retries and partial failures; whole-flow scenarios; the facade lifecycle. |
 | `test_retrievalloom.py` | The RetrievalLoom adapter against a real in-process RetrievalLoom engine. |
 | `test_skills.py`, `test_agskillmanager.py` | The skill capability; the AGSkillManager adapter against a real `SkillManager`. |

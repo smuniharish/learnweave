@@ -48,7 +48,14 @@ class OperationLimits(FrozenModel):
         run_timeout: Seconds allowed for one learning run.
         retry: Retry policy for external calls.
         max_batch_size: Most items accepted by one batch request.
-        max_records_per_run: Most experiences analysed by one learning run.
+        max_records_per_run: Most experiences analysed by one learning run;
+            a discovery over a longer history analyses the newest ones and
+            reports that its analysis was incomplete.
+        max_reassessment_records: Most surviving experiences a deletion
+            holds in memory to recompute affected patterns from the complete
+            surviving history. When more survive, the affected patterns are
+            left pending reassessment instead of being judged on part of the
+            history; repeating the deletion with a higher bound completes it.
     """
 
     max_concurrency: Annotated[int, Field(ge=1, le=256)] = 8
@@ -57,6 +64,7 @@ class OperationLimits(FrozenModel):
     retry: RetryPolicy = RetryPolicy()
     max_batch_size: Annotated[int, Field(ge=1, le=10_000)] = 500
     max_records_per_run: Annotated[int, Field(ge=1, le=1_000_000)] = 50_000
+    max_reassessment_records: Annotated[int, Field(ge=1, le=10_000_000)] = 1_000_000
 
 
 class StorageConfig(FrozenModel):

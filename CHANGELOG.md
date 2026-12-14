@@ -90,15 +90,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   entail each other with at least `ModelConfig.min_claim_entailment`
   confidence (default 0.9); otherwise, or when the check fails, the detected
   claim is kept. `ModelProvenance.verified_by` records the NLI model.
-- SQLite deletes with `secure_delete` and truncates the write-ahead log after a
-  deletion, so erased content does not linger in free pages or log frames. If a
-  reader holds the log open, truncation is retried on later writes and on
-  close.
+- SQLite overwrites deleted content and clears its write-ahead log after a
+  deletion, reducing remnants in free pages and log frames. If a reader holds
+  the log open, clearing is retried on later writes and on close. Backups,
+  snapshots, file systems and storage media are outside its reach; see the
+  storage guide.
 - A content-free `experience.deleted` event for each newly deleted experience,
   carrying only the reason code.
 - `node scripts/render-diagrams.mjs` re-renders only diagrams whose source,
   theme, renderer version or image changed; `--force` re-renders all of them.
-
 - `Provenance.origin` (`ProvenanceOrigin`): one rule classifies every record
   as human-authored, system-observed, agent-generated, model-generated,
   model-extracted, derived or hybrid, whatever its declared source kind.
@@ -114,6 +114,24 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `EffectDirection`, `ExcludedEvidence` and `ExclusionReason`.
 - `Repository.find_any` and `Repository.page`, used to load experiences in
   bounded pages.
+- `OutcomePolarity` and `Statistic.polarity`: statistics state whether a
+  higher rate is beneficial (a success rate), harmful (a failure rate) or
+  neutral. `EffectDirection` gains `higher`, `lower` and `incomparable`.
+- `ClaimConfidence.sample_size` and `ClaimConfidence.uncompared_sample_size`
+  report the observations behind a confidence value and those left out of a
+  baseline comparison.
+- `PatternStatus.PENDING_REASSESSMENT`, `DeletionImpact.pending_patterns` and
+  `DeletedExperience.pending_patterns`: patterns whose surviving history is too
+  large to reassess completely are held, unusable for synthesis, until a
+  complete reassessment.
+- `OperationLimits.max_reassessment_records` (default 1,000,000) bounds the
+  surviving history read to reassess patterns after a deletion.
+- `DiscoveryResult.complete` reports whether discovery read the whole history.
+- `learnweave.integrations` exports the `ModelProvider` contract with
+  `ModelRequest` and `ModelResponse`.
+- Maintainer documentation is separated from user documentation, and the API
+  reference states which names are stable, which are extension contracts and
+  which are internal.
 
 ### Changed
 
@@ -129,7 +147,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `Durability.DURABLE`; custom repositories must declare it.
 - Learning-run stages are authorized with the principal that started the run,
   including automatic skill promotion.
-- SQLite requires write-ahead logging with `synchronous=FULL`, creates new
+- SQLite storage refuses to open where commits cannot be made durable, creates new
   database directories and files readable only by their owner on POSIX
   systems, and reports driver failures as `StorageError`. Both repositories
   raise `ClosedError` after `close()` instead of reopening.
@@ -139,9 +157,18 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   release even when one fails, is never interrupted midway by cancellation, and
   retries only the failed releases when called again. A closed instance
   rejects new operations.
-- Removed `TemporalService.deletion_impact`; deletion is handled entirely by
-  `experiences.delete`.
-
+- Deletion impact is handled entirely by `experiences.delete`.
+- **Breaking:** `KnowledgeNamespace` and `LearningNamespace` are no longer
+  exported from `learnweave`; use the `LearnWeave.knowledge` and
+  `LearnWeave.learning` attributes. The classes behind facade attributes and
+  the RetrievalLoom, AGSkillManager and chat-completions adapters are internal.
+- **Breaking:** claim confidence compares each statistic only with its own
+  baseline, combining several with a stratified test, and leaves statistics
+  without a baseline out of a comparison. Stored pattern content now includes
+  polarity, so existing patterns get a new version on the next discovery.
+- `experiences.list` returns the newest matching experiences first and applies
+  its time window, types, categories and limit while reading, instead of
+  filtering a bounded read.
 - **Breaking:** `ReviewKnowledgeRequest` and the other human decisions take the
   authenticated `principal`; the free-text `reviewer` field is gone. Only a
   principal the access policy identifies as `human` may approve, reject,
@@ -151,8 +178,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   names every record left out of the assessment and why. Confidence and policy
   decisions use exactly the evidence the report counts.
 - **Breaking:** custom repositories must implement `find_any` and `page`.
-  Records stored before this change lack the `occurred` index and are not
-  loaded by learning runs; the package was unreleased, so no migration is
+  Records stored before this change lack an index learning runs read and are
+  not loaded by them; the package was unreleased, so no migration is
   provided.
 - A human-authorship requirement rejects any model-derived provenance (a
   recorded model, model extraction or a model source), and model-derived
@@ -233,3 +260,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The AGSkillManager gateway could start after `close()`, leaked its temporary
   directory when start failed, and could not retry a failed close.
 - An owned RetrievalLoom engine could not be restarted after a failed start.
+- Pattern reassessment after a deletion read only the newest
+  `max_records_per_run` experiences, so older surviving evidence was ignored
+  and a still-supported pattern could be revised or retired. It now reads the
+  complete surviving history in pages, or marks the pattern pending when that
+  history exceeds `max_reassessment_records`; a discovery limited by
+  `max_records_per_run` no longer retires patterns.
+- Claim confidence pooled observations from every statistic but baselines only
+  from those that had one, comparing mismatched populations.
+- A failure-rate pattern whose failure rate rose above its baseline was
+  reported as an `improvement`; it is now a `deterioration`.
+- `experiences.list` could silently omit matching experiences older than the
+  bounded read.

@@ -12,8 +12,8 @@ vulnerability, follow the [security policy](https://github.com/smuniharish/learn
 | One tenant reads or influences another tenant's knowledge | A mandatory scope on every request and record; per-scope queries, learning, evidence resolution and retrieval |
 | A caller performs operations it should not | An `AccessPolicy` consulted by every public operation and every learning-run stage, failing closed, with action classes for reading, writing, governance, promotion and deletion |
 | Unverified or false content becomes trusted knowledge | Governance policies, evidence thresholds with independent-source counting, and human review by default |
-| A model adds or strengthens facts while rewording a claim | Deterministic claim validation of quantities, units, identifiers, names, conditions, negation, certainty, causal wording and comparisons, with fallback to the deterministic claim |
-| Deleted experiences keep supporting patterns or knowledge | Patterns recomputed or retired with the deletion, and derived knowledge withdrawn for review |
+| A model adds or strengthens facts while rewording a claim | Deterministic validation that the rewording preserves every fact of the original, with fallback to the deterministic claim |
+| Deleted experiences keep supporting patterns or knowledge | Patterns recomputed from the complete surviving history or retired with the deletion, held as pending when the history is too large to reassess, and derived knowledge withdrawn for review |
 | A deletion record retains the content it erased | Reason codes instead of free text, pseudonymous actors, and content-free tombstones and audit events |
 | Data is silently lost in production | Production deployments require a repository that declares `Durability.DURABLE`; undeclared durability fails closed |
 | A stale retrieval index resurfaces withdrawn knowledge | Every retrieval hit re-checked against the authoritative record |
@@ -78,20 +78,27 @@ Deleting experiences removes them together with their observations and
 outcomes, and records tombstones and audit events that do not copy the deleted
 content. The request takes a reason code, not free text, and the actor is kept
 as a pseudonymous identifier. In the same transaction, derived patterns are
-recomputed from the surviving experiences or retired, and derived knowledge is
-withdrawn for review. Evidence from deleted experiences stops counting. SQLite
-overwrites the deleted rows and truncates its write-ahead log, so the content
-does not remain in the database files.
-Deletion does not reach backups or systems outside LearnWeave's repository;
-repeat deletions after restoring an older backup. See
-[Durable storage](guides/storage.md#what-a-deletion-keeps).
+recomputed from the complete surviving history or retired, or held pending
+reassessment when that history is too large to load; evidence from deleted
+experiences stops counting. Derived knowledge is then withdrawn for review.
+Until that finishes, the tombstones stay unresolved, and repeating the
+deletion completes it.
+
+Deletion is logical: once committed, the content can no longer be read,
+retrieved or learned from. The SQLite repository also asks SQLite to overwrite
+deleted content and clear its write-ahead log, but remnants can remain while
+readers or transactions are active, and LearnWeave cannot erase copies in
+backups, snapshots, file-system journals or flash media. Deletion does not
+reach systems outside LearnWeave's repository either; repeat deletions after
+restoring an older backup. See
+[Physical erasure](guides/storage.md#physical-erasure).
 
 ## Operational guidance
 
 - Set `deployment=Deployment.PRODUCTION` so unsafe defaults fail at startup.
-- Keep the SQLite database on encrypted storage. LearnWeave creates new
-  database files readable only by their owner on POSIX systems; keep the
-  service account dedicated.
+- Keep the SQLite database and its backups on encrypted storage. LearnWeave
+  creates new database files readable only by their owner on POSIX systems;
+  keep the service account dedicated.
 - Use `ScopedAccessPolicy` or your own `AccessPolicy`, never `AllowAllPolicy`,
   wherever more than one caller or tenant exists.
 - Keep the default human review for high-risk knowledge, and keep

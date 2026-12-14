@@ -3,14 +3,14 @@
 Usage outcomes, operational effectiveness and learning evaluation. Import from
 `learnweave.evaluation`.
 
-::: learnweave.evaluation.service.Effectiveness
+::: learnweave.evaluation.Effectiveness
 
-::: learnweave.evaluation.service.EffectivenessRequest
+::: learnweave.evaluation.EffectivenessRequest
 
-::: learnweave.evaluation.service.EvaluateLearningRequest
+::: learnweave.evaluation.EvaluateLearningRequest
 
-::: learnweave.evaluation.service.LearningEvaluation
+::: learnweave.evaluation.LearningEvaluation
 
-::: learnweave.evaluation.service.RecordUsageRequest
+::: learnweave.evaluation.RecordUsageRequest
 
-::: learnweave.evaluation.service.UsageRecorded
+::: learnweave.evaluation.UsageRecorded

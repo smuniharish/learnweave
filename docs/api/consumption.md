@@ -3,22 +3,22 @@
 Retrieval through RetrievalLoom, checked against authoritative state, and
 index reconciliation. Import from `learnweave.consumption`.
 
-::: learnweave.consumption.service.ConsumerPolicy
+::: learnweave.consumption.ConsumerPolicy
 
-::: learnweave.consumption.service.Exclusion
+::: learnweave.consumption.Exclusion
 
-::: learnweave.consumption.service.ExclusionReason
+::: learnweave.consumption.ExclusionReason
 
-::: learnweave.consumption.service.QualifiedKnowledge
+::: learnweave.consumption.QualifiedKnowledge
 
-::: learnweave.consumption.service.ReconcileIndexRequest
+::: learnweave.consumption.ReconcileIndexRequest
 
-::: learnweave.consumption.service.ReconcileReport
+::: learnweave.consumption.ReconcileReport
 
-::: learnweave.consumption.service.ReconciliationStatus
+::: learnweave.consumption.ReconciliationStatus
 
-::: learnweave.consumption.service.RetrievalReference
+::: learnweave.consumption.RetrievalReference
 
-::: learnweave.consumption.service.RetrieveKnowledgeRequest
+::: learnweave.consumption.RetrieveKnowledgeRequest
 
-::: learnweave.consumption.service.RetrievedKnowledge
+::: learnweave.consumption.RetrievedKnowledge

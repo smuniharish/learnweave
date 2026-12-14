@@ -23,6 +23,7 @@ from learnweave.evidence import (
 )
 from learnweave.evidence.models import (
     ExclusionReason,
+    OutcomePolarity,
     assess_evidence,
     canonical_evidence,
     claim_confidence,
@@ -347,6 +348,127 @@ def test_claim_confidence_from_a_baseline_comparison() -> None:
     confidence = claim_confidence(evidence, assess(*evidence))
     assert confidence.method == "two_proportion_z_test"
     assert confidence.value > 0.99
+    assert confidence.value == round(difference_confidence(38, 40, 10, 40), 6)
+    assert (confidence.sample_size, confidence.uncompared_sample_size) == (80, 0)
+
+
+def compared(observed: int, baseline: int) -> Statistic:
+    return Statistic(
+        sample_size=100, successes=observed, baseline_size=100, baseline_successes=baseline
+    )
+
+
+def test_a_statistic_without_baseline_cannot_distort_a_baseline_comparison() -> None:
+    alone = [record(1, statistic=compared(60, 50))]
+    mixed = [
+        *alone,
+        record(2, summary="unbaselined", statistic=Statistic(sample_size=100, successes=100)),
+    ]
+
+    reference = claim_confidence(alone, assess(*alone))
+    confidence = claim_confidence(mixed, assess(*mixed))
+
+    assert confidence.method == "two_proportion_z_test"
+    assert confidence.value == reference.value == round(difference_confidence(60, 100, 50, 100), 6)
+    assert confidence.value < 0.95 < difference_confidence(160, 200, 50, 100)
+    assert effect_direction(160, 200, 50, 100) is EffectDirection.IMPROVEMENT
+    assert confidence.direction is reference.direction is EffectDirection.INSUFFICIENT_EVIDENCE
+    assert confidence.uncertainty == reference.uncertainty
+    assert (confidence.sample_size, confidence.uncompared_sample_size) == (200, 100)
+
+
+def test_a_missing_baseline_is_not_a_zero_baseline() -> None:
+    evidence = [
+        record(1, statistic=compared(20, 60)),
+        record(2, summary="no baseline", statistic=Statistic(sample_size=500, successes=500)),
+    ]
+    confidence = claim_confidence(evidence, assess(*evidence))
+    assert confidence.direction is EffectDirection.DETERIORATION
+    assert confidence.value < 0.01
+
+
+def test_several_populations_are_compared_within_each_population() -> None:
+    # Simpson's paradox: each population improves on its own baseline, yet
+    # pooling all counts would show a lower observed rate than baseline rate.
+    first = Statistic(sample_size=87, successes=81, baseline_size=270, baseline_successes=234)
+    second = Statistic(sample_size=263, successes=192, baseline_size=80, baseline_successes=55)
+    evidence = [record(1, statistic=first), record(2, summary="second site", statistic=second)]
+
+    confidence = claim_confidence(evidence, assess(*evidence))
+
+    assert difference_confidence(81 + 192, 87 + 263, 234 + 55, 270 + 80) < 0.1
+    assert confidence.method == "cochran_mantel_haenszel"
+    assert confidence.value > 0.5
+    assert confidence.direction is not EffectDirection.DETERIORATION
+    assert (confidence.sample_size, confidence.uncompared_sample_size) == (700, 0)
+
+
+def test_combined_comparisons_strengthen_consistent_populations() -> None:
+    one = [record(1, statistic=compared(60, 50))]
+    two = [*one, record(2, summary="replication", statistic=compared(61, 50))]
+    single = claim_confidence(one, assess(*one))
+    combined = claim_confidence(two, assess(*two))
+    assert single.direction is EffectDirection.INSUFFICIENT_EVIDENCE
+    assert combined.value > single.value
+    assert combined.direction is EffectDirection.IMPROVEMENT
+
+
+def test_statistics_of_different_polarity_are_incomparable() -> None:
+    harmful = compared(70, 10).evolve(polarity=OutcomePolarity.HARMFUL)
+    evidence = [record(1, statistic=compared(90, 50)), record(2, summary="b", statistic=harmful)]
+    confidence = claim_confidence(evidence, assess(*evidence))
+    assert confidence.direction is EffectDirection.INCOMPARABLE
+    assert confidence.value > 0.99
+
+
+def test_identical_populations_show_no_difference() -> None:
+    evidence = [record(1, statistic=compared(100, 100))]
+    confidence = claim_confidence(evidence, assess(*evidence))
+    assert confidence.value == 0.5
+    assert confidence.direction is EffectDirection.NO_DIFFERENCE
+
+
+def test_a_statistic_needs_a_positive_sample() -> None:
+    with pytest.raises(ValidationError):
+        Statistic.model_validate_json('{"sample_size": 0, "successes": 0}')
+
+
+@pytest.mark.parametrize(
+    ("polarity", "counts", "direction"),
+    [
+        (OutcomePolarity.BENEFICIAL, (90, 100, 50, 100), EffectDirection.IMPROVEMENT),
+        (OutcomePolarity.BENEFICIAL, (50, 100, 90, 100), EffectDirection.DETERIORATION),
+        (OutcomePolarity.HARMFUL, (70, 100, 10, 100), EffectDirection.DETERIORATION),
+        (OutcomePolarity.HARMFUL, (10, 100, 70, 100), EffectDirection.IMPROVEMENT),
+        (OutcomePolarity.NEUTRAL, (70, 100, 10, 100), EffectDirection.HIGHER),
+        (OutcomePolarity.NEUTRAL, (10, 100, 70, 100), EffectDirection.LOWER),
+        (OutcomePolarity.HARMFUL, (900, 1000, 3605, 4000), EffectDirection.NO_DIFFERENCE),
+        (OutcomePolarity.HARMFUL, (4, 5, 3, 5), EffectDirection.INSUFFICIENT_EVIDENCE),
+        (OutcomePolarity.HARMFUL, (1, 1, 0, 0), EffectDirection.INSUFFICIENT_EVIDENCE),
+    ],
+)
+def test_effect_direction_follows_outcome_polarity(
+    polarity: OutcomePolarity, counts: tuple[int, int, int, int], direction: EffectDirection
+) -> None:
+    assert effect_direction(*counts, polarity=polarity) is direction
+
+
+def test_failure_and_success_claims_with_equal_rates_have_opposite_directions() -> None:
+    success = record(1, statistic=compared(70, 10))
+    failure = record(2, statistic=compared(70, 10).evolve(polarity=OutcomePolarity.HARMFUL))
+    for_success = claim_confidence([success], assess(success))
+    for_failure = claim_confidence([failure], assess(failure))
+    assert for_success.value == for_failure.value
+    assert for_success.direction is EffectDirection.IMPROVEMENT
+    assert for_failure.direction is EffectDirection.DETERIORATION
+
+
+def test_statistic_polarity_survives_serialization() -> None:
+    evidence = record(1, statistic=compared(70, 10).evolve(polarity=OutcomePolarity.HARMFUL))
+    restored = Evidence.model_validate_json(evidence.model_dump_json())
+    assert restored.statistic is not None
+    assert restored.statistic.polarity is OutcomePolarity.HARMFUL
+    assert Statistic(sample_size=1, successes=1).polarity is OutcomePolarity.BENEFICIAL
 
 
 def test_claim_confidence_from_pooled_statistics_is_the_wilson_lower_bound() -> None:

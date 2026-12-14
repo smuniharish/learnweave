@@ -4,36 +4,38 @@ Evidence records and their assessment. Strength, confidence, validation,
 freshness, applicability and effectiveness are separate values. Import from
 `learnweave.evidence`.
 
-::: learnweave.evidence.service.AssessEvidenceRequest
+::: learnweave.evidence.AssessEvidenceRequest
 
-::: learnweave.evidence.models.ClaimConfidence
+::: learnweave.evidence.ClaimConfidence
 
-::: learnweave.evidence.models.EffectDirection
+::: learnweave.evidence.EffectDirection
 
-::: learnweave.evidence.models.Evidence
+::: learnweave.evidence.Evidence
 
-::: learnweave.evidence.models.EvidenceAssessment
+::: learnweave.evidence.EvidenceAssessment
 
-::: learnweave.evidence.models.EvidenceGrade
+::: learnweave.evidence.EvidenceGrade
 
-::: learnweave.evidence.models.EvidenceInput
+::: learnweave.evidence.EvidenceInput
 
-::: learnweave.evidence.models.EvidenceRelation
+::: learnweave.evidence.EvidenceRelation
 
-::: learnweave.evidence.service.EvidenceReport
+::: learnweave.evidence.EvidenceReport
 
-::: learnweave.evidence.models.EvidenceType
+::: learnweave.evidence.EvidenceType
 
-::: learnweave.evidence.models.ExcludedEvidence
+::: learnweave.evidence.ExcludedEvidence
 
-::: learnweave.evidence.models.ExclusionReason
+::: learnweave.evidence.ExclusionReason
 
-::: learnweave.evidence.service.RecordEvidenceRequest
+::: learnweave.evidence.OutcomePolarity
 
-::: learnweave.evidence.service.RecordEvidenceResult
+::: learnweave.evidence.RecordEvidenceRequest
 
-::: learnweave.evidence.models.Statistic
+::: learnweave.evidence.RecordEvidenceResult
 
-::: learnweave.evidence.models.TrendDirection
+::: learnweave.evidence.Statistic
 
-::: learnweave.evidence.models.TrendStatistic
+::: learnweave.evidence.TrendDirection
+
+::: learnweave.evidence.TrendStatistic

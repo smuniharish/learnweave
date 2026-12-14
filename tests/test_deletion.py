@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, override
+from typing import TYPE_CHECKING, Any, override
 
 import pytest
 from pydantic import ValidationError
 
+from learnweave import LearnWeaveConfig
+from learnweave.config import OperationLimits
 from learnweave.core.runtime import EventSink
 from learnweave.errors import InvalidRequestError, StorageError
 from learnweave.evidence import AssessEvidenceRequest, ExcludedEvidence, ExclusionReason
@@ -17,6 +19,7 @@ from learnweave.experiences import (
     DeleteExperiencesRequest,
     DeletionReason,
     Experience,
+    ExperienceInput,
     IngestExperiencesRequest,
 )
 from learnweave.experiences.models import deletion_actor
@@ -457,6 +460,7 @@ async def test_deletion_records_keep_no_erased_content_or_personal_identifiers(
         "actor",
         "affected_patterns",
         "affected_artifacts",
+        "pending_patterns",
         "resolved",
     }
 
@@ -515,3 +519,269 @@ def test_pseudonymous_principals_are_kept_for_accountability(
     assert deletion_actor(principal) == actor
     assert deletion_actor("a@b.example") == deletion_actor("a@b.example")
     assert deletion_actor("a@b.example") != deletion_actor("c@b.example")
+
+
+class Marked(PatternDetector):
+    """One pattern supported by every experience whose description is marked."""
+
+    name = "marked"
+
+    @override
+    def detect(self, context: DetectionContext) -> list[PatternDraft]:
+        refs = [view.experience.id for view in context.views]
+        matched = [
+            view.experience.id for view in context.views if "marked" in view.experience.description
+        ]
+        if not matched:
+            return []
+        return [
+            PatternDraft(
+                signature=("marked",),
+                type=PatternType.FREQUENCY,
+                subject="marked runs",
+                claim=f"{len(matched)} of {len(refs)} runs were marked.",
+                explanation="Counted marked runs.",
+                representation={"key": "marked"},
+                experience_ids=tuple(matched),
+                support=SupportStatistics(
+                    sample_size=len(refs),
+                    matches=len(matched),
+                    rate=len(matched) / len(refs),
+                    independent_sources=3,
+                    sources=("a", "b", "c"),
+                ),
+                stability=StabilityAssessment(
+                    early_rate=0.5, late_rate=0.5, drift=0.0, stable=True
+                ),
+                detection=Detection(detector="marked", method="count"),
+                knowledge_type=KnowledgeType.BEHAVIORAL,
+                first_observed=START,
+                last_observed=START,
+            )
+        ]
+
+
+def long_history(newer: int) -> tuple[ExperienceInput, ...]:
+    """Three marked runs, older than ``newer`` unmarked runs."""
+    marked = [
+        recovery(i).evolve(description=f"marked run {i}", external_id=f"marked-{i}")
+        for i in range(3)
+    ]
+    return (*marked, *(recovery(10 + i) for i in range(newer)))
+
+
+async def history_with_pattern(
+    make: Factory, repository: InMemoryRepository, newer: int = 10
+) -> tuple[list[str], Pattern]:
+    """Ingest a long history and discover the marked pattern with unbounded limits."""
+    lw = await make(repository=repository, detectors=(Marked(),))
+    result = await lw.experiences.ingest(
+        IngestExperiencesRequest(scope=SCOPE, experiences=long_history(newer))
+    )
+    await lw.patterns.discover(DiscoverPatternsRequest(scope=SCOPE))
+    (pattern,) = (await patterns(lw)).values()
+    return [item.experience_id for item in result.items], pattern
+
+
+def bounded(**limits: int) -> LearnWeaveConfig:
+    return LearnWeaveConfig(limits=OperationLimits.model_validate(limits))
+
+
+async def test_survivors_older_than_the_run_limit_keep_the_pattern_alive(make: Factory) -> None:
+    repository = InMemoryRepository()
+    ids, pattern = await history_with_pattern(make, repository)
+    lw = await make(bounded(max_records_per_run=4), repository=repository, detectors=(Marked(),))
+
+    impact = await delete(lw, ids[0])
+
+    # The newest four runs hold no marked run: judging the pattern on them would retire it.
+    after = (await patterns(lw))[pattern.id]
+    assert impact.revised_patterns == (pattern.id,)
+    assert (impact.retired_patterns, impact.pending_patterns) == ((), ())
+    assert after.status is not PatternStatus.RETIRED
+    assert after.experience_ids == tuple(ids[1:3])
+    assert after.support.sample_size == len(ids) - 1
+
+
+@pytest.mark.parametrize("newer", [8, 9, 10])
+async def test_survivors_are_read_across_full_partial_and_empty_pages(
+    make: Factory, monkeypatch: pytest.MonkeyPatch, newer: int
+) -> None:
+    monkeypatch.setattr("learnweave.experiences.service._LOAD_PAGE", 3)
+    repository = PagingRepository()
+    ids, pattern = await history_with_pattern(make, repository, newer)
+    lw = await make(bounded(max_records_per_run=2), repository=repository, detectors=(Marked(),))
+    repository.limits.clear()
+
+    impact = await delete(lw, ids[0])
+
+    after = (await patterns(lw))[pattern.id]
+    assert impact.revised_patterns == (pattern.id,)
+    assert after.experience_ids == tuple(ids[1:3])
+    assert after.support.sample_size == len(ids) - 1
+    # Every survivor is read in pages no larger than the page size.
+    assert max(repository.limits, default=0) == 3
+    assert len(repository.limits) >= (len(ids) - 1) // 3
+
+
+class PagingRepository(InMemoryRepository):
+    """Records experience page sizes and can fail the Nth experience page."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.limits: list[int] = []
+        self.fail_at: int | None = None
+
+    @override
+    async def page(self, kind: str, *args: Any, **kwargs: Any) -> Any:
+        if kind == Experience.KIND:
+            self.limits.append(kwargs["limit"])
+            if self.fail_at is not None and len(self.limits) == self.fail_at:
+                self.fail_at = None
+                raise StorageError("connection lost")
+        return await super().page(kind, *args, **kwargs)
+
+
+async def test_a_pagination_failure_commits_nothing_and_the_deletion_can_be_retried(
+    make: Factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("learnweave.experiences.service._LOAD_PAGE", 3)
+    repository = PagingRepository()
+    ids, pattern = await history_with_pattern(make, repository)
+    lw = await make(repository=repository, detectors=(Marked(),))
+    store = Store(repository)
+    repository.limits.clear()
+    repository.fail_at = 3
+
+    with pytest.raises(StorageError):
+        await delete(lw, ids[0])
+
+    assert await store.get(Experience, SCOPE, ids[0]) is not None
+    assert await store.find(DeletedExperience, SCOPE) == []
+    assert (await patterns(lw))[pattern.id] == pattern
+    impact = await delete(lw, ids[0])
+    assert (impact.deleted, impact.revised_patterns) == ((ids[0],), (pattern.id,))
+
+
+async def test_an_incomplete_history_leaves_patterns_pending_until_a_complete_retry(
+    make: Factory,
+) -> None:
+    repository = InMemoryRepository()
+    store = Store(repository)
+    ids, pattern = await history_with_pattern(make, repository)
+    capped = await make(
+        bounded(max_reassessment_records=4), repository=repository, detectors=(Marked(),)
+    )
+
+    impact = await delete(capped, ids[0])
+
+    assert impact.deleted == (ids[0],)
+    assert impact.pending_patterns == (pattern.id,)
+    assert (impact.revised_patterns, impact.retired_patterns) == ((), ())
+    pending = (await patterns(capped))[pattern.id]
+    assert pending.status is PatternStatus.PENDING_REASSESSMENT
+    assert pending.version == pattern.version + 1
+    assert "more than 4 experiences survive" in pending.status_reason
+    assert pending.evidence_ids == pattern.evidence_ids
+    (tombstone,) = await store.find(DeletedExperience, SCOPE)
+    assert (tombstone.pending_patterns, tombstone.resolved) == ((pattern.id,), False)
+    result = await capped.learning.synthesize(SynthesizeKnowledgeRequest(scope=SCOPE))
+    assert pattern.id not in {*result.created, *result.revised}
+
+    # Repeating under the same bound changes nothing and keeps the pattern pending.
+    again = await delete(capped, ids[0])
+    assert (again.already_deleted, again.pending_patterns) == ((ids[0],), (pattern.id,))
+    assert (await patterns(capped))[pattern.id] == pending
+
+    lw = await make(repository=repository, detectors=(Marked(),))
+    retried = await delete(lw, ids[0])
+
+    assert retried.revised_patterns == (pattern.id,)
+    assert retried.pending_patterns == ()
+    after = (await patterns(lw))[pattern.id]
+    assert after.status is not PatternStatus.PENDING_REASSESSMENT
+    assert after.experience_ids == tuple(ids[1:3])
+    assert after.evidence_ids == (f"{after.id}@v{after.version}:analysis",)
+    (tombstone,) = await store.find(DeletedExperience, SCOPE)
+    assert (tombstone.pending_patterns, tombstone.resolved) == ((), True)
+
+    settled = await delete(lw, ids[0])
+    assert (settled.revised_patterns, settled.pending_patterns) == ((), ())
+    assert (await patterns(lw))[pattern.id] == after
+
+
+async def test_discovery_over_part_of_the_history_neither_retires_nor_settles_patterns(
+    make: Factory,
+) -> None:
+    repository = InMemoryRepository()
+    ids, pattern = await history_with_pattern(make, repository)
+    capped = await make(
+        bounded(max_reassessment_records=4), repository=repository, detectors=(Marked(),)
+    )
+    await delete(capped, ids[0])
+    partial = await make(
+        bounded(max_records_per_run=4), repository=repository, detectors=(Marked(),)
+    )
+
+    result = await partial.patterns.discover(DiscoverPatternsRequest(scope=SCOPE))
+
+    assert (result.complete, result.analysed_experiences, result.retired) == (False, 4, ())
+    assert (await patterns(partial))[pattern.id].status is PatternStatus.PENDING_REASSESSMENT
+
+    lw = await make(repository=repository, detectors=(Marked(),))
+    complete = await lw.patterns.discover(DiscoverPatternsRequest(scope=SCOPE))
+
+    assert complete.complete
+    assert complete.updated == (pattern.id,)
+    after = (await patterns(lw))[pattern.id]
+    assert after.status is not PatternStatus.PENDING_REASSESSMENT
+    assert after.experience_ids == tuple(ids[1:3])
+
+
+async def test_patterns_settled_by_discovery_are_not_versioned_again_by_a_retry(
+    make: Factory,
+) -> None:
+    repository = InMemoryRepository()
+    store = Store(repository)
+    ids, pattern = await history_with_pattern(make, repository)
+    capped = await make(
+        bounded(max_reassessment_records=4), repository=repository, detectors=(Marked(),)
+    )
+    await delete(capped, ids[0])
+    pending = (await patterns(capped))[pattern.id]
+
+    # A second deletion under the same bound keeps the already pending pattern as it is.
+    second = await delete(capped, ids[1])
+
+    assert second.pending_patterns == (pattern.id,)
+    assert (await patterns(capped))[pattern.id] == pending
+
+    lw = await make(repository=repository, detectors=(Marked(),))
+    await lw.patterns.discover(DiscoverPatternsRequest(scope=SCOPE))
+    settled = (await patterns(lw))[pattern.id]
+    assert settled.status is not PatternStatus.PENDING_REASSESSMENT
+
+    retried = await delete(lw, ids[0], ids[1])
+
+    assert (retried.revised_patterns, retried.pending_patterns) == ((), ())
+    assert (await patterns(lw))[pattern.id] == settled
+    assert all(tombstone.resolved for tombstone in await store.find(DeletedExperience, SCOPE))
+
+
+async def test_retired_patterns_stay_retired_when_the_history_is_incomplete(
+    make: Factory,
+) -> None:
+    repository = InMemoryRepository()
+    ids, pattern = await history_with_pattern(make, repository)
+    capped = await make(
+        bounded(max_reassessment_records=4), repository=repository, detectors=(Marked(),)
+    )
+    retired = await capped.patterns.retire(
+        RetirePatternRequest(scope=SCOPE, pattern_id=pattern.id, reason="obsolete", actor="sre")
+    )
+
+    impact = await delete(capped, ids[0])
+
+    assert pattern.id in impact.affected_patterns
+    assert impact.pending_patterns == ()
+    assert (await patterns(capped))[pattern.id] == retired

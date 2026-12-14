@@ -3,78 +3,78 @@
 Experiences, their observations and outcomes, and the requests that ingest,
 correct, verify, interpret and delete them. Import from `learnweave.experiences`.
 
-::: learnweave.experiences.requests.CorrectExperienceRequest
+::: learnweave.experiences.CorrectExperienceRequest
 
-::: learnweave.experiences.requests.DeleteExperiencesRequest
+::: learnweave.experiences.DeleteExperiencesRequest
 
-::: learnweave.experiences.models.DeletedExperience
+::: learnweave.experiences.DeletedExperience
 
-::: learnweave.experiences.requests.DeliverDeletionEventsRequest
+::: learnweave.experiences.DeliverDeletionEventsRequest
 
-::: learnweave.experiences.models.DeletionEvent
+::: learnweave.experiences.DeletionEvent
 
-::: learnweave.experiences.requests.DeletionEventsRequest
+::: learnweave.experiences.DeletionEventsRequest
 
-::: learnweave.experiences.requests.DeletionImpact
+::: learnweave.experiences.DeletionImpact
 
-::: learnweave.experiences.models.DeletionReason
+::: learnweave.experiences.DeletionReason
 
-::: learnweave.experiences.requests.DeliveryReport
+::: learnweave.experiences.DeliveryReport
 
-::: learnweave.experiences.models.DeliveryState
+::: learnweave.experiences.DeliveryState
 
-::: learnweave.experiences.models.EvaluationMethod
+::: learnweave.experiences.EvaluationMethod
 
-::: learnweave.experiences.models.Experience
+::: learnweave.experiences.Experience
 
-::: learnweave.experiences.models.ExperienceCategory
+::: learnweave.experiences.ExperienceCategory
 
-::: learnweave.experiences.models.ExperienceInput
+::: learnweave.experiences.ExperienceInput
 
-::: learnweave.experiences.requests.ExperienceInterpretation
+::: learnweave.experiences.ExperienceInterpretation
 
-::: learnweave.experiences.models.ExperienceType
+::: learnweave.experiences.ExperienceType
 
-::: learnweave.experiences.models.ExperienceView
+::: learnweave.experiences.ExperienceView
 
-::: learnweave.experiences.requests.GetExperienceRequest
+::: learnweave.experiences.GetExperienceRequest
 
-::: learnweave.experiences.requests.IngestExperiencesRequest
+::: learnweave.experiences.IngestExperiencesRequest
 
-::: learnweave.experiences.requests.IngestExperiencesResult
+::: learnweave.experiences.IngestExperiencesResult
 
-::: learnweave.experiences.requests.IngestStatus
+::: learnweave.experiences.IngestStatus
 
-::: learnweave.experiences.requests.IngestedExperience
+::: learnweave.experiences.IngestedExperience
 
-::: learnweave.experiences.requests.InterpretExperienceRequest
+::: learnweave.experiences.InterpretExperienceRequest
 
-::: learnweave.experiences.requests.ListExperiencesRequest
+::: learnweave.experiences.ListExperiencesRequest
 
-::: learnweave.experiences.models.Metric
+::: learnweave.experiences.Metric
 
-::: learnweave.experiences.models.Observation
+::: learnweave.experiences.Observation
 
-::: learnweave.experiences.models.ObservationBasis
+::: learnweave.experiences.ObservationBasis
 
-::: learnweave.experiences.models.ObservationCategory
+::: learnweave.experiences.ObservationCategory
 
-::: learnweave.experiences.models.ObservationInput
+::: learnweave.experiences.ObservationInput
 
-::: learnweave.experiences.models.Outcome
+::: learnweave.experiences.Outcome
 
-::: learnweave.experiences.models.OutcomeInput
+::: learnweave.experiences.OutcomeInput
 
-::: learnweave.experiences.models.OutcomeStatus
+::: learnweave.experiences.OutcomeStatus
 
-::: learnweave.experiences.requests.RecordObservationRequest
+::: learnweave.experiences.RecordObservationRequest
 
-::: learnweave.experiences.requests.RecordOutcomeRequest
+::: learnweave.experiences.RecordOutcomeRequest
 
-::: learnweave.experiences.models.VerificationStatus
+::: learnweave.experiences.VerificationStatus
 
-::: learnweave.experiences.requests.VerifyObservationRequest
+::: learnweave.experiences.VerifyObservationRequest
 
-::: learnweave.experiences.models.deletion_actor
+::: learnweave.experiences.deletion_actor
 
-::: learnweave.experiences.models.SYSTEM_ACTOR
+::: learnweave.experiences.SYSTEM_ACTOR

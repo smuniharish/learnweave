@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from learnweave.core.models import ProvenanceOrigin, Scope, fingerprint, new_id, stable_id
@@ -55,7 +56,7 @@ from learnweave.repositories.base import Operation, Store
 
 if TYPE_CHECKING:
     import builtins
-    from collections.abc import Iterable
+    from collections.abc import AsyncGenerator, Callable, Iterable
     from datetime import datetime
 
     from learnweave.core.models import Provenance
@@ -66,6 +67,20 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 _LOAD_PAGE = 500
 """Experiences read per repository query while loading."""
+
+
+@dataclass(frozen=True, slots=True)
+class Population:
+    """Experience views loaded for analysis, oldest first.
+
+    Attributes:
+        views: The loaded views.
+        complete: Whether every experience matching the load was returned;
+            ``False`` when the load limit cut off older ones.
+    """
+
+    views: list[ExperienceView]
+    complete: bool
 
 
 class ExperienceService:
@@ -494,21 +509,27 @@ class ExperienceService:
         )
 
     async def list(self, request: ListExperiencesRequest) -> tuple[ExperienceView, ...]:
-        """Return experiences matching the request, newest first."""
+        """Return experiences matching the request, newest first.
+
+        The history is scanned newest first in bounded pages until
+        ``request.limit`` matches are found, so older matching experiences are
+        never hidden behind newer ones that do not match.
+        """
         await self._runtime.authorize(
             request.principal, request.scope, Action.READ, "experiences.list"
         )
-        views = await self.load(request.scope, include_corrected=request.include_corrected)
-        selected = [
-            view
-            for view in views
-            if (not request.types or view.experience.type in request.types)
-            and (request.category is None or request.category in view.experience.categories)
-            and (request.since is None or view.experience.occurred_at >= request.since)
-            and (request.until is None or view.experience.occurred_at < request.until)
-        ]
-        selected.sort(key=lambda view: view.experience.occurred_at, reverse=True)
-        return tuple(selected[: request.limit])
+        population = await self.load(
+            request.scope,
+            include_corrected=request.include_corrected,
+            since=request.since,
+            until=request.until,
+            limit=request.limit,
+            keep=lambda view: (
+                (not request.types or view.experience.type in request.types)
+                and (request.category is None or request.category in view.experience.categories)
+            ),
+        )
+        return tuple(reversed(population.views))
 
     async def load(
         self,
@@ -517,28 +538,79 @@ class ExperienceService:
         include_corrected: bool = False,
         since: datetime | None = None,
         until: datetime | None = None,
-    ) -> builtins.list[ExperienceView]:
-        """Return the newest experience views of a scope, oldest first, within the run limit.
+        limit: int | None = None,
+        keep: Callable[[ExperienceView], bool] | None = None,
+    ) -> Population:
+        """Return the newest kept experience views of a scope, oldest first.
 
-        Experiences are read newest first in bounded pages, with their
-        corrections, observations and outcomes fetched per page, so memory
-        follows ``max_records_per_run`` rather than the size of the history.
+        At most ``limit`` views are returned, ``max_records_per_run`` by
+        default. Experiences are read newest first in bounded pages, so memory
+        follows the limit rather than the size of the history. The result is
+        marked incomplete when more kept experiences exist than were returned;
+        callers that need the whole history must check it.
         """
-        limit = self._runtime.config.limits.max_records_per_run
+        bound = self._runtime.config.limits.max_records_per_run if limit is None else limit
+        views: list[ExperienceView] = []
+        complete = True
+        pages = self._pages(
+            scope,
+            include_corrected=include_corrected,
+            since=since,
+            until=until,
+            size=min(_LOAD_PAGE, bound + 1),
+        )
+        async with contextlib.aclosing(pages):
+            async for page in pages:
+                for view in page:
+                    if keep is not None and not keep(view):
+                        continue
+                    if len(views) == bound:
+                        complete = False
+                        break
+                    views.append(view)
+                if not complete:
+                    break
+        views.reverse()
+        return Population(views=views, complete=complete)
+
+    async def survivors(self, scope: Scope, gone: frozenset[str]) -> Population:
+        """Return the complete history that survives deleting ``gone``, within ``max_reassessment_records``.
+
+        Corrected experiences are included when their correction is deleted,
+        because the correction no longer replaces them.
+        """
+        return await self.load(
+            scope,
+            include_corrected=True,
+            limit=self._runtime.config.limits.max_reassessment_records,
+            keep=lambda view: (
+                view.experience.id not in gone
+                and (view.corrected_by is None or view.corrected_by in gone)
+            ),
+        )
+
+    async def _pages(
+        self,
+        scope: Scope,
+        *,
+        include_corrected: bool,
+        since: datetime | None,
+        until: datetime | None,
+        size: int,
+    ) -> AsyncGenerator[builtins.list[ExperienceView]]:
+        """Yield experience views newest first, one repository page at a time.
+
+        Corrections, observations and outcomes are fetched per page, so a
+        page costs four queries whatever its size.
+        """
         lower = None if since is None else occurred_key(since)
         cursor = None if until is None else (occurred_key(until), "")
-        views: list[ExperienceView] = []
-        while len(views) < limit:
+        while True:
             batch = await self._store.page(
-                Experience,
-                scope,
-                field="occurred",
-                limit=min(_LOAD_PAGE, limit),
-                lower=lower,
-                below=cursor,
+                Experience, scope, field="occurred", limit=size, lower=lower, below=cursor
             )
             if not batch:
-                break
+                return
             cursor = (occurred_key(batch[-1].occurred_at), batch[-1].id)
             ids = [experience.id for experience in batch]
             corrected_by = {
@@ -557,12 +629,13 @@ class ExperienceService:
                 Outcome, scope, field="experience", values=ids
             ):
                 outcomes.setdefault(outcome.experience_id, []).append(outcome)
+            page: list[ExperienceView] = []
             for experience in batch:
                 correction = corrected_by.get(experience.id)
                 if correction is not None and not include_corrected:
                     continue
                 canonical = _current(outcomes.get(experience.id, []))
-                views.append(
+                page.append(
                     ExperienceView(
                         experience=experience,
                         observations=_current_all(observations.get(experience.id, [])),
@@ -570,10 +643,9 @@ class ExperienceService:
                         corrected_by=correction,
                     )
                 )
-                if len(views) == limit:
-                    break
-        views.reverse()
-        return views
+            yield page
+            if len(batch) < size:
+                return
 
     async def interpret(self, request: InterpretExperienceRequest) -> ExperienceInterpretation:
         """Draft a structured experience from unstructured text.
@@ -606,6 +678,13 @@ class ExperienceService:
         undelivered events of the requested experiences, completes a
         reassessment that an earlier failure interrupted and otherwise
         changes nothing.
+
+        Patterns are recomputed only from the complete surviving history.
+        When more than ``max_reassessment_records`` experiences survive, the
+        affected patterns are marked pending reassessment instead, so partial
+        history can never retire or revise them; they are reported in
+        `DeletionImpact.pending_patterns` and reassessed by repeating the
+        request once the bound allows it, or by a later complete discovery.
         """
         runtime = self._runtime
         scope = request.scope
@@ -652,17 +731,20 @@ class ExperienceService:
             )
         revised: tuple[str, ...] = ()
         retired: tuple[str, ...] = ()
-        if deleted:
+        suspended: tuple[str, ...] = ()
+        retry = {ref for tombstone, _ in pending for ref in tombstone.pending_patterns}
+        if deleted or retry:
             gone = frozenset(deleted)
-            survivors = [
-                view
-                for view in await self.load(scope, include_corrected=True)
-                if view.experience.id not in gone
-                and (view.corrected_by is None or view.corrected_by in gone)
-            ]
-            plan = await self._impact.plan(scope, gone, survivors, actor=actor, reason=reason)
+            plan = await self._impact.plan(
+                scope,
+                gone,
+                lambda: self.survivors(scope, gone),
+                retry=retry,
+                actor=actor,
+                reason=reason,
+            )
             operations.extend(plan.operations)
-            revised, retired = plan.revised, plan.retired
+            revised, retired, suspended = plan.revised, plan.retired, plan.pending
             now = runtime.clock()
             for experience_id in deleted:
                 tombstone = DeletedExperience(
@@ -673,6 +755,9 @@ class ExperienceService:
                     actor=actor,
                     affected_patterns=plan.patterns[experience_id],
                     affected_artifacts=plan.artifacts,
+                    pending_patterns=tuple(
+                        ref for ref in plan.patterns[experience_id] if ref in plan.pending
+                    ),
                 )
                 operations.append(Store.put(tombstone, expected_revision=revisions[experience_id]))
                 pending.append((tombstone, revisions[experience_id] + 1))
@@ -701,12 +786,17 @@ class ExperienceService:
             {ref for tombstone, _ in pending for ref in tombstone.affected_artifacts}
         )
         await self._impact.reassess(scope, artifacts, reason)
-        await self._store.commit(
-            [
-                Store.put(tombstone.evolve(resolved=True), expected_revision=revision)
-                for tombstone, revision in pending
-            ]
-        )
+        settled = []
+        for tombstone, revision in pending:
+            # A pattern stays pending until a reassessment over the complete history succeeds.
+            remaining = tuple(ref for ref in tombstone.pending_patterns if ref in suspended)
+            settled.append(
+                Store.put(
+                    tombstone.evolve(pending_patterns=remaining, resolved=not remaining),
+                    expected_revision=revision,
+                )
+            )
+        await self._store.commit(settled)
         patterns = {ref for tombstone, _ in pending for ref in tombstone.affected_patterns}
         return DeletionImpact(
             deleted=tuple(deleted),
@@ -715,6 +805,7 @@ class ExperienceService:
             affected_patterns=tuple(sorted(patterns)),
             revised_patterns=revised,
             retired_patterns=retired,
+            pending_patterns=suspended,
             affected_artifacts=tuple(artifacts),
             events_pending=delivery.failed,
         )

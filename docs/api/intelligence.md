@@ -3,54 +3,54 @@
 Pattern discovery, the built-in detectors and the `PatternDetector` extension
 point. Import from `learnweave.intelligence`.
 
-::: learnweave.intelligence.detectors.AnomalyDetector
+::: learnweave.intelligence.AnomalyDetector
 
-::: learnweave.intelligence.detectors.CriticalEventDetector
+::: learnweave.intelligence.CriticalEventDetector
 
-::: learnweave.intelligence.models.Detection
+::: learnweave.intelligence.Detection
 
-::: learnweave.intelligence.detectors.DetectionContext
+::: learnweave.intelligence.DetectionContext
 
-::: learnweave.intelligence.service.DiscoverPatternsRequest
+::: learnweave.intelligence.DiscoverPatternsRequest
 
-::: learnweave.intelligence.service.DiscoveryResult
+::: learnweave.intelligence.DiscoveryResult
 
-::: learnweave.intelligence.service.ExplainPatternRequest
+::: learnweave.intelligence.ExplainPatternRequest
 
-::: learnweave.intelligence.service.GetPatternRequest
+::: learnweave.intelligence.GetPatternRequest
 
-::: learnweave.intelligence.service.ListPatternsRequest
+::: learnweave.intelligence.ListPatternsRequest
 
-::: learnweave.intelligence.detectors.OutcomeAssociationDetector
+::: learnweave.intelligence.OutcomeAssociationDetector
 
-::: learnweave.intelligence.models.Pattern
+::: learnweave.intelligence.Pattern
 
-::: learnweave.intelligence.detectors.PatternDetector
+::: learnweave.intelligence.PatternDetector
 
-::: learnweave.intelligence.models.PatternDraft
+::: learnweave.intelligence.PatternDraft
 
-::: learnweave.intelligence.service.PatternExplanation
+::: learnweave.intelligence.PatternExplanation
 
-::: learnweave.intelligence.service.PatternHistoryRequest
+::: learnweave.intelligence.PatternHistoryRequest
 
-::: learnweave.intelligence.models.PatternStatus
+::: learnweave.intelligence.PatternStatus
 
-::: learnweave.intelligence.models.PatternType
+::: learnweave.intelligence.PatternType
 
-::: learnweave.intelligence.models.PatternVersion
+::: learnweave.intelligence.PatternVersion
 
-::: learnweave.intelligence.detectors.PerformanceDetector
+::: learnweave.intelligence.PerformanceDetector
 
-::: learnweave.intelligence.detectors.PreferenceDetector
+::: learnweave.intelligence.PreferenceDetector
 
-::: learnweave.intelligence.detectors.ProcedureDetector
+::: learnweave.intelligence.ProcedureDetector
 
-::: learnweave.intelligence.service.RetirePatternRequest
+::: learnweave.intelligence.RetirePatternRequest
 
-::: learnweave.intelligence.models.StabilityAssessment
+::: learnweave.intelligence.StabilityAssessment
 
-::: learnweave.intelligence.models.SupportStatistics
+::: learnweave.intelligence.SupportStatistics
 
-::: learnweave.intelligence.detectors.TemporalDetector
+::: learnweave.intelligence.TemporalDetector
 
-::: learnweave.intelligence.detectors.TrendDetector
+::: learnweave.intelligence.TrendDetector

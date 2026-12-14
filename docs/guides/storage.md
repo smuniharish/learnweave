@@ -21,37 +21,34 @@ async with LearnWeave(config) as lw:
     ...
 ```
 
-The SQLite repository uses only the standard library:
+The SQLite repository needs no additional dependency or server, and provides:
 
-- **Transactions.** Every change and its audit event are written in one
-  `BEGIN IMMEDIATE` transaction. A failure leaves nothing half-written.
+- **Atomic changes.** Every change is committed together with its audit
+  record. A failure, a crash or a cancelled call leaves nothing half-written.
+- **Durable commits.** A change that LearnWeave reports as committed survives
+  a process crash or power loss. If the file system cannot provide that
+  guarantee, opening the database fails with `StorageError` instead of running
+  with weaker guarantees.
 - **Optimistic concurrency.** Mutable records carry a revision, and a write
   based on a stale revision fails with `ConflictError` instead of overwriting.
+  Retry the operation after reading the current state.
 - **Idempotent inserts.** Re-inserting identical data under the same identifier
   is a no-op, and different data under it is a conflict.
-- **Integrity.** Foreign keys and write-ahead logging are on, with
-  `synchronous=FULL`, so a committed change survives a power loss. If the file
-  system cannot provide write-ahead logging, opening fails with `StorageError`
-  instead of running with weaker guarantees. Calls run in a worker thread,
-  serialized, so the event loop stays responsive. A cancelled call still
-  finishes or rolls back before the next one starts.
+- **Responsive calls.** Database work runs off the event loop, one call at a
+  time, so concurrent operations on one instance are safe.
 - **Write failures.** A full disk, a read-only file system or a locked file
-  fails the operation with `StorageError`, and the transaction is rolled back,
-  so nothing is half-written. The database stays usable once the cause is
-  fixed.
+  fails the operation with `StorageError` and nothing is written. The database
+  stays usable once the cause is fixed.
 - **Private files.** A new database directory and file are created readable
   only by their owner on POSIX systems. Permissions of existing directories and
   files are left as they are.
-- **Migrations.** The schema is versioned with numbered migrations recorded in
-  `schema_migrations`. Each migration runs in its own transaction and is
-  re-checked once the write lock is held, so two processes opening a new
-  database at the same time apply it once. Opening a database written by a
-  newer LearnWeave fails with `StorageError` rather than risking corruption, as
-  does a file that is not a SQLite database.
+- **Upgrades.** Opening a database created by an earlier LearnWeave upgrades
+  its schema in place, safely even when two processes open it at once. A
+  database written by a newer LearnWeave, or a file that is not a LearnWeave
+  database, is refused with `StorageError` rather than risking corruption.
 - **Clean shutdown.** Closing LearnWeave waits for the running database call,
-  then closes the connection. Later calls fail with `ClosedError` instead of
-  reopening a connection behind your back. If closing fails, calling `close`
-  again retries it.
+  then closes the database. Later calls fail with `ClosedError`. If closing
+  fails, calling `close` again retries it.
 
 ## Durability contract
 
@@ -84,14 +81,24 @@ without durable storage.
   recent commits may still be in the `-wal` file.
 - **Restore.** Stop LearnWeave, replace the database file and remove any
   leftover `-wal` and `-shm` files, then start again. The retrieval index is
-  rebuilt from the restored records.
-- **Crash recovery.** SQLite replays the write-ahead log on the next open.
-  Each LearnWeave change commits atomically with its audit event, so a crash
-  never leaves half of an operation behind.
+  rebuilt from the restored records. Repeat deletions made after the backup
+  was taken; see [What a deletion keeps](#what-a-deletion-keeps).
+- **Crash recovery.** Committed changes are recovered automatically on the
+  next open, and an interrupted change is discarded as a whole.
 - **Deployment.** Keep the database on local, durable storage. Network file
-  systems often do not support the locking that write-ahead logging needs. Run
-  one LearnWeave process per database file; use another repository
-  implementation when several processes must share state.
+  systems often do not provide the locking SQLite needs. Run one LearnWeave
+  process per database file; use another repository implementation when
+  several processes must share state.
+
+## Troubleshooting
+
+| Symptom | Cause and remedy |
+| --- | --- |
+| `StorageError` when opening | The file is not a LearnWeave database, was written by a newer version, or the file system does not support durable SQLite commits. Check the path and version, and move the database to local storage. |
+| `StorageError` on a write | Disk full, read-only file system or a lock held too long by another process. Fix the cause; nothing was written. |
+| `ConflictError` | Another caller changed the record first. Read the current state and retry. |
+| `ClosedError` | The instance was closed. Create a new one. |
+| A warning that deleted content will be cleared later | Another connection was reading during a deletion. LearnWeave retries the cleanup on later writes and on close. |
 
 ## After a restart
 
@@ -108,21 +115,30 @@ outcomes, and keeps the learned state consistent in the same transaction:
 
 ![Deletion impact](../assets/diagrams/deletion-impact.png){ .diagram }
 
-- Patterns derived from a deleted experience are recomputed from the surviving
-  experiences. If those still support the pattern, it gets a new version with
-  the recomputed support; otherwise it is retired and can no longer be used for
-  synthesis.
+- Patterns derived from a deleted experience are recomputed from the complete
+  surviving history of the scope. If it still supports the pattern, the
+  pattern gets a new version with the recomputed support; otherwise it is
+  retired and can no longer be used for synthesis.
+- A pattern is never judged on part of the history. When more experiences
+  survive than `limits.max_reassessment_records`, the affected patterns are
+  marked `pending_reassessment` instead: they keep their content, cannot be
+  used for synthesis, and are listed in `DeletionImpact.pending_patterns`.
+  Repeating the deletion request, or a complete pattern discovery, settles
+  them once the history fits the limit (raise it, or delete older
+  experiences).
 - Knowledge derived from those patterns or experiences is withdrawn for review,
   and evidence from deleted experiences no longer counts toward it.
 - Tombstones record which experiences were deleted, without their content, so
   repeating a request is safe: it reports `already_deleted` and completes any
-  reassessment an interrupted request left behind. An experience ingested again
+  reassessment an interrupted or pending request left behind. An experience
+  ingested again
   after deletion is new data: it can support patterns again, but evidence and
   knowledge recorded before the deletion stay withdrawn and do not start
   counting again.
 
 The returned `DeletionImpact` lists the deleted, already deleted and unknown
-experiences, and the affected, revised and retired patterns and knowledge.
+experiences, the affected, revised, retired and pending patterns, and the
+affected and withdrawn knowledge.
 
 ### What a deletion keeps
 
@@ -146,11 +162,12 @@ A deletion keeps only what is needed to make it permanent and accountable:
   delivery state, and the sink receives an `experience.deleted` event carrying
   only the reason code. Delivery is retried until acknowledged; see
   [Events](access-and-events.md#events).
-- **The database file.** SQLite overwrites deleted rows (`secure_delete`) and
-  truncates the write-ahead log after each deletion, so erased content does
-  not linger in free pages or log frames. While another connection is reading,
-  the log cannot be truncated; LearnWeave logs a warning and retries on later
-  writes and on close.
+- **The database files.** The SQLite repository asks SQLite to overwrite
+  deleted content and to clear its write-ahead log after a deletion. While
+  another connection is reading, the log cannot be cleared yet; LearnWeave
+  logs a warning and retries on later writes and on close. See
+  [Physical erasure](#physical-erasure) for what this does and does not
+  guarantee.
 
 Knowledge versions and the audit trail are kept so that past decisions remain
 explainable. Their claims are written from patterns and evidence, not copied
@@ -167,6 +184,24 @@ Restoring a backup taken before a deletion brings the deleted experiences
 back. Keep the deleted identifiers, for example from `experience.deleted`
 events, and repeat the deletions after a restore; deletion is idempotent, so
 repeating one that the backup already contains only reports `already_deleted`.
+
+### Physical erasure
+
+A deletion is logical first: once it commits, the content can no longer be
+read, retrieved or used by LearnWeave. Whether the bytes are also gone from
+the storage medium depends on layers LearnWeave does not control:
+
+| Layer | What happens |
+| --- | --- |
+| Database pages | SQLite overwrites the content of deleted rows in the pages it frees. |
+| Write-ahead log and journals | Earlier page images remain until the log is cleared. Clearing waits for active readers and open transactions, so remnants can persist for a while. |
+| Backups and snapshots | Unaffected. Expire them according to your retention policy. |
+| File system | Copy-on-write and journaling file systems, and file copies made by tools, may keep old blocks. |
+| SSDs and other flash media | Wear levelling can keep old data in blocks the operating system cannot address. Only media-level sanitization, or encryption with destruction of the key, removes it. |
+
+For regulated erasure, keep the database on encrypted storage, keep backups
+on a defined expiry, and rely on cryptographic erasure or media sanitization
+for physical removal.
 
 ## Another database
 
@@ -185,9 +220,9 @@ small on purpose:
   any of several values of one indexed field.
 - `page` returns at most `limit` records ordered by one indexed field value and
   then identifier, both descending, starting strictly below a
-  `(value, identifier)` cursor and stopping at a lower bound. Learning runs
-  read experiences this way, newest first, so memory follows
-  `limits.max_records_per_run` rather than the size of the history.
+  `(value, identifier)` cursor and stopping at a lower bound. LearnWeave reads
+  long histories this way, page by page, so no page has to hold the whole
+  history.
 
 A PostgreSQL implementation needs one table and one index table, which is
 roughly what the SQLite repository does, and declares

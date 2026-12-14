@@ -49,6 +49,9 @@ if TYPE_CHECKING:
     from learnweave.intelligence.detectors import PatternDetector
 
 _TERMINAL = frozenset({PatternStatus.RETIRED, PatternStatus.SUPERSEDED})
+_PENDING = PatternStatus.PENDING_REASSESSMENT
+_WITHOUT_EVIDENCE = _TERMINAL | {_PENDING}
+"""Statuses whose version records no analysis evidence: their support is not current."""
 
 
 class DiscoverPatternsRequest(Request):
@@ -59,7 +62,7 @@ class DiscoverPatternsRequest(Request):
         since: Only experiences that occurred at or after this time.
         until: Only experiences that occurred before this time.
         retire_missing: Retire patterns no longer detected. Only honoured for
-            unbounded analyses, where absence is meaningful.
+            unbounded, complete analyses, where absence is meaningful.
     """
 
     scope: Scope
@@ -73,6 +76,9 @@ class DiscoveryResult(FrozenModel):
 
     Attributes:
         analysed_experiences: Experiences analysed.
+        complete: Whether every experience in range was analysed; ``False``
+            when ``max_records_per_run`` limited the analysis to the newest
+            ones, in which case no pattern was retired for being absent.
         created: Newly detected patterns.
         updated: Patterns that received a new version.
         unchanged: Patterns detected again without change.
@@ -80,6 +86,7 @@ class DiscoveryResult(FrozenModel):
     """
 
     analysed_experiences: int
+    complete: bool = True
     created: tuple[str, ...] = ()
     updated: tuple[str, ...] = ()
     unchanged: tuple[str, ...] = ()
@@ -228,7 +235,10 @@ class PatternWriter:
         )
 
     def ended(self, current: Pattern, status: PatternStatus, reason: str) -> Pattern:
-        """Return the retired or superseded next version of ``current``."""
+        """Return the next version of ``current`` with a new status and unchanged content.
+
+        Used to retire, supersede or suspend a pattern pending reassessment.
+        """
         return current.evolve(
             version=current.version + 1,
             status=status,
@@ -298,7 +308,7 @@ class PatternWriter:
                 details={"version": pattern.version, "status": pattern.status.value},
             ),
         ]
-        if pattern.status not in _TERMINAL:
+        if pattern.status not in _WITHOUT_EVIDENCE:
             operations.append(Store.insert(self._evidence(pattern)))
         return operations
 
@@ -336,6 +346,7 @@ class PatternWriter:
                 successes=min(round(support.rate * support.sample_size), support.sample_size),
                 baseline_size=support.baseline_size,
                 baseline_successes=min(baseline_successes, support.baseline_size),
+                polarity=support.polarity,
             ),
             trend=support.trend,
             severity=pattern.risk,
@@ -354,10 +365,15 @@ class PatternWriter:
     ) -> tuple[list[Operation], tuple[str, ...], tuple[str, ...]]:
         """Recompute patterns from surviving experiences after a deletion.
 
-        A pattern still detected in ``survivors`` receives a new version whose
-        support, confidence, stability and eligibility come only from them.
-        A pattern no longer detected, or whose detector is not configured, is
-        retired so it can never be synthesized again. No pattern is created.
+        ``survivors`` must be the complete surviving history: a pattern absent
+        from it is retired, so a partial history would retire patterns that
+        older experiences still support. A pattern still detected in
+        ``survivors`` receives a new version whose support, confidence,
+        stability and eligibility come only from them, unless its current
+        version already has exactly that content, so repeating a reassessment
+        changes nothing. A pattern no longer detected, or whose detector is not
+        configured, is retired so it can never be synthesized again. No
+        pattern is created.
 
         Returns:
             The operations to commit, revised pattern ids and retired pattern ids.
@@ -380,12 +396,38 @@ class PatternWriter:
                 operations.extend(self.write(pattern, current, actor, "pattern.retired"))
                 retired.append(pattern_id)
                 continue
-            # The current version referenced deleted experiences, so a surviving draft always differs.
             digest = fingerprint(draft.model_dump(mode="json"))
+            if current.content_digest == digest and current.status is not _PENDING:
+                continue
             pattern = self.version(scope, pattern_id, draft, digest, current)
             operations.extend(self.write(pattern, current, actor, "pattern.reevaluated"))
             revised.append(pattern_id)
         return operations, tuple(revised), tuple(retired)
+
+    async def suspend(
+        self, scope: Scope, pattern_ids: Iterable[str], *, actor: str, reason: str
+    ) -> tuple[list[Operation], tuple[str, ...]]:
+        """Mark patterns pending reassessment when the surviving history cannot be loaded completely.
+
+        Their content is kept for reference but they are no longer eligible
+        for synthesis and record no new evidence, until a complete
+        reassessment or a later discovery versions them again.
+
+        Returns:
+            The operations to commit and the ids of the patterns left pending.
+        """
+        operations: list[Operation] = []
+        pending: list[str] = []
+        for pattern_id in sorted(set(pattern_ids)):
+            current = await self._runtime.store.get(Pattern, scope, pattern_id)
+            if current is None or current.status in _TERMINAL:
+                continue
+            pending.append(pattern_id)
+            if current.status is _PENDING:
+                continue
+            pattern = self.ended(current, _PENDING, reason)
+            operations.extend(self.write(pattern, current, actor, "pattern.reassessment_pending"))
+        return operations, tuple(pending)
 
 
 class PatternService:
@@ -404,16 +446,26 @@ class PatternService:
         self._writer = PatternWriter(runtime, detectors)
 
     async def discover(self, request: DiscoverPatternsRequest) -> DiscoveryResult:
-        """Detect patterns, version changed ones and retire unsupported ones."""
+        """Detect patterns, version changed ones and retire unsupported ones.
+
+        Discovery analyses at most ``max_records_per_run`` experiences, the
+        newest in range. When the range holds more, the result reports an
+        incomplete analysis, and absence from it is not treated as evidence:
+        no pattern is retired and no pattern pending reassessment changes.
+        """
         await self._runtime.authorize(
             request.principal, request.scope, Action.LEARN, "patterns.discover"
         )
-        views = await self._experiences.load(
+        population = await self._experiences.load(
             request.scope, since=request.since, until=request.until
         )
         full = request.since is None and request.until is None and request.retire_missing
         return await self.analyse(
-            request.scope, views, retire_missing=full, actor=request.principal
+            request.scope,
+            population.views,
+            retire_missing=full and population.complete,
+            complete=population.complete,
+            actor=request.principal,
         )
 
     async def analyse(
@@ -422,6 +474,7 @@ class PatternService:
         views: Sequence[ExperienceView],
         *,
         retire_missing: bool,
+        complete: bool,
         actor: str | None,
     ) -> DiscoveryResult:
         """Run every detector over ``views`` and persist the resulting pattern versions."""
@@ -434,13 +487,11 @@ class PatternService:
         for pattern_id, draft in sorted(drafts.items()):
             current = existing.get(pattern_id)
             digest = fingerprint(draft.model_dump(mode="json"))
-            if (
-                current is not None
-                and current.content_digest == digest
-                and current.status not in _TERMINAL
-            ):
-                unchanged.append(pattern_id)
-                continue
+            if current is not None and current.status not in _TERMINAL:
+                pending = current.status is _PENDING
+                if (current.content_digest == digest and not pending) or (pending and not complete):
+                    unchanged.append(pattern_id)
+                    continue
             pattern = writer.version(scope, pattern_id, draft, digest, current)
             operations.extend(
                 writer.write(pattern, current, actor, f"pattern.{pattern.status.value}")
@@ -463,6 +514,7 @@ class PatternService:
         await runtime.store.commit(operations)
         return DiscoveryResult(
             analysed_experiences=len(views),
+            complete=complete,
             created=tuple(created),
             updated=tuple(updated),
             unchanged=tuple(unchanged),

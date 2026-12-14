@@ -6,9 +6,9 @@ relevant to a situation. LearnWeave answers with knowledge that is relevant
 
 ## RetrievalLoom ranks, LearnWeave decides
 
-[RetrievalLoom](https://github.com/smuniharish/retrievalloom) is the only
-retrieval engine LearnWeave uses. LearnWeave does not implement BM25, vector,
-fuzzy, hybrid or reranking search of its own, and it has no fallback path.
+[RetrievalLoom](https://retrievalloom.readthedocs.io/en/latest/) is the only
+retrieval engine LearnWeave uses: it performs retrieval and ranking, and
+LearnWeave has no search or ranking of its own and no fallback path.
 
 ![Retrieval qualification](../assets/diagrams/retrieval-qualification.png){ .diagram }
 
@@ -72,51 +72,35 @@ When a consumer applies knowledge, `evaluation.record_usage` records whether it
 helped. Usage feeds [operational effectiveness](../concepts/evidence.md#six-separate-signals)
 and, when applied knowledge fails too often, triggers reassessment.
 
-## Bring your own engine
+## Configure retrieval
 
-By default LearnWeave creates an in-memory RetrievalLoom engine, owns it, and
-closes it on shutdown. That engine runs RetrievalLoom's lexical methods and
-leaves dense (embedding) retrieval off, because dense retrieval needs an
-embedding model that LearnWeave cannot choose for you. It therefore produces
-no `method_unavailable` warnings.
+Retrieval and ranking belong to RetrievalLoom, including which retrieval
+methods run, embedding models, rerankers and storage. By default LearnWeave
+creates an in-memory RetrievalLoom engine with RetrievalLoom's default
+configuration, owns it, and closes it on shutdown.
 
-To use dense or hybrid retrieval, a persistent metadata store or a vector
-database such as Qdrant, configure a RetrievalLoom `RetrievalEngine` with
-RetrievalLoom's own components and pass it in:
+To choose models, methods or persistent storage, configure a RetrievalLoom
+engine as described in the
+[RetrievalLoom documentation](https://retrievalloom.readthedocs.io/en/latest/)
+and pass it in:
 
 ```python
 from learnweave import Components, LearnWeave
-from retrievalloom import Components as RetrievalComponents, EngineSetup, RetrievalEngine
+from retrievalloom import EngineSetup, RetrievalEngine
 
-engine = RetrievalEngine(
-    EngineSetup(components=RetrievalComponents(embedding=my_embedder, vector_store=my_store))
-)
-lw = LearnWeave(config, components=Components(retrieval_engine=engine))
+engine = RetrievalEngine(EngineSetup())  # configure retrieval here
+async with LearnWeave(config, components=Components(retrieval_engine=engine)) as lw:
+    ...
 ```
 
-RetrievalLoom does not include an embedding model: `my_embedder` implements
-RetrievalLoom's `EmbeddingModelABC` for the model you choose. Without a
-`vector_store`, RetrievalLoom stores vectors in an in-process Qdrant.
-`examples/dense_retrieval.py` shows a complete embedder for a local
-[bge-m3](https://huggingface.co/BAAI/bge-m3) ONNX model, using the
-`onnxruntime` and `tokenizers` packages that RetrievalLoom already installs. A
-reworded question that lexical retrieval misses then finds the right procedure.
-
-Rerankers and NLI models are supplied the same way, as `reranker=` and `nli=`
-components implementing RetrievalLoom's `RerankerABC` and `NLIABC`. NLI is off
-by default and is enabled in RetrievalLoom's `EngineConfig`.
-`examples/local_model_pipeline.py` wires a local bge-reranker-v2-m3
-cross-encoder and an UltraBERT NLI model through `transformers`. NLI
-judgements are relevance signals inside RetrievalLoom; they never validate
-LearnWeave knowledge, which only governance and evidence assessment do.
-
-See the [RetrievalLoom documentation](https://github.com/smuniharish/retrievalloom)
-for the available stores, rerankers and NLI models. LearnWeave uses a supplied
-engine but never closes it; you own its lifecycle.
+LearnWeave uses a supplied engine but never closes it; you own its lifecycle.
+`examples/dense_retrieval.py` and `examples/local_model_pipeline.py` show
+engines configured with local embedding, reranking and NLI models. Whatever
+RetrievalLoom concludes about relevance, LearnWeave still qualifies every
+result: a relevance or entailment judgement never validates knowledge.
 
 LearnWeave never substitutes another retrieval method. If the engine cannot
-run a requested method, for example dense retrieval without an embedder, the
-result is still returned from the methods that did run, and RetrievalLoom's
-warning, such as `retrieval method_unavailable: dense`, is passed through in the
-response's `warnings` and `retrieval_status`. Treat it as a configuration
-problem to fix, not as noise.
+run a requested method, the result is returned from the methods that did run,
+and RetrievalLoom's warning, such as `retrieval method_unavailable: dense`, is
+passed through in the response's `warnings` and `retrieval_status`. Treat it
+as a configuration problem to fix, not as noise.

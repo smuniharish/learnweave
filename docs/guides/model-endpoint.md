@@ -66,10 +66,10 @@ Other model-assisted operations are `patterns.explain`,
 ## Other providers
 
 To use a provider with a different protocol, or an SDK, implement
-`learnweave.integrations.llm.ModelProvider`:
+`learnweave.integrations.ModelProvider`:
 
 ```python
-from learnweave.integrations.llm import ModelProvider, ModelRequest, ModelResponse
+from learnweave.integrations import ModelProvider, ModelRequest, ModelResponse
 
 
 class MyProvider(ModelProvider):

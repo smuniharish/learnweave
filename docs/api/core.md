@@ -6,64 +6,64 @@ repository boundary with its in-memory and SQLite implementations. Import from
 
 ## Core
 
-::: learnweave.core.runtime.AccessCheck
+::: learnweave.core.AccessCheck
 
-::: learnweave.core.runtime.AccessGrant
+::: learnweave.core.AccessGrant
 
-::: learnweave.core.runtime.AccessPolicy
+::: learnweave.core.AccessPolicy
 
-::: learnweave.core.runtime.Action
+::: learnweave.core.Action
 
-::: learnweave.core.runtime.AllowAllPolicy
+::: learnweave.core.AllowAllPolicy
 
-::: learnweave.core.runtime.AuditEvent
+::: learnweave.core.AuditEvent
 
-::: learnweave.core.models.CollectionMethod
+::: learnweave.core.CollectionMethod
 
-::: learnweave.core.models.Condition
+::: learnweave.core.Condition
 
-::: learnweave.core.models.ConditionOperator
+::: learnweave.core.ConditionOperator
 
-::: learnweave.core.runtime.DenyAllPolicy
+::: learnweave.core.DenyAllPolicy
 
-::: learnweave.core.runtime.EventSink
+::: learnweave.core.EventSink
 
-::: learnweave.core.runtime.Identity
+::: learnweave.core.Identity
 
-::: learnweave.core.runtime.LearnWeaveEvent
+::: learnweave.core.LearnWeaveEvent
 
-::: learnweave.core.models.ModelProvenance
+::: learnweave.core.ModelProvenance
 
-::: learnweave.core.models.ModelValidation
+::: learnweave.core.ModelValidation
 
-::: learnweave.core.models.Provenance
+::: learnweave.core.Provenance
 
-::: learnweave.core.models.ProvenanceOrigin
+::: learnweave.core.ProvenanceOrigin
 
-::: learnweave.core.models.RiskLevel
+::: learnweave.core.RiskLevel
 
-::: learnweave.core.models.Scope
+::: learnweave.core.Scope
 
-::: learnweave.core.runtime.ScopedAccessPolicy
+::: learnweave.core.ScopedAccessPolicy
 
-::: learnweave.core.models.SourceKind
+::: learnweave.core.SourceKind
 
-::: learnweave.core.models.Volatility
+::: learnweave.core.Volatility
 
 ## Storage
 
-::: learnweave.repositories.base.Delete
+::: learnweave.repositories.Delete
 
-::: learnweave.repositories.base.Durability
+::: learnweave.repositories.Durability
 
-::: learnweave.repositories.memory.InMemoryRepository
+::: learnweave.repositories.InMemoryRepository
 
-::: learnweave.repositories.base.Insert
+::: learnweave.repositories.Insert
 
-::: learnweave.repositories.base.Put
+::: learnweave.repositories.Put
 
-::: learnweave.repositories.base.Repository
+::: learnweave.repositories.Repository
 
-::: learnweave.repositories.sqlite.SQLiteRepository
+::: learnweave.repositories.SQLiteRepository
 
-::: learnweave.repositories.base.StoredRecord
+::: learnweave.repositories.StoredRecord

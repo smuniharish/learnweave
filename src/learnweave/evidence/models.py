@@ -60,20 +60,42 @@ class EvidenceRelation(StrEnum):
     CONTRADICTS = "contradicts"
 
 
+class OutcomePolarity(StrEnum):
+    """What a higher rate of observations consistent with a claim means for outcomes."""
+
+    BENEFICIAL = "beneficial"
+    """A higher rate is a better outcome, for example a success rate."""
+    HARMFUL = "harmful"
+    """A higher rate is a worse outcome, for example a failure rate."""
+    NEUTRAL = "neutral"
+    """A higher rate is neither better nor worse, for example a share of high measurements."""
+
+
 class Statistic(FrozenModel):
     """Sample information behind statistical evidence.
+
+    ``successes`` counts observations consistent with the claim, whatever
+    the claim is about: for a claim about failures they are failures.
+    ``polarity`` says what those observations mean for outcomes, so a higher
+    failure rate is never reported as an improvement.
+
+    The baseline, when present, is the comparison population of this same
+    statistic: the observed and baseline counts come from one study, so they
+    are compared with each other and never with another statistic's baseline.
 
     Attributes:
         sample_size: Observations analysed.
         successes: Observations consistent with the claim.
-        baseline_size: Observations in the comparison population.
+        baseline_size: Observations in the comparison population; ``0`` when there is none.
         baseline_successes: Consistent observations in the comparison population.
+        polarity: Whether consistent observations are a beneficial, harmful or neutral outcome.
     """
 
     sample_size: Annotated[int, Field(ge=1)]
     successes: Annotated[int, Field(ge=0)]
     baseline_size: Annotated[int, Field(ge=0)] = 0
     baseline_successes: Annotated[int, Field(ge=0)] = 0
+    polarity: OutcomePolarity = OutcomePolarity.BENEFICIAL
 
     @model_validator(mode="after")
     def _counts_fit(self) -> Self:
@@ -297,16 +319,22 @@ class EvidenceAssessment(FrozenModel):
 
 
 class EffectDirection(StrEnum):
-    """What a comparison with a baseline shows."""
+    """What a comparison with a baseline shows, given the `OutcomePolarity` of the rate."""
 
     IMPROVEMENT = "improvement"
-    """The rate is credibly higher than the baseline."""
+    """The outcome is credibly better: a beneficial rate is higher, or a harmful rate lower."""
     DETERIORATION = "deterioration"
-    """The rate is credibly lower than the baseline."""
+    """The outcome is credibly worse: a beneficial rate is lower, or a harmful rate higher."""
+    HIGHER = "higher"
+    """A neutral rate is credibly higher than the baseline."""
+    LOWER = "lower"
+    """A neutral rate is credibly lower than the baseline."""
     NO_DIFFERENCE = "no_difference"
     """The difference is credibly within the equivalence margin."""
     INSUFFICIENT_EVIDENCE = "insufficient_evidence"
     """The samples cannot distinguish any of the above."""
+    INCOMPARABLE = "incomparable"
+    """The compared statistics have different polarities, so no single direction applies."""
 
 
 class ClaimConfidence(FrozenModel):
@@ -317,12 +345,17 @@ class ClaimConfidence(FrozenModel):
         uncertainty: Width of the plausible range, from 0 to 1.
         method: How the confidence was computed.
         direction: For a baseline comparison, what the comparison shows.
+        sample_size: Statistical observations the value was computed from.
+        uncompared_sample_size: Statistical observations left out of a baseline
+            comparison because they have no comparison population of their own.
     """
 
     value: Fraction
     uncertainty: Fraction
     method: str
     direction: EffectDirection | None = None
+    sample_size: Annotated[int, Field(ge=0)] = 0
+    uncompared_sample_size: Annotated[int, Field(ge=0)] = 0
 
 
 class ExclusionReason(StrEnum):
@@ -523,15 +556,32 @@ def claim_confidence(
     """Return the confidence of a claim given its evidence.
 
     The evidence is reduced with `canonical_evidence`, exactly as for
-    `assess_evidence`, so copies never add statistical weight. Statistical
-    evidence with a comparison population yields the one-sided
-    two-proportion z-test confidence that the observed rate is higher than
-    the baseline, so a deterioration gives low confidence, and reports the
-    `EffectDirection`. Statistical evidence without one yields the Wilson
-    lower bound of the pooled rate. Trend evidence yields the lowest one-sided
-    t-test confidence in the direction of its slope. Other evidence yields a
-    credibility-weighted estimate. Contradicting evidence always lowers
-    confidence; the uncertainty reports the width of the plausible range.
+    `assess_evidence`, so copies never add statistical weight.
+
+    Statistical evidence is never pooled across incompatible populations:
+
+    * Statistics with a comparison population are compared each with its own
+      baseline. One statistic yields the one-sided two-proportion z-test
+      confidence that its rate is higher than its baseline; several are
+      combined with the Cochran-Mantel-Haenszel test, which compares within
+      each population and so cannot reverse a conclusion by mixing them. A
+      rate below its baseline therefore gives low confidence in the claim.
+      Confidence concerns the claim, not whether its outcome is desirable:
+      a credibly higher failure rate is strong support for a failure claim,
+      and its direction is a deterioration. The result reports the
+      `EffectDirection` in terms of the statistics' `OutcomePolarity`, or
+      `EffectDirection.INCOMPARABLE` when their polarities differ.
+    * Statistics without a comparison population are then left out of the
+      comparison, because no baseline describes them; the result reports
+      their size as ``uncompared_sample_size``. A missing baseline is never
+      treated as zero.
+    * Only when no statistic has a comparison population does the result
+      use the Wilson lower bound of the pooled rate.
+
+    Trend evidence yields the lowest one-sided t-test confidence in the
+    direction of its slope. Other evidence yields a credibility-weighted
+    estimate. Contradicting evidence always lowers confidence; the
+    uncertainty reports the width of the plausible range of the rate.
     """
     supporting = [
         e for e in canonical_evidence(evidence).counted if e.relation is EvidenceRelation.SUPPORTS
@@ -540,22 +590,36 @@ def claim_confidence(
     trends = [e.trend for e in supporting if e.trend is not None]
     penalty = 1 - assessment.contradiction_share
     if stats:
-        successes = sum(s.successes for s in stats)
-        total = sum(s.sample_size for s in stats)
+        compared = [s for s in stats if s.baseline_size]
+        uncompared = [s for s in stats if not s.baseline_size]
+        counted = compared or uncompared
+        successes = sum(s.successes for s in counted)
+        total = sum(s.sample_size for s in counted)
         low, high = wilson_interval(successes, total)
-        base_size = sum(s.baseline_size for s in stats)
-        if base_size:
-            base_successes = sum(s.baseline_successes for s in stats)
-            value = difference_confidence(successes, total, base_successes, base_size)
-            direction = effect_direction(successes, total, base_successes, base_size)
-            method = "two_proportion_z_test"
+        direction: EffectDirection | None = None
+        if compared:
+            strata = [
+                (s.successes, s.sample_size, s.baseline_successes, s.baseline_size)
+                for s in compared
+            ]
+            value, difference, error = _stratified(strata)
+            polarities = {s.polarity for s in compared}
+            direction = (
+                _oriented(_compare(value, difference, error), polarities.pop())
+                if len(polarities) == 1
+                else EffectDirection.INCOMPARABLE
+            )
+            method = "two_proportion_z_test" if len(compared) == 1 else "cochran_mantel_haenszel"
+            total += sum(s.baseline_size for s in compared)
         else:
-            value, direction, method = low, None, "wilson_lower_bound"
+            value, method = low, "wilson_lower_bound"
         return ClaimConfidence(
             value=round(value * penalty, 6),
             uncertainty=round(high - low, 6),
             method=method,
             direction=direction,
+            sample_size=total,
+            uncompared_sample_size=sum(s.sample_size for s in uncompared) if compared else 0,
         )
     if trends:
         return ClaimConfidence(
@@ -571,22 +635,65 @@ def claim_confidence(
     )
 
 
+def _stratified(strata: Sequence[tuple[int, int, int, int]]) -> tuple[float, float, float]:
+    """Compare rates with baselines within each stratum and combine the strata.
+
+    Each stratum is ``(successes, total, baseline_successes, baseline_total)``
+    with both totals positive. Returns the one-sided confidence that the rate
+    is higher than the baseline (the Cochran-Mantel-Haenszel z statistic, which
+    for one stratum equals the pooled two-proportion z-test), the
+    Mantel-Haenszel weighted difference of rates, and its standard error.
+    """
+    excess = variance = weights = difference = spread = 0.0
+    for successes, total, base_successes, base_total in strata:
+        size = total + base_total
+        consistent = successes + base_successes
+        weight = total * base_total / size
+        rate, base = successes / total, base_successes / base_total
+        excess += successes - total * consistent / size
+        variance += total * base_total * consistent * (size - consistent) / size**3
+        weights += weight
+        difference += weight * (rate - base)
+        spread += weight**2 * (rate * (1 - rate) / total + base * (1 - base) / base_total)
+    # Zero variance means every stratum is all-consistent or none-consistent, so rates are equal.
+    higher = 0.5 if variance == 0 else NormalDist().cdf(excess / math.sqrt(variance))
+    return higher, difference / weights, math.sqrt(spread) / weights
+
+
+def _compare(
+    higher: float, difference: float, error: float, level: float = 0.95, margin: float = 0.05
+) -> EffectDirection:
+    """Classify a rate against its baseline as higher, lower, equivalent or undecided."""
+    if higher >= level:
+        return EffectDirection.HIGHER
+    if 1 - higher >= level:
+        return EffectDirection.LOWER
+    if abs(difference) + NormalDist().inv_cdf(level) * error < margin:
+        return EffectDirection.NO_DIFFERENCE
+    return EffectDirection.INSUFFICIENT_EVIDENCE
+
+
+def _oriented(direction: EffectDirection, polarity: OutcomePolarity) -> EffectDirection:
+    """Translate a higher or lower rate into a better or worse outcome."""
+    better = {
+        OutcomePolarity.BENEFICIAL: EffectDirection.HIGHER,
+        OutcomePolarity.HARMFUL: EffectDirection.LOWER,
+    }.get(polarity)
+    if better is None or direction not in {EffectDirection.HIGHER, EffectDirection.LOWER}:
+        return direction
+    return EffectDirection.IMPROVEMENT if direction is better else EffectDirection.DETERIORATION
+
+
 def difference_confidence(
     successes: int, total: int, base_successes: int, base_total: int
 ) -> float:
-    """Return the one-sided confidence that the success rate is higher than the baseline.
+    """Return the one-sided confidence that the rate is higher than the baseline.
 
     This is the two-proportion z-test with a pooled standard error. Equal
     rates give 0.5, and a rate below the baseline gives less than 0.5, so a
-    deterioration is never reported as confidence in an improvement.
+    lower rate is never reported as confidence in a higher one.
     """
-    rate, base = successes / total, base_successes / base_total
-    pooled = (successes + base_successes) / (total + base_total)
-    spread = math.sqrt(pooled * (1 - pooled) * (1 / total + 1 / base_total))
-    if spread == 0:
-        # Pooled rate is 0 or 1, so both rates are equal.
-        return 0.5
-    return NormalDist().cdf((rate - base) / spread)
+    return _stratified([(successes, total, base_successes, base_total)])[0]
 
 
 def student_t_cdf(t: float, df: float) -> float:
@@ -702,30 +809,24 @@ def effect_direction(
     base_successes: int,
     base_total: int,
     *,
+    polarity: OutcomePolarity = OutcomePolarity.BENEFICIAL,
     level: float = 0.95,
     margin: float = 0.05,
 ) -> EffectDirection:
-    """Classify a success rate against a baseline.
+    """Classify a rate against a baseline, as a better or worse outcome given its polarity.
 
-    An improvement or deterioration requires one-sided confidence of at least
-    ``level`` in that direction. No difference requires the two one-sided
-    tests of equivalence: the ``level`` confidence interval of the difference
+    A credible difference requires one-sided confidence of at least ``level``
+    in that direction. A higher beneficial rate or a lower harmful rate is an
+    improvement; the reverse is a deterioration; a neutral rate is only
+    higher or lower. No difference requires the two one-sided tests of
+    equivalence: the ``level`` confidence interval of the difference
     (unpooled standard error) lies within ``margin`` of zero. Anything else
     is insufficient evidence.
     """
     if total <= 0 or base_total <= 0:
         return EffectDirection.INSUFFICIENT_EVIDENCE
-    higher = difference_confidence(successes, total, base_successes, base_total)
-    if higher >= level:
-        return EffectDirection.IMPROVEMENT
-    if 1 - higher >= level:
-        return EffectDirection.DETERIORATION
-    rate, base = successes / total, base_successes / base_total
-    error = math.sqrt(rate * (1 - rate) / total + base * (1 - base) / base_total)
-    reach = abs(rate - base) + NormalDist().inv_cdf(level) * error
-    if reach < margin:
-        return EffectDirection.NO_DIFFERENCE
-    return EffectDirection.INSUFFICIENT_EVIDENCE
+    higher, difference, error = _stratified([(successes, total, base_successes, base_total)])
+    return _oriented(_compare(higher, difference, error, level, margin), polarity)
 
 
 __all__ = [
@@ -741,6 +842,7 @@ __all__ = [
     "EvidenceType",
     "ExcludedEvidence",
     "ExclusionReason",
+    "OutcomePolarity",
     "Statistic",
     "TrendDirection",
     "TrendStatistic",

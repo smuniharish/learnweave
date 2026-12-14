@@ -3,20 +3,20 @@
 Review, lifecycle changes, supersession, the review queue and the audit trail.
 Import from `learnweave.governance`.
 
-::: learnweave.governance.service.AuditTrailRequest
+::: learnweave.governance.AuditTrailRequest
 
-::: learnweave.governance.service.ChangeLifecycleRequest
+::: learnweave.governance.ChangeLifecycleRequest
 
-::: learnweave.governance.service.LifecycleAction
+::: learnweave.governance.LifecycleAction
 
-::: learnweave.governance.service.ReviewDecision
+::: learnweave.governance.ReviewDecision
 
-::: learnweave.governance.service.ReviewKnowledgeRequest
+::: learnweave.governance.ReviewKnowledgeRequest
 
-::: learnweave.governance.service.ReviewQueueRequest
+::: learnweave.governance.ReviewQueueRequest
 
-::: learnweave.governance.service.ReviewSummary
+::: learnweave.governance.ReviewSummary
 
-::: learnweave.governance.service.ReviewSummaryRequest
+::: learnweave.governance.ReviewSummaryRequest
 
-::: learnweave.governance.service.SupersedeKnowledgeRequest
+::: learnweave.governance.SupersedeKnowledgeRequest

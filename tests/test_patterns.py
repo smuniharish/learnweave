@@ -9,8 +9,14 @@ import pytest
 from pydantic import ValidationError
 
 from learnweave import Components, LearnWeave
+from learnweave.core import Condition
 from learnweave.errors import InvalidRequestError, NotFoundError
-from learnweave.evidence import AssessEvidenceRequest
+from learnweave.evidence import (
+    AssessEvidenceRequest,
+    EffectDirection,
+    EvidenceReport,
+    OutcomePolarity,
+)
 from learnweave.evidence.models import ANALYSIS_SOURCE, fit_trend
 from learnweave.experiences import (
     ExperienceInput,
@@ -336,6 +342,40 @@ async def test_recovery_experiences_yield_associations_never_causal_claims(lw: L
     assert explained.model is None
     assert explained.fallback_reason == "no model provider is configured"
     assert "This is an association; it does not establish causation." in explained.caveats
+
+
+async def test_a_higher_failure_rate_is_never_reported_as_an_improvement(lw: LearnWeave) -> None:
+    experiences = [recovery(i, ok=i % 10 >= 7, context={"region": "eu"}) for i in range(20)]
+    experiences += [recovery(100 + i, ok=i % 10 != 0, context={"region": "us"}) for i in range(20)]
+    await lw.experiences.ingest(IngestExperiencesRequest(scope=SCOPE, experiences=experiences))
+    await discover(lw)
+    patterns = await lw.patterns.list(ListPatternsRequest(scope=SCOPE))
+
+    def association(region: str) -> Pattern:
+        return next(
+            p
+            for p in patterns
+            if p.detection.detector == "outcome-association"
+            and p.conditions == (Condition(attribute="region", value=region),)
+        )
+
+    failing, succeeding = association("eu"), association("us")
+    assert failing.type is PatternType.FAILURE
+    assert (failing.support.rate, failing.support.baseline_rate) == (0.7, 0.1)
+    assert failing.support.polarity is OutcomePolarity.HARMFUL
+    assert succeeding.support.polarity is OutcomePolarity.BENEFICIAL
+
+    async def report(pattern: Pattern) -> EvidenceReport:
+        return await lw.evidence.assess(AssessEvidenceRequest(scope=SCOPE, subject_id=pattern.id))
+
+    failure_report, success_report = await report(failing), await report(succeeding)
+    (record,) = failure_report.evidence
+    assert record.statistic is not None
+    assert record.statistic.polarity is OutcomePolarity.HARMFUL
+    assert EvidenceReport.model_validate_json(failure_report.model_dump_json()) == failure_report
+    assert failure_report.confidence.direction is EffectDirection.DETERIORATION
+    assert failure_report.confidence.value > 0.95, "the failure claim itself is well supported"
+    assert success_report.confidence.direction is EffectDirection.IMPROVEMENT
 
 
 async def test_single_critical_occurrences_are_eligible_for_synthesis(lw: LearnWeave) -> None:

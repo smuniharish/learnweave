@@ -1,5 +1,5 @@
 flowchart LR
-    start["RunLearningRequest<br/>scope, kind, idempotency key"] --> lock["Per-scope lock<br/>run timeout"]
+    start["RunLearningRequest<br/>scope, kind, idempotency key"] --> lock["One run per scope<br/>at a time, time-limited"]
     lock --> s1["discover patterns"]
     s1 --> s2["reassess patterns"]
     s2 --> s3["synthesize knowledge"]

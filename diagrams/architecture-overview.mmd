@@ -1,38 +1,34 @@
 flowchart LR
-    caller["Your application,<br/>agent or workflow"] --> facade["LearnWeave facade<br/>one validated request<br/>per operation"]
-    subgraph lw["LearnWeave (modular monolith)"]
+    caller["Your application,<br/>agent or workflow"] --> facade["LearnWeave<br/>one validated request<br/>per operation"]
+    subgraph lw["LearnWeave"]
         direction LR
         facade
-        subgraph pipeline["Learning pipeline"]
+        subgraph learning["Learning"]
             direction TB
-            exp["Experience Management"]
-            intel["Experience Intelligence"]
-            learn["Learning and Synthesis"]
-            evid["Evidence and Assessment"]
-            gov["Knowledge Governance"]
+            exp["Experience collection"]
+            obs["Observations and outcomes"]
+            pat["Pattern discovery"]
+            syn["Knowledge synthesis"]
+            evid["Evidence and confidence"]
+            exp ~~~ obs ~~~ pat ~~~ syn ~~~ evid
         end
-        subgraph upkeep["Use and upkeep"]
+        subgraph trust["Trust and upkeep"]
             direction TB
-            cons["Knowledge Consumption"]
-            temp["Temporal Intelligence"]
-            skills["Skill Management"]
-            orch["Learning Orchestration"]
-            eval["Learning Evaluation"]
+            gov["Governance and authorization"]
+            temp["Temporal reassessment"]
+            eval["Evaluation"]
+            gov ~~~ temp ~~~ eval
         end
-        subgraph foundations["Shared foundations"]
+        subgraph use["Use"]
             direction TB
-            models["Models, validation, policies"]
-            scope["Scope, access, redaction"]
-            prov["Provenance and audit"]
-            repo["Repository contract"]
-            resil["Bounded external calls"]
+            cons["Knowledge consumption<br/>and qualification"]
+            skills["Skill promotion<br/>(optional)"]
         end
-        facade --> pipeline
-        facade --> upkeep
-        pipeline --> foundations
-        upkeep --> foundations
+        facade --> learning
+        facade --> trust
+        facade --> use
     end
-    repo --> store[("Authoritative store<br/>SQLite or in-memory")]
-    cons -- "index, search" --> rl["RetrievalLoom<br/>retrieval and ranking"]
-    skills -- "register, approve, remove" --> agsm["AGSkillManager<br/>skill lifecycle"]
-    learn -. "drafts only" .-> llm["Model endpoint<br/>(optional)"]
+    lw --> store[("Authoritative storage<br/>Repository contract")]
+    cons -- "retrieval requests" --> rl["RetrievalLoom<br/>retrieval and ranking"]
+    skills -- "proposals, approvals" --> agsm["AGSkillManager<br/>skill lifecycle (optional)"]
+    syn -. "drafts only" .-> llm["Model provider<br/>(optional)"]

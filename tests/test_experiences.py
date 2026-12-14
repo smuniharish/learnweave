@@ -736,14 +736,18 @@ async def test_load_returns_oldest_first_within_window_and_run_limit(make: Facto
         IngestExperiencesRequest(scope=SCOPE, experiences=tuple(recovery(i) for i in range(4)))
     )
     ids = [item.experience_id for item in result.items]
-    views = await lw.experiences._experiences.load(SCOPE)
-    assert [v.experience.id for v in views] == ids[2:]
+    population = await lw.experiences._experiences.load(SCOPE)
+    assert [v.experience.id for v in population.views] == ids[2:]
+    assert not population.complete
     window = await lw.experiences._experiences.load(
         SCOPE, since=START + timedelta(hours=1), until=START + timedelta(hours=2)
     )
-    assert [v.experience.id for v in window] == [ids[1]]
-    assert all(v.outcome is not None for v in views)
-    assert await lw.experiences._experiences.load(OTHER_SCOPE) == []
+    assert [v.experience.id for v in window.views] == [ids[1]]
+    assert window.complete
+    assert all(v.outcome is not None for v in population.views)
+    empty = await lw.experiences._experiences.load(OTHER_SCOPE)
+    assert empty.views == []
+    assert empty.complete
 
 
 class CountingRepository(InMemoryRepository):
@@ -768,7 +772,8 @@ class CountingRepository(InMemoryRepository):
 
 
 async def load_ids(lw: LearnWeave, **options: Any) -> list[str]:
-    return [view.experience.id for view in await lw.experiences._experiences.load(SCOPE, **options)]
+    population = await lw.experiences._experiences.load(SCOPE, **options)
+    return [view.experience.id for view in population.views]
 
 
 async def test_load_reads_only_the_newest_records_of_a_long_history(make: Factory) -> None:
@@ -783,7 +788,8 @@ async def test_load_reads_only_the_newest_records_of_a_long_history(make: Factor
     repository.read.clear()
     assert await load_ids(lw) == ids[-3:]
     # One page of experiences and only their outcomes: nothing else of the history is read.
-    assert repository.read == {"experience": 3, "observation": 0, "outcome": 3}
+    # The page holds one experience beyond the limit, which proves the result is incomplete.
+    assert repository.read == {"experience": 4, "observation": 0, "outcome": 4}
 
 
 async def test_load_skips_corrected_experiences_across_pages(make: Factory) -> None:

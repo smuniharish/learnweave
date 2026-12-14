@@ -1,25 +1,17 @@
-# Integrations
+# Model providers
 
-The model provider boundary and the adapters for RetrievalLoom and
-AGSkillManager. Implement `ModelProvider` to connect a model endpoint that does
-not speak the chat-completions protocol. LearnWeave constructs the two adapters
-itself from `Components`; they are documented here so their behaviour is
-visible, not because applications need to create them.
+LearnWeave reaches a model through the `ModelProvider` extension contract.
+Configuring `ModelConfig` connects any endpoint that implements the
+chat-completions protocol without code. Implement `ModelProvider` and pass it
+as `Components(model_provider=...)` only for an endpoint that speaks another
+protocol. Import from `learnweave.integrations`.
 
-## Model providers
+Model output is untrusted: whatever a provider returns is validated before
+use, and it can never create verified evidence, approve governance decisions
+or activate knowledge. See [Model assistance](../concepts/model-assistance.md).
 
-::: learnweave.integrations.llm.ChatCompletionsProvider
+::: learnweave.integrations.ModelProvider
 
-::: learnweave.integrations.llm.ModelProvider
+::: learnweave.integrations.ModelRequest
 
-::: learnweave.integrations.llm.ModelRequest
-
-::: learnweave.integrations.llm.ModelResponse
-
-## RetrievalLoom
-
-::: learnweave.integrations.retrievalloom.RetrievalLoomIndex
-
-## AGSkillManager
-
-::: learnweave.integrations.agskillmanager.AGSkillManagerGateway
+::: learnweave.integrations.ModelResponse

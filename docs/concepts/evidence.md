@@ -54,11 +54,35 @@ Recording is idempotent: submitting the same input twice stores one record.
 
 Statistical evidence with a baseline population, and usage measured with
 `evaluation.effectiveness`, are compared with a one-sided test: the confidence
-is that the rate is *higher* than the baseline, so a harmful difference gives
-low confidence rather than high. The result also reports an `EffectDirection`:
-`improvement` or `deterioration` when the difference is credible at 95%,
-`no_difference` when the 95% interval of the difference lies within five
-percentage points of zero, and `insufficient_evidence` otherwise.
+is that the rate of observations consistent with the claim is *higher* than
+the baseline, so a difference against the claim gives low confidence rather
+than high.
+
+Each statistic carries an `OutcomePolarity` that says what a higher rate
+means: `beneficial` (a success rate), `harmful` (a failure rate) or `neutral`
+(a measurement share). The `EffectDirection` reports what the comparison
+shows for outcomes, not merely which number is larger:
+
+| Credible difference at 95% | Beneficial | Harmful | Neutral |
+| --- | --- | --- | --- |
+| Rate higher than baseline | `improvement` | `deterioration` | `higher` |
+| Rate lower than baseline | `deterioration` | `improvement` | `lower` |
+
+So a failure rate of 70% against a baseline of 10% is a `deterioration`,
+never an improvement. `no_difference` means the 95% interval of the
+difference lies within five percentage points of zero, and
+`insufficient_evidence` that the samples cannot tell. Statistics with
+different polarities are never pooled into one direction: the result is
+`incomparable`.
+
+Each statistic is compared only with its own baseline. Several statistics are
+combined as separate strata of one test rather than summed, so populations of
+different sizes or baseline rates cannot reverse the conclusion. A statistic
+without a baseline is never compared with another statistic's baseline: when
+any comparison exists it is left out, and its observations are reported as
+`uncompared_sample_size`. Only when no statistic has a baseline does the
+confidence describe the observed rate itself, with no direction. Missing
+baselines are never treated as zero or estimated.
 
 ## Six separate signals
 

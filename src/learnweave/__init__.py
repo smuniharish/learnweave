@@ -29,7 +29,6 @@ from learnweave.errors import (
     SkillManagementDisabledError,
     StorageError,
 )
-from learnweave.namespaces import KnowledgeNamespace, LearningNamespace
 
 _logging.getLogger("learnweave").addHandler(_logging.NullHandler())
 
@@ -46,11 +45,9 @@ __all__ = [
     "IntegrationError",
     "InvalidRequestError",
     "InvalidTransitionError",
-    "KnowledgeNamespace",
     "LearnWeave",
     "LearnWeaveConfig",
     "LearnWeaveError",
-    "LearningNamespace",
     "LifecycleState",
     "ModelIntegrationError",
     "NotFoundError",

@@ -42,11 +42,6 @@ nav = [
     { "Troubleshooting" = "guides/troubleshooting.md" },
   ] },
   { "Examples" = "examples/index.md" },
-  { "Architecture" = [
-    "architecture/index.md",
-    { "Boundaries" = "architecture/boundaries.md" },
-    { "Design decisions" = "architecture/decisions.md" },
-  ] },
   { "Security" = "security.md" },
   { "API reference" = [
     "api/index.md",
@@ -63,14 +58,21 @@ nav = [
     { "Skills" = "api/skills.md" },
     { "Orchestration" = "api/orchestration.md" },
     { "Core and storage" = "api/core.md" },
-    { "Integrations" = "api/integrations.md" },
+    { "Model providers" = "api/integrations.md" },
     { "Errors" = "api/errors.md" },
   ] },
-  { "Project" = [
-    { "Changelog" = "changelog.md" },
-    { "Contributing" = "development/contributing.md" },
-    { "Testing" = "development/testing.md" },
-    { "Manual release" = "development/release.md" },
+  { "Architecture" = [
+    "architecture/index.md",
+    { "Boundaries" = "architecture/boundaries.md" },
+    { "Design decisions" = "architecture/decisions.md" },
+  ] },
+  { "Changelog" = "changelog.md" },
+  { "Maintainers" = [
+    "maintainers/index.md",
+    { "Contributing" = "maintainers/contributing.md" },
+    { "Testing" = "maintainers/testing.md" },
+    { "Implementation notes" = "maintainers/internals.md" },
+    { "Manual release" = "maintainers/release.md" },
   ] },
 ]
 

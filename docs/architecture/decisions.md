@@ -12,8 +12,8 @@ retrieval index and skill links.
 **Alternatives.** Separate services per domain; a plugin framework with
 dynamically discovered domains.
 
-**Decision.** One library with explicit package boundaries, one runtime and one
-store. Cross-domain operations are function calls within one commit.
+**Decision.** One library with explicit capability boundaries, one runtime and
+one store. Cross-domain operations are function calls within one commit.
 
 **Trade-offs.** Domains cannot be scaled or deployed independently. Every
 user who embeds LearnWeave gains transactional consistency, though, and avoids
@@ -46,10 +46,12 @@ restarts and concurrent writers.
 **Alternatives.** SQLAlchemy and Alembic over several relational backends;
 requiring PostgreSQL; a document database.
 
-**Decision.** A repository port with four operations (get, find, commit,
-scopes) and two implementations: in-memory for tests, and SQLite with WAL,
-immediate transactions and versioned migrations. Records are stored as validated
-JSON with a separate index table for the lookups the domains need.
+**Decision.** A narrow repository contract of six operations (read by
+identifier, look up by an indexed field, look up by any of several values of
+an indexed field, page through an indexed field, commit a batch atomically,
+list scopes) with two implementations: in-memory for tests, and a durable SQLite
+repository with atomic transactions and versioned migrations. Records are
+stored as validated documents with indexed lookup fields.
 
 **Trade-offs.** SQLite serializes writers, which suits an embedded library but
 not a high-write multi-node deployment. The port is deliberately narrow, so a

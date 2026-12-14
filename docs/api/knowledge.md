@@ -6,50 +6,50 @@ requests that synthesize and propose knowledge. Import from
 
 ## Knowledge
 
-::: learnweave.knowledge.models.Applicability
+::: learnweave.knowledge.Applicability
 
-::: learnweave.knowledge.models.ApplicabilityAssessment
+::: learnweave.knowledge.ApplicabilityAssessment
 
-::: learnweave.knowledge.service.ApplicabilityRequest
+::: learnweave.knowledge.ApplicabilityRequest
 
-::: learnweave.knowledge.models.CandidateState
+::: learnweave.knowledge.CandidateState
 
-::: learnweave.knowledge.models.FreshnessAssessment
+::: learnweave.knowledge.FreshnessAssessment
 
-::: learnweave.knowledge.models.FreshnessState
+::: learnweave.knowledge.FreshnessState
 
-::: learnweave.knowledge.service.GetKnowledgeRequest
+::: learnweave.knowledge.GetKnowledgeRequest
 
-::: learnweave.knowledge.models.KnowledgeArtifact
+::: learnweave.knowledge.KnowledgeArtifact
 
-::: learnweave.knowledge.service.KnowledgeAsOfRequest
+::: learnweave.knowledge.KnowledgeAsOfRequest
 
-::: learnweave.knowledge.models.KnowledgeCandidate
+::: learnweave.knowledge.KnowledgeCandidate
 
-::: learnweave.knowledge.service.KnowledgeHistoryRequest
+::: learnweave.knowledge.KnowledgeHistoryRequest
 
-::: learnweave.knowledge.types.KnowledgeStatus
+::: learnweave.knowledge.KnowledgeStatus
 
-::: learnweave.knowledge.types.KnowledgeType
+::: learnweave.knowledge.KnowledgeType
 
-::: learnweave.knowledge.models.KnowledgeUsage
+::: learnweave.knowledge.KnowledgeUsage
 
-::: learnweave.knowledge.models.KnowledgeVersion
+::: learnweave.knowledge.KnowledgeVersion
 
-::: learnweave.knowledge.service.ListKnowledgeRequest
+::: learnweave.knowledge.ListKnowledgeRequest
 
-::: learnweave.knowledge.models.SynthesisMethod
+::: learnweave.knowledge.SynthesisMethod
 
-::: learnweave.knowledge.models.TemporalValidity
+::: learnweave.knowledge.TemporalValidity
 
-::: learnweave.knowledge.models.UsageOutcome
+::: learnweave.knowledge.UsageOutcome
 
 ## Learning
 
-::: learnweave.learning.service.ListCandidatesRequest
+::: learnweave.learning.ListCandidatesRequest
 
-::: learnweave.learning.service.ProposeKnowledgeRequest
+::: learnweave.learning.ProposeKnowledgeRequest
 
-::: learnweave.learning.service.SynthesisResult
+::: learnweave.learning.SynthesisResult
 
-::: learnweave.learning.service.SynthesizeKnowledgeRequest
+::: learnweave.learning.SynthesizeKnowledgeRequest

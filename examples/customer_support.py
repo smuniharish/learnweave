@@ -37,7 +37,7 @@ from learnweave.experiences import (
     VerificationStatus,
 )
 from learnweave.governance import ReviewSummaryRequest
-from learnweave.integrations.llm import ModelProvider, ModelRequest, ModelResponse
+from learnweave.integrations import ModelProvider, ModelRequest, ModelResponse
 from learnweave.knowledge import GetKnowledgeRequest, KnowledgeType
 from learnweave.learning import ProposeKnowledgeRequest
 

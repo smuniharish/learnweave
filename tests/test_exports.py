@@ -10,13 +10,15 @@ from pathlib import Path
 import pytest
 
 import learnweave
-from tests.conftest import HAS_SKILLS_EXTRA
 
-DOCS = Path(__file__).resolve().parents[1] / "docs" / "api"
+ROOT = Path(__file__).resolve().parents[1]
+DOCS = ROOT / "docs" / "api"
 PACKAGES = sorted(
     ["learnweave"]
     + [m.name for m in pkgutil.walk_packages(learnweave.__path__, "learnweave.") if m.ispkg]
 )
+PUBLIC = frozenset({*PACKAGES, "learnweave.config", "learnweave.errors"})
+"""Modules applications import from; every other module is internal."""
 
 
 def _references() -> list[str]:
@@ -46,13 +48,49 @@ def test_exported_names_are_documented() -> None:
     assert missing == []
 
 
-@pytest.mark.parametrize("reference", sorted(set(_references())))
-def test_documented_references_resolve(reference: str) -> None:
-    module, name = reference.rsplit(".", 1)
-    if module == "learnweave.integrations.agskillmanager" and not HAS_SKILLS_EXTRA:
-        pytest.skip("needs the skills extra")
+def _public(module: str) -> set[str]:
+    """Names importable from ``module`` as supported API; empty for internal modules."""
+    if module not in PUBLIC:
+        return set()
+    return set(importlib.import_module(module).__all__)
 
-    assert hasattr(importlib.import_module(module), name)
+
+@pytest.mark.parametrize("reference", sorted(set(_references())))
+def test_documented_references_use_public_import_paths(reference: str) -> None:
+    module, name = reference.rsplit(".", 1)
+
+    assert name in _public(module), f"{reference} is not importable from a public module"
+
+
+def _imports() -> list[tuple[str, str, str]]:
+    sources = [
+        ROOT / "README.md",
+        *(ROOT / "docs").rglob("*.md"),
+        *(ROOT / "examples").glob("*.py"),
+    ]
+    found = []
+    for source in sources:
+        text = source.read_text(encoding="utf-8")
+        for module, names in re.findall(
+            r"^\s*from (learnweave[\w.]*) import \(?([\w\s,]+?)\)?$", text, re.MULTILINE
+        ):
+            found.extend(
+                (source.relative_to(ROOT).as_posix(), module, name.strip())
+                for name in names.split(",")
+                if name.strip()
+            )
+    return found
+
+
+def test_documentation_and_examples_import_only_the_public_api() -> None:
+    private = [
+        f"{source}: from {module} import {name}"
+        for source, module, name in _imports()
+        if name not in _public(module)
+    ]
+
+    assert _imports()
+    assert private == []
 
 
 def test_package_ships_typing_marker() -> None:

@@ -50,54 +50,34 @@ eligibility, is deterministic.
 
 ## Claim validation
 
-When a model rewords a synthesized claim, the new wording is kept only if it
-preserves every fact of the original. This check is deterministic and asks no
-other model (an optional [meaning check](#checking-meaning-with-an-nli-model)
-can be added). Both texts are reduced to normalized facts, and quantities
-are compared as multisets, so a repeated number must stay repeated and an added
-number is caught:
-
-| Fact | Rule |
-| --- | --- |
-| Quantities: integers, decimals, signs, scientific notation, scale words (`2k`, `3 million`) and number words (`one hundred and twenty-five`) | Same values, same written precision (`5.0` is not `5`), same count |
-| Units and their prefixes | Kept with the value: `5 ppm` is not `5 ppb`, `10 ms` is not `10 s`, `5 kg` is not `5 g`, `100 MHz` is not `100 GHz`, `%` is not percentage points. Unit names equal their symbols (`10 milliseconds` is `10 ms`); unknown units are kept verbatim |
-| Ranges, ratios, rates, currencies, dates and times of day | Boundaries, denominators and currencies preserved |
-| Identifiers and names (`error_code`, `p99`, `v1.2.3`, `HTTP/2`, product and system names) | Preserved; no substitution |
-| Negation, bounds (`at least`, `up to`), hedges (`may`) and alternatives (`or`) | Same count of each |
-| Certainty and causal wording (`always`, `causes`, `resulting in`) | Must not be added |
-| Conditions, exclusivity and the values conditions mention (`when`, `if`, `only`) | Must not be dropped or weakened |
-| Comparisons, order, direction, polarity and outcome | Same sides, same direction (`A faster than B` cannot become `B faster than A`) |
-| Vocabulary | Every content word of the rewording comes from the original, and none is dropped |
-| Hidden and control characters | Never accepted |
-
-Formatting that provably keeps the value is accepted, for example thousands
-separators (`1,000` and `1000`), a unit name instead of its symbol, a
-spelled-out number, or the converse of a comparison (`A faster than B` as
-`B slower than A`).
+When a model rewords a synthesized claim, the new wording is kept only if a
+deterministic check finds that it preserves every fact of the original:
+quantities and units, identifiers and names, conditions, negation, certainty,
+causal wording and the direction of comparisons. Formatting that provably
+keeps a fact, such as a spelled-out number or the converse of a comparison, is
+accepted.
 
 For example, "20% of executions failed" cannot become "20% of executions
 failed, resulting in a 40% increase in costs": the new number and the new
 causal claim are both rejected. A rejected rewording falls back to the
-deterministic claim, and the provenance records the rejection and its reason,
-with credential-like text redacted. Log messages name only the kinds of
-problem found, never the claim or the model's wording.
+deterministic claim, and the provenance records the rejection and its reason.
+Log messages name only the kinds of problem found, never the claim or the
+model's wording.
 
-The check is lexical and deliberately conservative. It rejects many valid
-paraphrases (such as "failed" for "did not succeed") rather than accept a
-changed fact, and on its own it cannot establish that two sentences mean the
-same thing.
+The check is deliberately conservative. It rejects many valid paraphrases
+rather than accept a changed fact, and on its own it cannot establish that two
+sentences mean the same thing. The exact rules are an implementation detail
+and may become stricter in any release.
 
 ### Checking meaning with an NLI model
 
-To also check meaning, pass a RetrievalLoom NLI component (any `NLIABC`
-implementation, such as a local cross-encoder) as
-`Components(claim_entailment=...)`. After the lexical check passes, the
-rewording is judged in both directions: the original must entail the
-rewording (nothing added) and the rewording must entail the original (nothing
-dropped), each with at least `ModelConfig.min_claim_entailment` confidence
-(default 0.9). A neutral or contradicting judgement, low confidence, an invalid
-answer or a failed call all keep the deterministic claim. Accepted wording
-records the NLI model in `ModelProvenance.verified_by`.
+To also check meaning, pass a RetrievalLoom NLI component (such as a local
+cross-encoder) as `Components(claim_entailment=...)`. After the deterministic
+check passes, the rewording must be entailed by the original and must entail
+it, each with at least `ModelConfig.min_claim_entailment` confidence. Any
+other judgement, an invalid answer or a failed call keeps the deterministic
+claim. Accepted wording records the NLI model in
+`ModelProvenance.verified_by`.
 
 ```python
 lw = LearnWeave(
@@ -110,7 +90,6 @@ An NLI model is itself a model: it lowers the chance that a changed meaning is
 accepted, but it does not prove equivalence. Model-worded knowledge therefore
 still goes through governance and review like any other claim, and the wording
 never changes its evidence.
-
 ## Provider boundary
 
 The built-in provider speaks the widely supported chat-completions protocol
