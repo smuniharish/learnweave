@@ -6,6 +6,7 @@ import asyncio
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, override
 
+import httpx
 import pytest
 from retrievalloom import EngineSetup, RetrievalEngine, RetrievalRequest
 from retrievalloom import Scope as IndexScope
@@ -15,13 +16,22 @@ from learnweave import (
     ClosedError,
     Components,
     ConfigurationError,
+    Deployment,
     LearnWeave,
     LearnWeaveConfig,
     LifecycleState,
     StorageError,
 )
+from learnweave.config import StorageConfig
 from learnweave.consumption import ReconcileIndexRequest, RetrieveKnowledgeRequest
-from learnweave.core import AccessCheck, Action, AllowAllPolicy, EventSink, LearnWeaveEvent
+from learnweave.core import (
+    AccessCheck,
+    Action,
+    AllowAllPolicy,
+    EventSink,
+    LearnWeaveEvent,
+    ScopedAccessPolicy,
+)
 from learnweave.experiences import InterpretExperienceRequest
 from learnweave.integrations.llm import ChatCompletionsProvider
 from learnweave.integrations.retrievalloom import RetrievalLoomIndex
@@ -43,7 +53,7 @@ from learnweave.orchestration import (
     RunLearningRequest,
     RunStatus,
 )
-from learnweave.repositories import InMemoryRepository, SQLiteRepository
+from learnweave.repositories import Durability, InMemoryRepository, SQLiteRepository
 from tests.conftest import MODEL
 from tests.support import SCOPE, ScriptedProvider, learn, provenance
 from tests.test_assistant import ScriptedNLI
@@ -531,6 +541,115 @@ async def test_model_configuration_selects_the_assistant(provider: ScriptedProvi
     assert isinstance(assistant._provider, ChatCompletionsProvider)
     await lw.close()
     assert LearnWeave()._assistant is None
+
+
+class EmptyRepository(InMemoryRepository):
+    """A repository that is falsey, as an empty collection would be."""
+
+    def __init__(self, durability: Durability = Durability.EPHEMERAL) -> None:
+        super().__init__()
+        self.closed = 0
+        self._durability = durability
+
+    def __len__(self) -> int:
+        return 0
+
+    @property
+    @override
+    def durability(self) -> Durability:
+        return self._durability
+
+    @override
+    async def close(self) -> None:
+        self.closed += 1
+        await super().close()
+
+
+class EmptyProvider(ScriptedProvider):
+    def __bool__(self) -> bool:
+        return False
+
+
+class EmptyEngine(RetrievalEngine):
+    def __len__(self) -> int:
+        return 0
+
+
+class EmptyClient(httpx.AsyncClient):
+    def __bool__(self) -> bool:
+        return False
+
+
+async def test_falsey_components_are_used_as_supplied(clock: Clock, tmp_path: Path) -> None:
+    repository, provider = EmptyRepository(), EmptyProvider()
+    engine = EmptyEngine(EngineSetup())
+    await engine.initialize()
+    assert not repository
+    assert not provider
+    assert not engine
+    config = LearnWeaveConfig(model=MODEL, storage=StorageConfig(path=tmp_path / "unused.db"))
+    try:
+        lw = LearnWeave(
+            config,
+            components=Components(
+                repository=repository, model_provider=provider, retrieval_engine=engine, clock=clock
+            ),
+        )
+        assistant = lw._assistant
+        assert assistant is not None
+        assert assistant._provider is provider
+        assert lw._repository is repository
+        assert lw._index._engine is engine
+        async with lw:
+            await propose_active(lw, clock)
+        # The supplied repository holds the data and is closed once; nothing was created on disk.
+        assert repository.closed == 1
+        assert repository._records
+        assert not (tmp_path / "unused.db").exists()
+        scope = IndexScope(
+            tenant_id=SCOPE.tenant_id,
+            namespace=SCOPE.namespace,
+            collection=lw.config.retrieval.collection,
+        )
+        result = await engine.retrieve(RetrievalRequest(query=QUERY, scope=scope, top_k=3))
+        assert result.evidence != ()
+    finally:
+        await engine.close()
+
+
+async def test_defaults_are_created_only_for_missing_components(tmp_path: Path) -> None:
+    lw = LearnWeave(
+        LearnWeaveConfig(model=MODEL, storage=StorageConfig(path=tmp_path / "lw.db")),
+        components=Components(),
+    )
+    assert isinstance(lw._repository, SQLiteRepository)
+    assert lw._index._owned
+    assistant = lw._assistant
+    assert assistant is not None
+    assert isinstance(assistant._provider, ChatCompletionsProvider)
+    await lw.close()
+    assert isinstance(LearnWeave(components=None)._repository, InMemoryRepository)
+
+
+async def test_a_falsey_http_client_is_used_and_left_open() -> None:
+    client = EmptyClient()
+    provider = ChatCompletionsProvider(MODEL, client=client)
+    assert provider._client is client
+    await provider.close()
+    assert not client.is_closed
+    await client.aclose()
+
+
+def test_production_judges_a_falsey_repository_by_its_durability() -> None:
+    production = LearnWeaveConfig(deployment=Deployment.PRODUCTION)
+    policy = ScopedAccessPolicy([])
+    with pytest.raises(ConfigurationError, match=r"Durability\.DURABLE"):
+        LearnWeave(
+            production, components=Components(access_policy=policy, repository=EmptyRepository())
+        )
+    durable = EmptyRepository(Durability.DURABLE)
+    lw = LearnWeave(production, components=Components(access_policy=policy, repository=durable))
+    assert lw._repository is durable
 
 
 async def test_concurrent_starts_initialize_once() -> None:

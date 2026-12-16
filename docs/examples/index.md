@@ -1,10 +1,13 @@
 # Examples
 
-The repository's `examples/` directory holds a quickstart and nineteen complete scenarios. Each
-script runs offline from a fixed clock with no network access and no
-credentials, prints what happens at every step, and is executed by the test
-suite so it stays correct. All of them run on the same LearnWeave core; the
-domains differ only in their data and configuration.
+The repository's `examples/` directory holds a quickstart and nineteen
+complete scenarios. All of them run on the same LearnWeave core; the domains
+differ only in their data and configuration. Each script prints what happens at
+every step and is executed by the test suite so it stays correct.
+
+By default every example runs offline from a fixed clock, with no network
+access and no credentials, and produces the same output on every run. No
+example requires a live endpoint.
 
 !!! note "Illustrative only"
     The examples use synthetic data. They demonstrate LearnWeave's behaviour
@@ -15,6 +18,19 @@ uv run python examples/quickstart.py
 uv run python examples/http_503_recovery.py
 ```
 
+## Examples that can use a live model
+
+Only `customer_support.py` can make network requests. When
+`LEARNWEAVE_LLM_BASE_URL` and `LEARNWEAVE_LLM_MODEL` (and, if the endpoint
+needs one, `LEARNWEAVE_LLM_API_KEY`) are set, it sends every model step to that
+chat-completions endpoint. Without them it uses a scripted model, so the run
+stays offline and deterministic. The test suite always runs the examples with
+these variables removed.
+
+## Examples that need local models
+
+These examples read model files from disk and never download them. They make
+no network requests.
 `dense_retrieval.py` also needs a local copy of the
 [BAAI/bge-m3](https://huggingface.co/BAAI/bge-m3) ONNX export in `models/bge-m3`,
 or in the directory named by `LEARNWEAVE_BGE_M3_DIR`. Nothing is downloaded,

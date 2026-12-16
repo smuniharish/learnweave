@@ -64,12 +64,9 @@ nav = [
     { "Design decisions" = "architecture/decisions.md" },
   ] },
   { "Changelog" = "changelog.md" },
-  { "Maintainers" = [
-    "maintainers/index.md",
-    { "Contributing" = "maintainers/contributing.md" },
-    { "Testing" = "maintainers/testing.md" },
-    { "Implementation notes" = "maintainers/internals.md" },
-    { "Manual release" = "maintainers/release.md" },
+  { "Contributing" = [
+    "contributing/index.md",
+    { "Testing" = "contributing/testing.md" },
   ] },
 ]
 

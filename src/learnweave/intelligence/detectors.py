@@ -105,7 +105,7 @@ def _decided(views: Iterable[ExperienceView]) -> list[ExperienceView]:
 
 
 def _refs(views: Iterable[ExperienceView]) -> tuple[str, ...]:
-    return tuple(view.experience.id for view in views)[:MAX_REFERENCES]
+    return tuple(view.experience.id for view in views)
 
 
 def _support(

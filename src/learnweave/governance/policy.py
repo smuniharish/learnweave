@@ -6,8 +6,14 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from learnweave.core.models import compared
-from learnweave.evidence.models import ANALYSIS_SOURCE, Evidence, assess_evidence, claim_confidence
-from learnweave.experiences.models import deleted_experiences, withdrawn
+from learnweave.evidence.models import (
+    ANALYSIS_SOURCE,
+    Evidence,
+    assess_evidence,
+    claim_confidence,
+    withdrawn,
+)
+from learnweave.experiences.models import deletions
 from learnweave.knowledge.types import KnowledgeStatus
 
 if TYPE_CHECKING:
@@ -65,7 +71,7 @@ class Assessor:
         deleted, which no longer has a source.
         """
         store = self._runtime.store
-        deleted = await deleted_experiences(store, scope)
+        deleted = await deletions(store, scope)
         subjects = {artifact_id, *(ref.split("@")[0] for ref in pattern_refs)}
         records: dict[str, Evidence] = {}
         for subject in sorted(subjects):
@@ -78,11 +84,7 @@ class Assessor:
                 record := await store.get(Evidence, scope, evidence_id)
             ):
                 records[evidence_id] = record
-        return [
-            records[key]
-            for key in sorted(records)
-            if not withdrawn(records[key].experience_refs, records[key].recorded_at, deleted)
-        ]
+        return [records[key] for key in sorted(records) if not withdrawn(records[key], deleted)]
 
     def check(
         self,

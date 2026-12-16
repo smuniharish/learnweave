@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import dataclass, field
 from datetime import UTC
 from enum import StrEnum
 from typing import TYPE_CHECKING, Annotated, ClassVar, Self, override
@@ -425,6 +426,9 @@ class DeletedExperience(Record):
         actor: Pseudonymous reference to who requested it; see
             [deletion_actor][learnweave.experiences.deletion_actor].
         affected_patterns: Patterns re-evaluated because of the deletion.
+        affected_pattern_versions: Version of each pattern that depended on
+            the experience when it was deleted, as ``id@vN``. Analysis evidence
+            of that and earlier versions stops counting.
         affected_artifacts: Knowledge reassessed because of the deletion.
         pending_patterns: Affected patterns not yet reassessed from the
             complete surviving history; see `PatternStatus.PENDING_REASSESSMENT`.
@@ -437,6 +441,7 @@ class DeletedExperience(Record):
     reason: DeletionReason
     actor: Identifier
     affected_patterns: tuple[str, ...] = ()
+    affected_pattern_versions: tuple[str, ...] = ()
     affected_artifacts: tuple[str, ...] = ()
     pending_patterns: tuple[str, ...] = ()
     resolved: bool = False
@@ -497,21 +502,43 @@ class DeletionEvent(Record):
         )
 
 
-async def deleted_experiences(store: Store, scope: Scope) -> dict[str, datetime]:
-    """Return when each deleted experience of ``scope`` was last deleted."""
-    return {
-        tombstone.id: tombstone.deleted_at
-        for tombstone in await store.find(DeletedExperience, scope)
-    }
+@dataclass(frozen=True, slots=True)
+class Deletions:
+    """What the deletions of one scope withdrew.
 
-
-def withdrawn(refs: Iterable[str], recorded_at: datetime, deleted: dict[str, datetime]) -> bool:
-    """Return whether something recorded at ``recorded_at`` relies on a since-deleted experience.
-
-    An experience re-ingested after its deletion is new data: only records made
-    before the deletion lose their source.
+    Attributes:
+        experiences: When each deleted experience was last deleted.
+        pattern_versions: Newest version of each pattern that depended on a
+            deleted experience when it was deleted.
     """
-    return any(ref in deleted and recorded_at <= deleted[ref] for ref in refs)
+
+    experiences: dict[str, datetime] = field(default_factory=dict)
+    pattern_versions: dict[str, int] = field(default_factory=dict)
+
+    def withdraws(self, refs: Iterable[str], recorded_at: datetime) -> bool:
+        """Return whether something recorded at ``recorded_at`` relies on a since-deleted experience.
+
+        An experience re-ingested after its deletion is new data: only records
+        made before the deletion lose their source.
+        """
+        deleted = self.experiences
+        return any(ref in deleted and recorded_at <= deleted[ref] for ref in refs)
+
+    def depended(self, pattern_id: str, version: int) -> bool:
+        """Return whether ``version`` of a pattern or a later one depended on a deleted experience."""
+        return version <= self.pattern_versions.get(pattern_id, 0)
+
+
+async def deletions(store: Store, scope: Scope) -> Deletions:
+    """Return the deletions of ``scope``."""
+    result = Deletions()
+    for tombstone in await store.find(DeletedExperience, scope):
+        result.experiences[tombstone.id] = tombstone.deleted_at
+        for ref in tombstone.affected_pattern_versions:
+            pattern_id, _, version = ref.rpartition("@v")
+            known = result.pattern_versions.get(pattern_id, 0)
+            result.pattern_versions[pattern_id] = max(known, int(version))
+    return result
 
 
 class ExperienceView(FrozenModel):

@@ -72,6 +72,13 @@ When a consumer applies knowledge, `evaluation.record_usage` records whether it
 helped. Usage feeds [operational effectiveness](../concepts/evidence.md#six-separate-signals)
 and, when applied knowledge fails too often, triggers reassessment.
 
+Each usage record belongs to the knowledge version that was current when it
+was recorded. `evaluation.effectiveness`, `evaluation.evaluate` and the
+reassessment trigger measure only the current version, so a revised claim is
+never judged by how its predecessor performed. Pass
+`EffectivenessRequest(version=...)` to report on an earlier version; its records
+are kept.
+
 ## Configure retrieval
 
 Retrieval and ranking belong to RetrievalLoom, including which retrieval

@@ -12,7 +12,7 @@ script.
    dated entry.
 2. Review the supported Python versions, the RetrievalLoom range, the examples and the documentation for accuracy.
 3. Run the documented checks and confirm the intended branch has a successful
-   CI run. See [Testing](testing.md).
+   CI run. See [Testing](../docs/contributing/testing.md).
 4. Review the final source diff. Do not include databases, caches, credentials
    or build outputs.
 

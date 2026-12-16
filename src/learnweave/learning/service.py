@@ -33,10 +33,10 @@ from learnweave.errors import (
     NotFoundError,
 )
 from learnweave.evidence.models import Evidence, EvidenceInput
-from learnweave.experiences.models import deleted_experiences, withdrawn
+from learnweave.experiences.models import deletions
 from learnweave.governance.policy import revised_status, routed_status
 from learnweave.integrations.assistant import DraftedClaim
-from learnweave.intelligence.models import Pattern, PatternStatus, PatternType
+from learnweave.intelligence.models import Pattern, PatternMembership, PatternStatus, PatternType
 from learnweave.knowledge.ledger import Chain, Transition
 from learnweave.knowledge.models import (
     CandidateState,
@@ -207,9 +207,19 @@ class LearningService:
         resumed: list[str] = []
         skipped: dict[str, str] = {}
         actor = request.principal or "learnweave"
-        deleted = await deleted_experiences(runtime.store, request.scope)
+        deleted = await deletions(runtime.store, request.scope)
+        members: dict[str, list[str]] = {}
+        if deleted.experiences:
+            for membership in await runtime.store.find_any(
+                PatternMembership,
+                request.scope,
+                field="experience",
+                values=list(deleted.experiences),
+            ):
+                members.setdefault(membership.pattern_id, []).append(membership.experience_id)
         for pattern in patterns:
-            if withdrawn(pattern.experience_ids, pattern.updated_at, deleted):
+            refs = (*pattern.experience_ids, *members.get(pattern.id, ()))
+            if deleted.withdraws(refs, pattern.updated_at):
                 skipped[pattern.id] = (
                     "the pattern relies on deleted experiences; discover patterns again"
                 )

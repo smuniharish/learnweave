@@ -208,6 +208,25 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Deleting an experience beyond the first 1,000 supporting or contradicting
+  references of a pattern did not find that pattern, so it kept counting the
+  deleted experience. Pattern membership is now tracked completely in its own
+  records, committed atomically with every pattern version, independently of
+  the bounded `experience_ids` and `counter_experience_ids`. Patterns stored
+  earlier are handled conservatively until they are next revised.
+- A falsey repository, model provider, RetrievalLoom engine or HTTP client
+  supplied by the caller was silently replaced by a default. Defaults are now
+  created only when a component is omitted.
+- Effectiveness, learning evaluation and the usage reassessment trigger mixed
+  usage of every knowledge version. They now measure the current version;
+  `EffectivenessRequest.version` reports on an earlier one, and
+  `Effectiveness.artifact_version` names the version measured.
+- The documentation stated that every example runs offline;
+  `customer_support.py` uses a live endpoint when `LEARNWEAVE_LLM_*` is set.
+- Internal implementation and release notes were published with the user
+  documentation. They now live in `maintainers/`, outside the published site;
+  contributor setup and testing remain under Contributing.
+
 - Records declaring a `human` source could carry model-generated or
   model-extracted content, and a caller could record a decision under another
   person's name.

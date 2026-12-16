@@ -112,7 +112,7 @@ class ChatCompletionsProvider(ModelProvider):
     def __init__(self, config: ModelConfig, client: httpx.AsyncClient | None = None) -> None:
         self._config = config
         self._owned = client is None
-        self._client = client or httpx.AsyncClient(timeout=config.timeout)
+        self._client = httpx.AsyncClient(timeout=config.timeout) if client is None else client
         self._json_mode = True
 
     @override

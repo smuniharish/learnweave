@@ -696,6 +696,7 @@ class ExperienceService:
         already: list[str] = []
         pending: list[tuple[DeletedExperience, int]] = []
         revisions: dict[str, int] = {}
+        earlier: dict[str, tuple[str, ...]] = {}
         operations: list[Operation] = []
         for experience_id in sorted(request.experience_ids):
             experience = await self._store.get(Experience, scope, experience_id)
@@ -710,6 +711,8 @@ class ExperienceService:
                 continue
             deleted.append(experience_id)
             revisions[experience_id] = 0 if tombstone is None else tombstone[1]
+            if tombstone is not None:
+                earlier[experience_id] = tombstone[0].affected_pattern_versions
             operations.append(Store.delete(Experience, scope, experience_id))
             observations = await self._store.find(
                 Observation, scope, field="experience", value=experience_id
@@ -754,6 +757,10 @@ class ExperienceService:
                     reason=request.reason,
                     actor=actor,
                     affected_patterns=plan.patterns[experience_id],
+                    # An earlier deletion of a re-ingested experience still withdraws what it did.
+                    affected_pattern_versions=tuple(
+                        sorted({*earlier.get(experience_id, ()), *plan.versions[experience_id]})
+                    ),
                     affected_artifacts=plan.artifacts,
                     pending_patterns=tuple(
                         ref for ref in plan.patterns[experience_id] if ref in plan.pending

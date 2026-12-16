@@ -145,15 +145,19 @@ class LearnWeave:
     def __init__(
         self, config: LearnWeaveConfig | None = None, *, components: Components | None = None
     ) -> None:
-        self.config = config or LearnWeaveConfig()
-        parts = components or Components()
+        self.config = LearnWeaveConfig() if config is None else config
+        parts = Components() if components is None else components
         if self.config.deployment is Deployment.PRODUCTION:
             _require_production_ready(self.config, parts)
-        self._repository = parts.repository or (
-            SQLiteRepository(self.config.storage.path)
-            if self.config.storage.path
-            else InMemoryRepository()
-        )
+        # Explicit `None` checks: a supplied component is used even when it is falsey.
+        repository = parts.repository
+        if repository is None:
+            repository = (
+                SQLiteRepository(self.config.storage.path)
+                if self.config.storage.path
+                else InMemoryRepository()
+            )
+        self._repository = repository
         caller = ExternalCaller(self.config.limits)
         self._store = Store(self._repository)
         runtime = Runtime(
@@ -383,8 +387,9 @@ def _assistant(
     from learnweave.integrations.assistant import ModelAssistant
     from learnweave.integrations.llm import ChatCompletionsProvider
 
+    provider = parts.model_provider
     return ModelAssistant(
-        parts.model_provider or ChatCompletionsProvider(config.model),
+        ChatCompletionsProvider(config.model) if provider is None else provider,
         config.model,
         caller,
         parts.clock,

@@ -27,12 +27,16 @@ from learnweave.evidence.models import (
     EvidenceRelation,
     EvidenceType,
     Statistic,
+    analysis_evidence_id,
 )
 from learnweave.experiences.models import VerificationStatus
 from learnweave.intelligence.detectors import DEFAULT_DETECTORS, DetectionContext
 from learnweave.intelligence.models import (
+    MAX_REFERENCES,
+    MembershipRole,
     Pattern,
     PatternDraft,
+    PatternMembership,
     PatternStatus,
     PatternType,
     PatternVersion,
@@ -52,6 +56,11 @@ _TERMINAL = frozenset({PatternStatus.RETIRED, PatternStatus.SUPERSEDED})
 _PENDING = PatternStatus.PENDING_REASSESSMENT
 _WITHOUT_EVIDENCE = _TERMINAL | {_PENDING}
 """Statuses whose version records no analysis evidence: their support is not current."""
+
+
+def _digest(draft: PatternDraft) -> str:
+    """Return the content digest of a detected pattern, over its complete experience lists."""
+    return fingerprint(draft.model_dump(mode="json"))
 
 
 class DiscoverPatternsRequest(Request):
@@ -220,19 +229,106 @@ class PatternWriter:
         now = self._runtime.clock()
         status, reason = self._analyse(draft)
         version = 1 if current is None else current.version + 1
-        evidence_id = f"{pattern_id}@v{version}:analysis"
+        evidence_id = analysis_evidence_id(pattern_id, version)
+        content = {key: value for key, value in dict(draft).items() if key != "signature"}
+        # Patterns present a bounded window; `PatternMembership` records hold every reference.
+        content["experience_ids"] = draft.experience_ids[:MAX_REFERENCES]
+        content["counter_experience_ids"] = draft.counter_experience_ids[:MAX_REFERENCES]
         return Pattern(
             id=pattern_id,
             scope=scope,
             version=version,
             status=status,
             status_reason=reason,
-            **{key: value for key, value in dict(draft).items() if key != "signature"},
+            **content,
             evidence_ids=(evidence_id,),
             content_digest=digest,
             detected_at=now if current is None else current.detected_at,
             updated_at=now,
+            members_indexed=True,
         )
+
+    async def revise(
+        self,
+        scope: Scope,
+        pattern_id: str,
+        draft: PatternDraft,
+        current: Pattern | None,
+        actor: str | None,
+        action: str | None = None,
+    ) -> tuple[Pattern, list[Operation]]:
+        """Return the next version of a pattern for ``draft`` and the operations persisting it.
+
+        The operations also bring the pattern's `PatternMembership` records in
+        line with every experience of ``draft``, so they commit atomically with
+        the version. ``action`` defaults to ``pattern.<status>``.
+        """
+        pattern = self.version(scope, pattern_id, draft, _digest(draft), current)
+        operations = self.write(
+            pattern, current, actor, action or f"pattern.{pattern.status.value}"
+        )
+        operations.extend(await self._memberships(scope, pattern_id, draft, current))
+        return pattern, operations
+
+    async def _memberships(
+        self, scope: Scope, pattern_id: str, draft: PatternDraft, current: Pattern | None
+    ) -> list[Operation]:
+        wanted = {
+            record.id: record
+            for role, refs in (
+                (MembershipRole.SUPPORTING, draft.experience_ids),
+                (MembershipRole.CONTRADICTING, draft.counter_experience_ids),
+            )
+            for record in (PatternMembership.of(scope, pattern_id, ref, role) for ref in refs)
+        }
+        stored: set[str] = set()
+        if current is not None and current.members_indexed:
+            stored = {
+                record.id
+                for record in await self._runtime.store.find(
+                    PatternMembership, scope, field="pattern", value=pattern_id
+                )
+            }
+        operations: list[Operation] = [
+            Store.delete(PatternMembership, scope, record_id)
+            for record_id in sorted(stored - wanted.keys())
+        ]
+        operations.extend(Store.insert(wanted[key]) for key in sorted(wanted.keys() - stored))
+        return operations
+
+    async def dependents(
+        self, scope: Scope, experience_ids: Iterable[str]
+    ) -> dict[str, tuple[Pattern, ...]]:
+        """Return, for each experience, every pattern that may depend on it.
+
+        Memberships find every pattern versioned since membership tracking,
+        whatever the position of the experience in its history. A pattern
+        stored before then is found through its own references, which are
+        complete unless they were truncated; a truncated one is returned for
+        every experience, and its reassessment rebuilds its membership.
+        """
+        store = self._runtime.store
+        ids = sorted(set(experience_ids))
+        linked: dict[str, set[str]] = {ref: set() for ref in ids}
+        for membership in await store.find_any(
+            PatternMembership, scope, field="experience", values=ids
+        ):
+            linked[membership.experience_id].add(membership.pattern_id)
+        every = {pattern.id: pattern for pattern in await store.find(Pattern, scope)}
+        legacy: set[str] = set()
+        for pattern in every.values():
+            if pattern.membership_incomplete:
+                legacy.add(pattern.id)
+            elif not pattern.members_indexed:
+                for ref in {
+                    *pattern.experience_ids,
+                    *pattern.counter_experience_ids,
+                } & linked.keys():
+                    linked[ref].add(pattern.id)
+        return {
+            ref: tuple(every[key] for key in sorted((linked[ref] | legacy) & every.keys()))
+            for ref in ids
+        }
 
     def ended(self, current: Pattern, status: PatternStatus, reason: str) -> Pattern:
         """Return the next version of ``current`` with a new status and unchanged content.
@@ -396,11 +492,13 @@ class PatternWriter:
                 operations.extend(self.write(pattern, current, actor, "pattern.retired"))
                 retired.append(pattern_id)
                 continue
-            digest = fingerprint(draft.model_dump(mode="json"))
+            digest = _digest(draft)
             if current.content_digest == digest and current.status is not _PENDING:
                 continue
-            pattern = self.version(scope, pattern_id, draft, digest, current)
-            operations.extend(self.write(pattern, current, actor, "pattern.reevaluated"))
+            _, revision = await self.revise(
+                scope, pattern_id, draft, current, actor, "pattern.reevaluated"
+            )
+            operations.extend(revision)
             revised.append(pattern_id)
         return operations, tuple(revised), tuple(retired)
 
@@ -486,16 +584,14 @@ class PatternService:
         operations: list[Operation] = []
         for pattern_id, draft in sorted(drafts.items()):
             current = existing.get(pattern_id)
-            digest = fingerprint(draft.model_dump(mode="json"))
+            digest = _digest(draft)
             if current is not None and current.status not in _TERMINAL:
                 pending = current.status is _PENDING
                 if (current.content_digest == digest and not pending) or (pending and not complete):
                     unchanged.append(pattern_id)
                     continue
-            pattern = writer.version(scope, pattern_id, draft, digest, current)
-            operations.extend(
-                writer.write(pattern, current, actor, f"pattern.{pattern.status.value}")
-            )
+            _, revision = await writer.revise(scope, pattern_id, draft, current, actor)
+            operations.extend(revision)
             (updated if current else created).append(pattern_id)
         if retire_missing:
             names = {detector.name for detector in writer.detectors}

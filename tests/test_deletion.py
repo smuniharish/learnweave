@@ -459,6 +459,7 @@ async def test_deletion_records_keep_no_erased_content_or_personal_identifiers(
         "reason",
         "actor",
         "affected_patterns",
+        "affected_pattern_versions",
         "affected_artifacts",
         "pending_patterns",
         "resolved",

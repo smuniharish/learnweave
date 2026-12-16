@@ -18,8 +18,9 @@ from learnweave.evidence.models import (
     assess_evidence,
     canonical_evidence,
     claim_confidence,
+    withdrawn,
 )
-from learnweave.experiences.models import deleted_experiences, withdrawn
+from learnweave.experiences.models import deletions
 from learnweave.repositories.base import Store
 
 if TYPE_CHECKING:
@@ -126,9 +127,9 @@ class EvidenceService:
         await self._runtime.authorize(
             request.principal, request.scope, Action.READ, "evidence.assess"
         )
-        deleted = await deleted_experiences(self._runtime.store, request.scope)
+        deleted = await deletions(self._runtime.store, request.scope)
         found = await self.for_subject(request.scope, request.subject_id)
-        evidence = [e for e in found if not withdrawn(e.experience_refs, e.recorded_at, deleted)]
+        evidence = [e for e in found if not withdrawn(e, deleted)]
         half_life = self._runtime.config.temporal.profiles[request.volatility].half_life
         assessment = assess_evidence(evidence, now=self._runtime.clock(), half_life=half_life)
         canonical = canonical_evidence(evidence)

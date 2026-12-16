@@ -66,6 +66,7 @@ def _imports() -> list[tuple[str, str, str]]:
     sources = [
         ROOT / "README.md",
         *(ROOT / "docs").rglob("*.md"),
+        *(ROOT / "maintainers").glob("*.md"),
         *(ROOT / "examples").glob("*.py"),
     ]
     found = []

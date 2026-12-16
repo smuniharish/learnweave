@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -30,6 +31,20 @@ NEEDS_LOCAL_MODELS = {
 NEEDS_EXAMPLES_GROUP = {"local_model_pipeline"}
 # Loading three local models on CPU takes longer than the in-memory examples.
 TIMEOUTS = {"local_model_pipeline": 600}
+LIVE_MODEL = "LEARNWEAVE_LLM_"
+PAGE = Path(__file__).parents[1] / "docs" / "examples" / "index.md"
+
+
+def _offline() -> dict[str, str]:
+    return {name: value for name, value in os.environ.items() if not name.startswith(LIVE_MODEL)}
+
+
+def test_the_page_names_every_example_that_can_use_a_live_model() -> None:
+    live = {path.name for path in EXAMPLES if LIVE_MODEL in path.read_text(encoding="utf-8")}
+    section = PAGE.read_text(encoding="utf-8").split("## Examples that can use a live model")[1]
+    named = set(re.findall(r"`(\w+\.py)`", section.split("\n## ")[0]))
+
+    assert live == named == {"customer_support.py"}
 
 
 @pytest.mark.parametrize("path", EXAMPLES, ids=[path.stem for path in EXAMPLES])
@@ -46,6 +61,9 @@ def test_example_runs(path: Path, tmp_path: Path) -> None:
         text=True,
         timeout=TIMEOUTS.get(path.stem, 120),
         cwd=tmp_path,
+        env=_offline(),
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip()
+    if path.stem == "customer_support":
+        assert "with a scripted model" in result.stdout

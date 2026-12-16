@@ -8,6 +8,7 @@ never collapsed into one score.
 from __future__ import annotations
 
 import math
+import re
 import statistics
 from enum import StrEnum
 from statistics import NormalDist
@@ -31,6 +32,8 @@ from learnweave.repositories.base import IndexValues, Record, index_of
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
     from datetime import datetime, timedelta
+
+    from learnweave.experiences.models import Deletions
 
 Fraction = Annotated[float, Field(ge=0.0, le=1.0)]
 
@@ -269,6 +272,30 @@ class Evidence(Record):
                 "content_fingerprint": content,
             }
         )
+
+
+_ANALYSIS_ID = re.compile(r"(?P<pattern>.+)@v(?P<version>[1-9][0-9]*):analysis")
+
+
+def analysis_evidence_id(pattern_id: str, version: int) -> str:
+    """Return the identifier of the analysis evidence of a pattern version."""
+    return f"{pattern_id}@v{version}:analysis"
+
+
+def withdrawn(evidence: Evidence, deletions: Deletions) -> bool:
+    """Return whether ``evidence`` relies on an experience deleted after it was recorded.
+
+    Besides its own experience references, analysis evidence of a pattern
+    version is withdrawn when that version, or a later one, depended on a
+    deleted experience: a pattern version references at most a bounded number
+    of experiences, while deletion follows its complete membership.
+    """
+    if deletions.withdraws(evidence.experience_refs, evidence.recorded_at):
+        return True
+    if evidence.provenance.source_id != ANALYSIS_SOURCE:
+        return False
+    match = _ANALYSIS_ID.fullmatch(evidence.id)
+    return match is not None and deletions.depended(match["pattern"], int(match["version"]))
 
 
 class EvidenceGrade(StrEnum):

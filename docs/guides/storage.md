@@ -119,6 +119,13 @@ outcomes, and keeps the learned state consistent in the same transaction:
   surviving history of the scope. If it still supports the pattern, the
   pattern gets a new version with the recomputed support; otherwise it is
   retired and can no longer be used for synthesis.
+- Every supporting and contradicting experience of a pattern is tracked, no
+  matter how many there are. A pattern shows at most 1,000 of each in
+  `experience_ids` and `counter_experience_ids`, but deleting any of its
+  experiences, including one not shown, finds the pattern. Patterns stored by
+  an earlier release whose lists reached that limit are treated as depending on
+  every experience in their scope until they are next revised, so no affected
+  pattern is missed.
 - A pattern is never judged on part of the history. When more experiences
   survive than `limits.max_reassessment_records`, the affected patterns are
   marked `pending_reassessment` instead: they keep their content, cannot be
@@ -145,7 +152,8 @@ affected and withdrawn knowledge.
 A deletion keeps only what is needed to make it permanent and accountable:
 
 - **Tombstones** hold the experience identifier, the time, a `DeletionReason`
-  code, the actor and the identifiers of the affected patterns and knowledge.
+  code, the actor and the identifiers of the affected patterns, with the
+  pattern versions current at deletion, and knowledge.
   They never hold the experience, its observations or outcomes.
 - **The reason** is a code such as `data_subject_request` or
   `retention_expired`. Free-text justifications are not accepted, because they

@@ -69,10 +69,18 @@ class UsageRecorded(FrozenModel):
 
 
 class EffectivenessRequest(Request):
-    """Measure the operational effectiveness of knowledge."""
+    """Measure the operational effectiveness of one version of knowledge.
+
+    Attributes:
+        scope: Scope of the knowledge.
+        artifact_id: Knowledge to measure.
+        version: Version to measure, for historical reporting. Defaults to
+            the current version; usage of other versions never counts.
+    """
 
     scope: Scope
     artifact_id: Identifier
+    version: Annotated[int, Field(ge=1)] | None = None
 
 
 class Effectiveness(FrozenModel):
@@ -80,6 +88,7 @@ class Effectiveness(FrozenModel):
 
     Attributes:
         artifact_id: Knowledge measured.
+        artifact_version: Version measured; only its usage counts.
         applied: Decided uses where the knowledge was applied.
         applied_success_rate: Success rate when applied.
         applied_success_interval: 95% Wilson interval of that rate.
@@ -95,6 +104,7 @@ class Effectiveness(FrozenModel):
     """
 
     artifact_id: str
+    artifact_version: int
     applied: int
     applied_success_rate: float | None
     applied_success_interval: tuple[float, float] | None
@@ -173,9 +183,7 @@ class EvaluationService:
             occurred_at=request.occurred_at or runtime.clock(),
         )
         await runtime.store.commit([Store.insert(usage)])
-        effectiveness = await self._measure(
-            request.scope, request.artifact_id, version=artifact.version
-        )
+        effectiveness = await self._measure(request.scope, request.artifact_id, artifact.version)
         config = runtime.config.temporal
         failing = (
             artifact.status is KnowledgeStatus.ACTIVE
@@ -195,12 +203,19 @@ class EvaluationService:
         return UsageRecorded(usage=usage, review_triggered=failing)
 
     async def effectiveness(self, request: EffectivenessRequest) -> Effectiveness:
-        """Return the effectiveness of the current version of knowledge."""
+        """Return the effectiveness of the current, or the requested, version of knowledge.
+
+        Raises:
+            NotFoundError: The knowledge or the requested version does not exist.
+        """
         await self._runtime.authorize(
             request.principal, request.scope, Action.READ, "evaluation.effectiveness"
         )
         artifact = await self._ledger.require(request.scope, request.artifact_id)
-        return await self._measure(request.scope, artifact.id, version=None)
+        version = artifact.version if request.version is None else request.version
+        if version > artifact.version:
+            raise NotFoundError("knowledge version not found")
+        return await self._measure(request.scope, artifact.id, version)
 
     async def evaluate(self, request: EvaluateLearningRequest) -> LearningEvaluation:
         """Summarise learning health in a scope."""
@@ -221,7 +236,7 @@ class EvaluationService:
                 attention += freshness.review_due or freshness.state.value != "fresh"
             if artifact.status is not KnowledgeStatus.ACTIVE:
                 continue
-            measured = await self._measure(request.scope, artifact.id, version=None)
+            measured = await self._measure(request.scope, artifact.id, artifact.version)
             if measured.sufficient and measured.applied_success_rate is not None:
                 if 1 - measured.applied_success_rate >= config.usage_failure_threshold:
                     underperforming.append(artifact.id)
@@ -238,14 +253,15 @@ class EvaluationService:
             evaluated_at=now,
         )
 
-    async def _measure(
-        self, scope: Scope, artifact_id: str, *, version: int | None
-    ) -> Effectiveness:
-        records = await self._runtime.store.find(
-            KnowledgeUsage, scope, field="artifact", value=artifact_id
-        )
-        if version is not None:
-            records = [record for record in records if record.artifact_version == version]
+    async def _measure(self, scope: Scope, artifact_id: str, version: int) -> Effectiveness:
+        """Measure one knowledge version from its own usage only."""
+        records = [
+            record
+            for record in await self._runtime.store.find(
+                KnowledgeUsage, scope, field="artifact", value=artifact_id
+            )
+            if record.artifact_version == version
+        ]
         decided = [
             record for record in records if record.outcome is not UsageOutcome.NOT_APPLICABLE
         ]
@@ -258,6 +274,7 @@ class EvaluationService:
         lift = None if rate is None or base_rate is None else round(rate - base_rate, 6)
         return Effectiveness(
             artifact_id=artifact_id,
+            artifact_version=version,
             applied=len(applied),
             applied_success_rate=None if rate is None else round(rate, 6),
             applied_success_interval=(

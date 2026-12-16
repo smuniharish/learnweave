@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from learnweave.intelligence.models import Pattern
 from learnweave.temporal.service import ReassessmentTrigger
 
 if TYPE_CHECKING:
@@ -30,6 +29,8 @@ class DeletionPlan:
         operations: Pattern versions, retirements and audits, committed atomically
             with the deletion itself.
         patterns: Patterns that referenced a deleted experience, by experience.
+        versions: Version of each of those patterns before the deletion, as
+            ``id@vN``, by experience.
         revised: Patterns recomputed from the surviving experiences.
         retired: Patterns the surviving experiences no longer support.
         pending: Patterns left pending reassessment because the surviving
@@ -39,6 +40,7 @@ class DeletionPlan:
 
     operations: list[Operation] = field(default_factory=list)
     patterns: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    versions: dict[str, tuple[str, ...]] = field(default_factory=dict)
     revised: tuple[str, ...] = ()
     retired: tuple[str, ...] = ()
     pending: tuple[str, ...] = ()
@@ -82,28 +84,32 @@ class RetentionService:
         it could wrongly retire or revise them, so they are left pending
         reassessment instead and reported in `DeletionPlan.pending`.
         """
-        store = self._runtime.store
         by_experience: dict[str, tuple[str, ...]] = {}
+        versions: dict[str, tuple[str, ...]] = {}
         artifacts: set[str] = set()
+        linked: set[str] = set()
+        dependents = await self._writer.dependents(scope, deleted)
         for experience_id in sorted(deleted):
-            patterns = await store.find(Pattern, scope, field="experience", value=experience_id)
-            by_experience[experience_id] = tuple(sorted(pattern.id for pattern in patterns))
-            for pattern in patterns:
-                artifacts.update(
-                    artifact.id
-                    for artifact in await self._ledger.find(
-                        scope, field="pattern", value=pattern.id
-                    )
-                )
+            patterns = dependents[experience_id]
+            by_experience[experience_id] = tuple(pattern.id for pattern in patterns)
+            versions[experience_id] = tuple(pattern.version_id for pattern in patterns)
+            linked.update(pattern.id for pattern in patterns)
             artifacts.update(
                 artifact.id
                 for artifact in await self._ledger.find(
                     scope, field="experience", value=experience_id
                 )
             )
-        affected = {pattern for ids in by_experience.values() for pattern in ids} | set(retry)
+        for pattern_id in sorted(linked):
+            artifacts.update(
+                artifact.id
+                for artifact in await self._ledger.find(scope, field="pattern", value=pattern_id)
+            )
+        affected = linked | set(retry)
         if not affected:
-            return DeletionPlan(patterns=by_experience, artifacts=tuple(sorted(artifacts)))
+            return DeletionPlan(
+                patterns=by_experience, versions=versions, artifacts=tuple(sorted(artifacts))
+            )
         population = await survivors()
         if not population.complete:
             bound = self._runtime.config.limits.max_reassessment_records
@@ -119,6 +125,7 @@ class RetentionService:
             return DeletionPlan(
                 operations=operations,
                 patterns=by_experience,
+                versions=versions,
                 pending=pending,
                 artifacts=tuple(sorted(artifacts)),
             )
@@ -128,6 +135,7 @@ class RetentionService:
         return DeletionPlan(
             operations=operations,
             patterns=by_experience,
+            versions=versions,
             revised=revised,
             retired=retired,
             artifacts=tuple(sorted(artifacts)),

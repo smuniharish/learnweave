@@ -458,7 +458,7 @@ class EvaluationNamespace:
         return await self._evaluation.record_usage(request)
 
     async def effectiveness(self, request: EffectivenessRequest) -> Effectiveness:
-        """Return the effectiveness of the current version of knowledge."""
+        """Return the effectiveness of one knowledge version, the current one by default."""
         return await self._evaluation.effectiveness(request)
 
     async def evaluate(self, request: EvaluateLearningRequest) -> LearningEvaluation:

@@ -1,7 +1,7 @@
 # Implementation notes
 
 How LearnWeave is built inside. Everything on this page may change in any
-release; applications must use only the [API reference](../api/index.md).
+release; applications must use only the [API reference](../docs/api/index.md).
 
 ## Package layout
 
@@ -61,9 +61,28 @@ Both modules are internal: the facade and its operations are the contract.
   attempts `wal_checkpoint(TRUNCATE)`. While another connection reads, the
   checkpoint cannot complete; a warning is logged and it is retried on later
   writes and on close. This reduces, but cannot guarantee the absence of,
-  remnants: see [Security](../security.md#retention-and-deletion).
+  remnants: see [Security](../docs/security.md#retention-and-deletion).
 - New directories and files are created with owner-only permissions on POSIX
   systems.
+
+## Pattern membership
+
+A pattern stores at most `MAX_REFERENCES` supporting and contradicting
+experience identifiers. Those lists exist for presentation and storage
+efficiency only. Dependency tracking is complete and separate: every pattern
+version writes one `pattern_membership` record per supporting and per
+contradicting experience, indexed by pattern and by experience. Each pattern
+write commits the membership difference (deletes, then inserts, in sorted order)
+in the same revision-checked transaction, so membership always matches the
+pattern's current version. Inserting an identical record and deleting a missing
+one are no-ops, which makes retries idempotent. Retired and superseded patterns
+keep no members.
+
+Patterns written before membership tracking have `members_indexed` false. One
+whose reference lists reached the bound is treated as depending on every
+experience in its scope until it is next revised, so a deletion never misses it.
+One with complete lists is judged by those lists. Revising either kind writes its
+complete membership.
 
 ## Deletion and pattern reassessment
 
@@ -71,7 +90,10 @@ Both modules are internal: the facade and its operations are the contract.
 
 1. **One transaction** deletes the experiences with their observations and
    outcomes, writes content-free tombstones, audit events and outbox events,
-   and versions every affected pattern.
+   and versions every affected pattern. Affected patterns come from the
+   membership records of the deleted experiences, never from the bounded
+   reference lists. Each tombstone records the pattern versions current at
+   deletion, and analysis evidence of those versions is withdrawn.
 2. **Event delivery** publishes the outbox events and records each
    acknowledgement.
 3. **Knowledge reassessment** withdraws derived knowledge, then marks the

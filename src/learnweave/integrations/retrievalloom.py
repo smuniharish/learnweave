@@ -118,7 +118,7 @@ class RetrievalLoomIndex:
         self._caller = caller
         self._collection = collection
         self._owned = engine is None
-        self._engine = engine or RetrievalEngine(EngineSetup())
+        self._engine = RetrievalEngine(EngineSetup()) if engine is None else engine
         self._spent = False
         # Index contents are never assumed to outlive this instance, so persisted
         # synchronization records from earlier processes are re-verified.

@@ -17,6 +17,7 @@ from learnweave.evidence import EffectDirection, RecordEvidenceRequest
 from learnweave.evidence.models import difference_confidence, wilson_interval
 from learnweave.governance import LifecycleAction
 from learnweave.knowledge import KnowledgeStatus, UsageOutcome
+from learnweave.repositories import InMemoryRepository
 from learnweave.temporal import (
     ReassessKnowledgeRequest,
     ReassessmentDecision,
@@ -28,6 +29,7 @@ from tests.test_governance import AUTO, change, propose, support
 
 if TYPE_CHECKING:
     from learnweave import LearnWeave
+    from learnweave.evaluation import Effectiveness
     from learnweave.knowledge import KnowledgeArtifact
     from tests.conftest import Factory
     from tests.support import Clock
@@ -190,7 +192,8 @@ async def test_only_failures_of_the_current_version_trigger_review(
 
 async def test_evaluation_summarises_learning_health(auto: LearnWeave, clock: Clock) -> None:
     now = clock()
-    underperforming = await propose(auto, now, claim="Restart the pod")
+    # Failed only in an earlier version: the current version has no usage yet.
+    stale = await propose(auto, now, claim="Restart the pod")
     effective = await propose(auto, now, claim="Drain the node first")
     no_baseline = await propose(auto, now, claim="Scale out")
     in_review = await propose(auto, now, claim="Purge the CDN")
@@ -199,7 +202,7 @@ async def test_evaluation_summarises_learning_health(auto: LearnWeave, clock: Cl
     await auto.evidence.record(
         RecordEvidenceRequest(
             scope=SCOPE,
-            evidence=(support(clock(), subject=underperforming.id, summary="rerun"),),
+            evidence=(support(clock(), subject=stale.id, summary="rerun"),),
         )
     )
     await auto.temporal.reassess(
@@ -212,7 +215,7 @@ async def test_evaluation_summarises_learning_health(auto: LearnWeave, clock: Cl
         )
     )
     await auto.governance.change(change(suspended, LifecycleAction.SUSPEND))
-    await use(auto, underperforming, FAIL, FAIL, FAIL, OK, OK)
+    await use(auto, stale, FAIL, FAIL, FAIL, OK, OK)
     await use(auto, effective, OK, OK, OK, OK, OK)
     await use(auto, effective, OK, FAIL, applied=False)
     await use(auto, no_baseline, OK, OK, OK, OK, OK)
@@ -224,7 +227,7 @@ async def test_evaluation_summarises_learning_health(auto: LearnWeave, clock: Cl
     assert evaluation.knowledge_by_status == {"active": 3, "pending_review": 1, "suspended": 1}
     assert evaluation.pending_review == 1
     assert evaluation.needs_temporal_attention == 2
-    assert evaluation.underperforming == (underperforming.id,)
+    assert evaluation.underperforming == ()
     assert evaluation.mean_lift == 0.5
     assert evaluation.contradicted == 0
     assert evaluation.patterns_by_status == {}
@@ -241,3 +244,91 @@ async def test_evaluation_of_learned_knowledge_without_usage(lw: LearnWeave, clo
     assert evaluation.needs_temporal_attention == 0
     assert evaluation.underperforming == ()
     assert evaluation.mean_lift is None
+
+
+async def revised(lw: LearnWeave, clock: Clock, artifact: KnowledgeArtifact) -> KnowledgeArtifact:
+    """Confirm ``artifact`` with new evidence, which makes a new version current."""
+    clock.advance(days=1)
+    await lw.evidence.record(
+        RecordEvidenceRequest(
+            scope=SCOPE, evidence=(support(clock(), subject=artifact.id, summary="rerun"),)
+        )
+    )
+    later = await current(lw, artifact.id)
+    assert later.version > artifact.version
+    return later
+
+
+async def measure(lw: LearnWeave, artifact_id: str, version: int | None = None) -> Effectiveness:
+    return await lw.evaluation.effectiveness(
+        EffectivenessRequest(scope=SCOPE, artifact_id=artifact_id, version=version)
+    )
+
+
+@pytest.mark.parametrize(("earlier", "later"), [(OK, FAIL), (FAIL, OK)])
+async def test_effectiveness_counts_only_the_measured_version(
+    auto: LearnWeave, clock: Clock, earlier: UsageOutcome, later: UsageOutcome
+) -> None:
+    first = await propose(auto, clock())
+    await use(auto, first, earlier, earlier, earlier, earlier)
+    second = await revised(auto, clock, first)
+    await use(auto, second, later, later, later, NA)
+
+    now = await measure(auto, first.id)
+    then = await measure(auto, first.id, version=first.version)
+
+    assert (now.artifact_version, now.applied, now.not_applicable) == (second.version, 3, 1)
+    assert now.applied_success_rate == (1.0 if later is OK else 0.0)
+    assert (then.artifact_version, then.applied, then.not_applicable) == (first.version, 4, 0)
+    assert then.applied_success_rate == (1.0 if earlier is OK else 0.0)
+    assert await measure(auto, first.id, version=second.version) == now
+
+
+async def test_a_new_version_starts_without_usage(auto: LearnWeave, clock: Clock) -> None:
+    first = await propose(auto, clock())
+    await use(auto, first, OK, OK, OK, OK, OK)
+    second = await revised(auto, clock, first)
+
+    unused = await measure(auto, first.id)
+
+    assert (unused.artifact_version, unused.applied, unused.baseline) == (second.version, 0, 0)
+    assert unused.applied_success_rate is None
+    assert not unused.sufficient
+    assert (await measure(auto, first.id, version=first.version)).applied == 5
+    with pytest.raises(NotFoundError, match="version"):
+        await measure(auto, first.id, version=second.version + 1)
+
+
+async def test_underperformance_is_judged_on_each_current_version(
+    make: Factory, clock: Clock
+) -> None:
+    repository = InMemoryRepository()
+    auto = await make(AUTO, repository=repository)
+    # Records usage without triggering reviews, as a deployment with a higher bar would.
+    lenient = await make(
+        AUTO.model_copy(
+            update={"temporal": AUTO.temporal.model_copy(update={"usage_min_samples": 50})}
+        ),
+        repository=repository,
+    )
+    recovered = await propose(auto, clock(), claim="Restart the pod")
+    regressed = await propose(auto, clock(), claim="Drain the node first")
+    failing = await propose(auto, clock(), claim="Scale out")
+    await use(lenient, recovered, FAIL, FAIL, FAIL, FAIL, FAIL)
+    await use(lenient, regressed, OK, OK, OK, OK, OK)
+    recovered, regressed = (
+        await revised(auto, clock, recovered),
+        await revised(auto, clock, regressed),
+    )
+    await use(lenient, recovered, OK, OK, OK, OK, OK)
+    await use(lenient, regressed, FAIL, FAIL, FAIL, OK, OK)
+    await use(lenient, failing, FAIL, FAIL, OK, OK, OK)
+
+    evaluation = await auto.evaluation.evaluate(EvaluateLearningRequest(scope=SCOPE))
+
+    assert set(evaluation.underperforming) == {regressed.id, failing.id}
+    reviewed = await use(auto, await current(auto, recovered.id), OK)
+    assert not reviewed[0].review_triggered
+    (triggered,) = await use(auto, await current(auto, regressed.id), FAIL)
+    assert triggered.review_triggered
+    assert (await current(auto, regressed.id)).status is KnowledgeStatus.PENDING_REVIEW

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Annotated, ClassVar, Self, override
+from typing import TYPE_CHECKING, Annotated, ClassVar, Self, override
 
 from pydantic import AwareDatetime, Field, JsonValue, model_validator
 
@@ -20,9 +20,16 @@ from learnweave.evidence.models import OutcomePolarity, TrendStatistic
 from learnweave.knowledge.types import KnowledgeType
 from learnweave.repositories.base import IndexValues, Record, index_of
 
+if TYPE_CHECKING:
+    from learnweave.core.models import Scope
+
 Fraction = Annotated[float, Field(ge=0.0, le=1.0)]
 MAX_REFERENCES = 1_000
-"""Most source experience identifiers kept on one pattern version."""
+"""Most experience identifiers shown on one pattern version.
+
+It bounds presentation only: every experience a pattern depends on is also
+recorded as a `PatternMembership`, which is what deletion relies on.
+"""
 
 
 class PatternType(StrEnum):
@@ -141,8 +148,8 @@ class PatternDraft(FrozenModel):
         explanation: Human-readable explanation of the evidence.
         representation: Structured representation.
         conditions: Applicability conditions.
-        experience_ids: Supporting experiences.
-        counter_experience_ids: Experiences that contradict the pattern.
+        experience_ids: Every supporting experience.
+        counter_experience_ids: Every experience that contradicts the pattern.
         support: Support statistics.
         stability: Stability over time.
         detection: Detector details.
@@ -184,11 +191,16 @@ class Pattern(Record):
         version: Current version number.
         status: Lifecycle status.
         status_reason: Why the status was assigned.
+        experience_ids: Supporting experiences, at most `MAX_REFERENCES`.
+        counter_experience_ids: Contradicting experiences, at most `MAX_REFERENCES`.
         evidence_ids: Evidence records derived for this version.
         content_digest: Fingerprint of the detected content, used to skip unchanged re-detections.
         detected_at: When the pattern was first detected.
         updated_at: When the current version was recorded.
         explanation_model: Model that drafted ``explanation``, if any.
+        members_indexed: Whether every experience of this version is recorded
+            as a `PatternMembership`. Only patterns stored before membership
+            tracking lack it; see `PatternMembership`.
     """
 
     KIND: ClassVar[str] = "pattern"
@@ -218,6 +230,7 @@ class Pattern(Record):
     detected_at: AwareDatetime
     updated_at: AwareDatetime
     explanation_model: str | None = None
+    members_indexed: bool = False
 
     @model_validator(mode="after")
     def _synthesizable(self) -> Self:
@@ -227,16 +240,68 @@ class Pattern(Record):
 
     @override
     def index_values(self) -> IndexValues:
-        return index_of(
-            status=self.status.value,
-            type=self.type.value,
-            experience=self.experience_ids + self.counter_experience_ids,
+        return index_of(status=self.status.value, type=self.type.value)
+
+    @property
+    def membership_incomplete(self) -> bool:
+        """Return whether a live pattern may depend on experiences it does not record.
+
+        True only for patterns stored before membership tracking whose
+        reference lists reached `MAX_REFERENCES` and were truncated.
+        """
+        return (
+            not self.members_indexed
+            and self.status not in {PatternStatus.RETIRED, PatternStatus.SUPERSEDED}
+            and max(len(self.experience_ids), len(self.counter_experience_ids)) >= MAX_REFERENCES
         )
 
     @property
     def version_id(self) -> str:
         """Return the identifier of the current immutable version."""
         return f"{self.id}@v{self.version}"
+
+
+class MembershipRole(StrEnum):
+    """How an experience relates to a pattern."""
+
+    SUPPORTING = "supporting"
+    CONTRADICTING = "contradicting"
+
+
+class PatternMembership(Record):
+    """Link from the current version of a pattern to one experience it depends on.
+
+    Patterns show at most `MAX_REFERENCES` experiences; these records hold
+    the complete membership, so deleting any experience finds every pattern
+    that depends on it. They are written in the same transaction as the
+    pattern version they describe and change only when the experiences of
+    the pattern change.
+
+    Attributes:
+        pattern_id: The pattern.
+        experience_id: The experience.
+        role: Whether the experience supports or contradicts the pattern.
+    """
+
+    KIND: ClassVar[str] = "pattern_membership"
+    pattern_id: str
+    experience_id: str
+    role: MembershipRole
+
+    @classmethod
+    def of(cls, scope: Scope, pattern_id: str, experience_id: str, role: MembershipRole) -> Self:
+        """Return the membership record with its deterministic identifier."""
+        return cls(
+            id=f"{pattern_id}:{role.value}:{experience_id}",
+            scope=scope,
+            pattern_id=pattern_id,
+            experience_id=experience_id,
+            role=role,
+        )
+
+    @override
+    def index_values(self) -> IndexValues:
+        return index_of(pattern=self.pattern_id, experience=self.experience_id)
 
 
 class PatternVersion(Record):
@@ -254,8 +319,10 @@ class PatternVersion(Record):
 __all__ = [
     "MAX_REFERENCES",
     "Detection",
+    "MembershipRole",
     "Pattern",
     "PatternDraft",
+    "PatternMembership",
     "PatternStatus",
     "PatternType",
     "PatternVersion",
