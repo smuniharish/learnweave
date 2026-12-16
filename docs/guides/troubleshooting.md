@@ -15,11 +15,8 @@ payloads, credentials or text returned by external components.
 | `InvalidRequestError` | The request is valid but not acceptable in the current state | Read the message; for example, correct a record that has not been superseded |
 | `GovernanceError` | A governance rule refused the transition, for example missing evidence | Add evidence or follow the review path |
 | `InvalidTransitionError` | The lifecycle does not allow this transition from the current status | Check the artifact's status |
-| `OptionalDependencyError` | An enabled capability needs an extra that is not installed | Install `learnweave[skills]`, or disable skills |
-| `SkillManagementDisabledError` | Skill management is disabled | Enable it, or don't call skill operations |
 | `StorageError` | The repository failed | Check the database path, permissions and disk |
 | `RetrievalIntegrationError` | RetrievalLoom failed | See `retryable`; the authoritative state is unchanged |
-| `SkillIntegrationError` | AGSkillManager failed | Run `skills.reconcile` later; nothing is claimed until confirmed |
 | `ModelIntegrationError` | The model failed or returned unusable output | The operation falls back where it can; check the endpoint |
 | `OperationTimeoutError` | An operation exceeded its time limit | Increase the limit or reduce the batch |
 
@@ -64,14 +61,6 @@ The default governance policies require human review. Check
 `governance.review_queue` and approve with `governance.review`. Approval also
 re-checks the evidence requirement, so knowledge with too few independent
 sources or too little evidence strength is refused with `GovernanceError`.
-
-## A skill is not promoted
-
-Call `skills.eligibility` and read the failed checks. Common causes are a
-knowledge type that is not procedural, strategic or coordination; no steps; too
-few independent sources; a success rate below the threshold; or contradictions.
-Eligible proposals then wait for approval if the policy requires it, and are
-promoted only by `skills.promote` or a learning run with `auto_promote=True`.
 
 ## A learning run stops partway
 

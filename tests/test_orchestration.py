@@ -12,12 +12,10 @@ from learnweave import (
     ConflictError,
     LearnWeaveConfig,
     NotFoundError,
-    SkillIntegrationError,
     StorageError,
 )
-from learnweave.config import OperationLimits, SkillsConfig
+from learnweave.config import OperationLimits
 from learnweave.governance import ReviewQueueRequest
-from learnweave.knowledge import KnowledgeStatus
 from learnweave.orchestration import (
     GetRunRequest,
     LearningRun,
@@ -28,20 +26,19 @@ from learnweave.orchestration import (
     StageStatus,
 )
 from learnweave.repositories import InMemoryRepository
-from tests.support import SCOPE, RacingRepository, active_procedure, current, pending_procedure
+from tests.support import SCOPE, RacingRepository, active_procedure, pending_procedure
 
 if TYPE_CHECKING:
     from learnweave import LearnWeave
     from tests.conftest import Factory
-    from tests.support import Clock, FakeGateway
+    from tests.support import Clock
 
 STAGES = {
-    RunKind.INCREMENTAL: ["discover", "reassess_patterns", "synthesize", "index", "skills"],
-    RunKind.HISTORICAL: ["discover", "reassess_patterns", "synthesize", "index", "skills"],
-    RunKind.REASSESSMENT: ["reassess", "index", "skills"],
+    RunKind.INCREMENTAL: ["discover", "reassess_patterns", "synthesize", "index"],
+    RunKind.HISTORICAL: ["discover", "reassess_patterns", "synthesize", "index"],
+    RunKind.REASSESSMENT: ["reassess", "index"],
     RunKind.TEMPORAL_REVIEW: ["temporal_review", "index"],
-    RunKind.SKILLS: ["skills", "reconcile_skills"],
-    RunKind.RECONCILE: ["index", "reconcile_skills"],
+    RunKind.RECONCILE: ["index"],
 }
 
 
@@ -100,17 +97,6 @@ async def test_temporal_review_reassesses_due_knowledge(lw: LearnWeave, clock: C
     assert result.stages[0].counts["due"] == 1
 
 
-async def test_reconcile_skips_skill_reconciliation_when_skills_are_disabled(
-    make: Factory,
-) -> None:
-    lw = await make(LearnWeaveConfig(skills=SkillsConfig(enabled=False)))
-
-    result = await run(lw, RunKind.RECONCILE)
-
-    assert result.status is RunStatus.COMPLETED
-    assert result.stages[1].counts == {}
-
-
 async def test_failed_stage_skips_dependent_stages_and_keeps_other_work(
     lw: LearnWeave, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -125,40 +111,24 @@ async def test_failed_stage_skips_dependent_stages_and_keeps_other_work(
         "reassess_patterns": StageStatus.SKIPPED,
         "synthesize": StageStatus.SKIPPED,
         "index": StageStatus.COMPLETED,
-        "skills": StageStatus.COMPLETED,
     }
     assert result.stages[0].detail == "StorageError"
     assert result.stages[1].detail == "requires discover"
 
 
-async def test_failed_skill_stage_does_not_undo_stored_knowledge(
+async def test_failed_index_stage_does_not_undo_stored_knowledge(
     lw: LearnWeave, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pending = await pending_procedure(lw)
-    error = SkillIntegrationError("agskillmanager", "unavailable")
-    monkeypatch.setattr(lw._skills, "auto_promote", fail_with(error))
+    error = StorageError("index unavailable")
+    monkeypatch.setattr(lw.knowledge._consumption, "reconcile_scope", fail_with(error))
 
     result = await run(lw)
 
     assert result.status is RunStatus.PARTIAL
-    assert statuses(result)["skills"] is StageStatus.FAILED
+    assert statuses(result)["index"] is StageStatus.FAILED
     queue = await lw.governance.review_queue(ReviewQueueRequest(scope=SCOPE))
     assert pending.id in {artifact.id for artifact in queue}
-
-
-async def test_failed_skill_manager_calls_keep_active_knowledge(
-    make: Factory, clock: Clock, gateway: FakeGateway
-) -> None:
-    skills = SkillsConfig(auto_promote=True, require_proposal_approval=False)
-    lw = await make(LearnWeaveConfig(skills=skills))
-    active = await active_procedure(lw, clock)
-    gateway.fail("register", *[SkillIntegrationError("agskillmanager", "down")] * 20)
-
-    result = await run(lw, RunKind.SKILLS)
-
-    assert result.status is RunStatus.COMPLETED
-    assert result.stages[0].counts["failed"] == 1
-    assert (await current(lw, active.id)).status is KnowledgeStatus.ACTIVE
 
 
 async def test_run_where_every_stage_fails_is_failed_and_resumable(
@@ -166,7 +136,6 @@ async def test_run_where_every_stage_fails_is_failed_and_resumable(
 ) -> None:
     with monkeypatch.context() as patch:
         patch.setattr(lw.knowledge._consumption, "reconcile_scope", fail_with(StorageError("down")))
-        patch.setattr(lw._skills, "reconcile", fail_with(StorageError("down")))
         failed = await run(lw, RunKind.RECONCILE, idempotency_key="nightly")
     assert failed.status is RunStatus.FAILED
     assert set(statuses(failed).values()) == {StageStatus.FAILED}
@@ -232,11 +201,10 @@ async def test_a_different_request_cannot_resume_an_interrupted_run(
 ) -> None:
     with monkeypatch.context() as patch:
         patch.setattr(lw.knowledge._consumption, "reconcile_scope", fail_with(StorageError("down")))
-        patch.setattr(lw._skills, "reconcile", fail_with(StorageError("down")))
         failed = await run(lw, RunKind.RECONCILE, idempotency_key="retry")
     assert failed.status is RunStatus.FAILED
     with pytest.raises(ConflictError):
-        await run(lw, RunKind.SKILLS, idempotency_key="retry")
+        await run(lw, RunKind.TEMPORAL_REVIEW, idempotency_key="retry")
     resumed = await run(lw, RunKind.RECONCILE, idempotency_key="retry")
     assert (resumed.status, resumed.attempts) == (RunStatus.COMPLETED, 2)
 
@@ -305,7 +273,7 @@ async def test_a_run_started_first_by_another_process_is_not_run_again(
     won: list[LearningRun] = []
 
     async def competitor() -> None:
-        kind = RunKind.RECONCILE if same else RunKind.SKILLS
+        kind = RunKind.RECONCILE if same else RunKind.TEMPORAL_REVIEW
         won.append(await run(other, kind, idempotency_key="race"))
 
     repository.race = (LearningRun.KIND, competitor)
@@ -325,7 +293,6 @@ async def test_a_run_resumed_first_by_another_process_is_not_run_again(
     lw, other = await make(repository=repository), await make(repository=repository)
     with monkeypatch.context() as patch:
         patch.setattr(lw.knowledge._consumption, "reconcile_scope", fail_with(StorageError("down")))
-        patch.setattr(lw._skills, "reconcile", fail_with(StorageError("down")))
         failed = await run(lw, RunKind.RECONCILE, idempotency_key="retry")
     assert failed.status is RunStatus.FAILED
     won: list[LearningRun] = []
@@ -360,12 +327,15 @@ async def test_timeout_after_a_completed_stage_is_partial(
     make: Factory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     lw = await make(LearnWeaveConfig(limits=OperationLimits(run_timeout=0.2)))
-    monkeypatch.setattr(lw._skills, "reconcile", hang)
+    monkeypatch.setattr(lw.knowledge._consumption, "reconcile_scope", hang)
 
-    result = await run(lw, RunKind.RECONCILE)
+    result = await run(lw, RunKind.TEMPORAL_REVIEW)
 
     assert result.status is RunStatus.PARTIAL
-    assert statuses(result) == {"index": StageStatus.COMPLETED, "timeout": StageStatus.FAILED}
+    assert statuses(result) == {
+        "temporal_review": StageStatus.COMPLETED,
+        "timeout": StageStatus.FAILED,
+    }
 
 
 async def test_cancellation_is_recorded_then_reraised_and_the_run_resumes(
@@ -401,8 +371,8 @@ async def test_runs_are_listed_newest_first_and_fetched_by_id(
     first = await run(lw, RunKind.RECONCILE)
     clock.advance(minutes=1)
     with monkeypatch.context() as patch:
-        patch.setattr(lw._skills, "reconcile", fail_with(StorageError("down")))
-        second = await run(lw, RunKind.RECONCILE)
+        patch.setattr(lw.knowledge._consumption, "reconcile_scope", fail_with(StorageError("down")))
+        second = await run(lw, RunKind.TEMPORAL_REVIEW)
     assert second.status is RunStatus.PARTIAL
 
     listed = await lw.learning.runs(ListRunsRequest(scope=SCOPE))

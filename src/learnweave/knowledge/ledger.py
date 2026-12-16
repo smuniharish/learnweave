@@ -29,8 +29,8 @@ class KnowledgeLedger:
 
     Every write validates the lifecycle transition, increments the version,
     stores an immutable `KnowledgeVersion` and an audit event in the same
-    transaction, and then notifies listeners such as the retrieval index and
-    skill synchronization. Listener failures never undo the committed change.
+    transaction, and then notifies listeners such as the retrieval index.
+    Listener failures never undo the committed change.
     """
 
     def __init__(self, runtime: Runtime) -> None:

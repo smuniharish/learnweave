@@ -54,7 +54,6 @@ from learnweave.errors import (
     LearnWeaveError,
     ModelIntegrationError,
     OperationTimeoutError,
-    OptionalDependencyError,
 )
 from learnweave.experiences import (
     ExperienceInput,
@@ -319,7 +318,6 @@ def test_integration_error_wrap_hides_original_message() -> None:
 
 
 def test_error_hierarchy_matches_standard_exceptions() -> None:
-    assert isinstance(OptionalDependencyError("missing"), ImportError)
     assert isinstance(OperationTimeoutError("slow"), TimeoutError)
     assert isinstance(OperationTimeoutError("slow"), LearnWeaveError)
 

@@ -8,8 +8,7 @@ yet authoritative.
 
 `declarative`, `procedural`, `strategic`, `behavioral`, `constraint`, `tool`,
 `failure`, `success`, `preference` and `coordination`. The type determines which
-governance policy applies and whether the knowledge could ever become a
-[skill](skills.md).
+governance policy applies.
 
 ## What an artifact holds
 

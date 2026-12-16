@@ -113,28 +113,6 @@ if TYPE_CHECKING:
         OrchestrationService,
         RunLearningRequest,
     )
-    from learnweave.skills.models import (
-        SkillEligibility,
-        SkillLink,
-        SkillOpportunity,
-        SkillPromotionProposal,
-    )
-    from learnweave.skills.service import (
-        DecideProposalRequest,
-        IdentifyOpportunitiesRequest,
-        ListOpportunitiesRequest,
-        ListProposalsRequest,
-        ListSkillLinksRequest,
-        PromoteSkillRequest,
-        PromotionResult,
-        ProposeSkillRequest,
-        ReconcileSkillsRequest,
-        SkillCapabilityStatus,
-        SkillCapabilityStatusRequest,
-        SkillEligibilityRequest,
-        SkillReconcileReport,
-        SkillService,
-    )
     from learnweave.temporal.service import (
         DueReview,
         DueReviewsRequest,
@@ -488,75 +466,6 @@ class EvaluationNamespace:
         return await self._evaluation.evaluate(request)
 
 
-class SkillNamespace:
-    """Skill opportunities, proposals and AGSkillManager synchronization."""
-
-    def __init__(self, skills: SkillService) -> None:
-        self._skills = skills
-
-    async def status(self, request: SkillCapabilityStatusRequest) -> SkillCapabilityStatus:
-        """Report the capability state without importing AGSkillManager."""
-        return await self._skills.status(request)
-
-    async def eligibility(self, request: SkillEligibilityRequest) -> SkillEligibility:
-        """Assess whether the current version of knowledge qualifies for promotion."""
-        return await self._skills.eligibility(request)
-
-    async def identify(self, request: IdentifyOpportunitiesRequest) -> list[SkillOpportunity]:
-        """Assess active knowledge and record one opportunity per knowledge version.
-
-        Raises:
-            SkillManagementDisabledError: Skills are disabled and opportunities
-                are not retained while disabled.
-        """
-        return await self._skills.identify(request)
-
-    async def opportunities(self, request: ListOpportunitiesRequest) -> list[SkillOpportunity]:
-        """List recorded opportunities."""
-        return await self._skills.opportunities(request)
-
-    async def propose(self, request: ProposeSkillRequest) -> SkillPromotionProposal:
-        """Build, or return the existing, proposal for the current knowledge version.
-
-        Raises:
-            SkillManagementDisabledError: Skill management is disabled.
-            ConflictError: The knowledge moved past ``expected_version``.
-            GovernanceError: The knowledge is not eligible.
-        """
-        return await self._skills.propose(request)
-
-    async def proposals(self, request: ListProposalsRequest) -> list[SkillPromotionProposal]:
-        """List proposals, optionally by approval state."""
-        return await self._skills.proposals(request)
-
-    async def decide(self, request: DecideProposalRequest) -> SkillPromotionProposal:
-        """Approve or reject a proposal waiting for approval.
-
-        Raises:
-            InvalidRequestError: A model attempted to decide.
-            GovernanceError: The proposal is not waiting for approval.
-        """
-        return await self._skills.decide(request)
-
-    async def promote(self, request: PromoteSkillRequest) -> PromotionResult:
-        """Register an approved proposal in AGSkillManager and publish it.
-
-        Raises:
-            SkillManagementDisabledError: Skill management is disabled.
-            OptionalDependencyError: AGSkillManager is not installed.
-            GovernanceError: The proposal is not approved, or its knowledge changed.
-        """
-        return await self._skills.promote(request)
-
-    async def links(self, request: ListSkillLinksRequest) -> list[SkillLink]:
-        """List knowledge-to-skill links."""
-        return await self._skills.links(request)
-
-    async def reconcile(self, request: ReconcileSkillsRequest) -> SkillReconcileReport:
-        """Retry outstanding actions, apply missed withdrawals and verify skills still exist."""
-        return await self._skills.reconcile(request)
-
-
 __all__ = [
     "EvaluationNamespace",
     "EvidenceNamespace",
@@ -565,6 +474,5 @@ __all__ = [
     "KnowledgeNamespace",
     "LearningNamespace",
     "PatternNamespace",
-    "SkillNamespace",
     "TemporalNamespace",
 ]

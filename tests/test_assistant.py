@@ -883,73 +883,6 @@ def test_review_concerns_cover_contradictions_and_model_wording(
     assert review_concerns(artifact) == ()
 
 
-# --- draft_skill ----------------------------------------------------------------------------
-
-
-async def test_skill_wording_is_validated(
-    provider: ScriptedProvider, artifact: KnowledgeArtifact
-) -> None:
-    provider.script(
-        "draft_skill",
-        {
-            "name": "recover-from-503",
-            "purpose": "Recover from HTTP 503 errors.",
-            "description": "Waits, retries with backoff and verifies health.",
-        },
-    )
-
-    wording = await make_assistant(provider).draft_skill(artifact)
-
-    assert wording.name == "recover-from-503"
-    assert wording.purpose == "Recover from HTTP 503 errors."
-    assert wording.fallback_reason is None
-    assert wording.model is not None
-    assert wording.model.output_schema == "SkillOutput"
-    assert wording.model.input_refs == (artifact.version_id,)
-    data = json.loads(provider.requests[0].user.split("\n")[3])
-    assert data["steps"] == artifact.representation["steps"]
-    assert data["steps"]
-
-
-async def test_skill_wording_without_steps(
-    provider: ScriptedProvider, artifact: KnowledgeArtifact
-) -> None:
-    bare = artifact.model_copy(update={"representation": {}})
-    provider.script("draft_skill", {"name": "a", "purpose": "b", "description": "c"})
-
-    wording = await make_assistant(provider).draft_skill(bare)
-
-    assert wording.name == "a"
-    assert json.loads(provider.requests[0].user.split("\n")[3])["steps"] == []
-
-
-@pytest.mark.parametrize(
-    "output",
-    [
-        {"name": "Recover 503", "purpose": "p", "description": "d"},
-        {"name": "ok", "purpose": "p", "description": "d", "lifecycle": "ACTIVE"},
-        {"name": "ok", "purpose": "p"},
-    ],
-)
-async def test_skill_wording_rejects_invalid_output(
-    provider: ScriptedProvider, artifact: KnowledgeArtifact, output: dict[str, Any]
-) -> None:
-    provider.script("draft_skill", output)
-
-    wording = await make_assistant(provider).draft_skill(artifact)
-
-    assert (wording.name, wording.purpose, wording.description, wording.model) == ("", "", "", None)
-    assert wording.fallback_reason == "model output failed validation"
-
-
-async def test_skill_wording_falls_back_on_failure(
-    provider: ScriptedProvider, artifact: KnowledgeArtifact
-) -> None:
-    wording = await make_assistant(provider).draft_skill(artifact)
-
-    assert wording.fallback_reason == "model call failed (ModelIntegrationError)"
-
-
 # --- helpers, lifecycle and facade wiring ---------------------------------------------------
 
 
@@ -972,12 +905,12 @@ async def test_model_identity_is_truncated_to_label_limit(
     provider: ScriptedProvider, artifact: KnowledgeArtifact
 ) -> None:
     provider.model = "m" * 300
-    provider.script("draft_skill", {"name": "a", "purpose": "b", "description": "c"})
+    provider.script("review_summary", {"summary": "s"})
 
-    wording = await make_assistant(provider).draft_skill(artifact)
+    summary = await make_assistant(provider).review_summary(artifact, ())
 
-    assert wording.model is not None
-    assert wording.model.model == "m" * 200
+    assert summary.model is not None
+    assert summary.model.model == "m" * 200
 
 
 async def test_facade_uses_assistant_for_assisted_tasks(

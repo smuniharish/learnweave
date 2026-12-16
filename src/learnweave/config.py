@@ -254,47 +254,6 @@ class RetrievalConfig(FrozenModel):
     max_top_k: Annotated[int, Field(ge=1, le=200)] = 50
 
 
-class WithdrawalAction(StrEnum):
-    """What happens to a promoted skill when its knowledge is withdrawn."""
-
-    REMOVE = "remove"
-    """Reject pending skills and remove active skills in AGSkillManager."""
-    FLAG = "flag"
-    """Record that the skill needs attention, without changing AGSkillManager."""
-
-
-class SkillsConfig(FrozenModel):
-    """Skill management capability.
-
-    Attributes:
-        enabled: Whether skill management is active. When ``False``
-            AGSkillManager is never imported or called.
-        auto_promote: Whether learning runs promote eligible knowledge
-            without an explicit promotion request.
-        require_proposal_approval: Whether a person must approve a proposal
-            before it reaches AGSkillManager.
-        retain_opportunities_when_disabled: Whether opportunities are still
-            identified and stored while disabled.
-        skills_directory: Directory AGSkillManager stores generated skills in;
-            ``None`` uses a private temporary directory.
-        on_knowledge_withdrawn: Action when source knowledge is suspended,
-            revoked, retired, superseded or expired.
-        min_evidence_strength: Evidence strength a promotable artifact needs.
-        min_success_rate: Success rate a promotable procedure needs.
-        min_support: Supporting experiences a promotable artifact needs.
-    """
-
-    enabled: bool = True
-    auto_promote: bool = False
-    require_proposal_approval: bool = True
-    retain_opportunities_when_disabled: bool = True
-    skills_directory: Path | None = None
-    on_knowledge_withdrawn: WithdrawalAction = WithdrawalAction.REMOVE
-    min_evidence_strength: Fraction = 0.6
-    min_success_rate: Fraction = 0.8
-    min_support: Annotated[int, Field(ge=1, le=10_000)] = 5
-
-
 class ModelConfig(FrozenModel):
     """Connection to an OpenAI-compatible chat-completions endpoint.
 
@@ -354,8 +313,7 @@ class LearnWeaveConfig(FrozenModel):
     """Complete LearnWeave configuration.
 
     Every section has a safe default, so ``LearnWeaveConfig()`` is a working
-    in-memory development configuration with skill management enabled and
-    automatic promotion disabled. Set ``deployment`` to
+    in-memory development configuration. Set ``deployment`` to
     `Deployment.PRODUCTION` to require durable storage and a real access policy.
     """
 
@@ -366,7 +324,6 @@ class LearnWeaveConfig(FrozenModel):
     governance: GovernanceConfig = GovernanceConfig()
     temporal: TemporalConfig = TemporalConfig()
     retrieval: RetrievalConfig = RetrievalConfig()
-    skills: SkillsConfig = SkillsConfig()
     model: ModelConfig | None = None
 
 
@@ -380,9 +337,7 @@ __all__ = [
     "OperationLimits",
     "RetrievalConfig",
     "RetryPolicy",
-    "SkillsConfig",
     "StorageConfig",
     "TemporalConfig",
     "TemporalProfile",
-    "WithdrawalAction",
 ]

@@ -65,13 +65,6 @@ re-checking that knowledge as tools, suppliers and conditions change.
     the authoritative record, so a stale index never resurrects revoked
     knowledge.
 
--   :material-puzzle-outline:{ .lg .middle } **From knowledge to skills**
-
-    ---
-
-    Validated, repeatable procedures can be promoted to skills in AGSkillManager,
-    with approval, idempotency and lifecycle synchronization.
-
 -   :material-feather:{ .lg .middle } **No infrastructure required**
 
     ---
@@ -87,7 +80,6 @@ re-checking that knowledge as tools, suppliers and conditions change.
 
 LearnWeave is not an agent runtime, a model-training platform, a retrieval
 engine, a vector database, a workflow engine or a skill-file generator. It uses
-[RetrievalLoom](https://github.com/smuniharish/retrievalloom) for all retrieval
-and [AGSkillManager](https://github.com/smuniharish/agskillmanager) for the skill
-lifecycle, and stays the authority on what is known, how well, where and until
+[RetrievalLoom](https://github.com/smuniharish/retrievalloom) for all retrieval,
+and stays the authority on what is known, how well, where and until
 when.

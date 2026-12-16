@@ -23,10 +23,7 @@ from learnweave.errors import (
     ModelIntegrationError,
     NotFoundError,
     OperationTimeoutError,
-    OptionalDependencyError,
     RetrievalIntegrationError,
-    SkillIntegrationError,
-    SkillManagementDisabledError,
     StorageError,
 )
 
@@ -52,11 +49,8 @@ __all__ = [
     "ModelIntegrationError",
     "NotFoundError",
     "OperationTimeoutError",
-    "OptionalDependencyError",
     "RetrievalIntegrationError",
     "Scope",
-    "SkillIntegrationError",
-    "SkillManagementDisabledError",
     "StorageError",
     "__version__",
 ]

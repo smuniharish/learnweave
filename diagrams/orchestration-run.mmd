@@ -4,9 +4,7 @@ flowchart LR
     s1 --> s2["reassess patterns"]
     s2 --> s3["synthesize knowledge"]
     s3 --> s4["reconcile index"]
-    s3 --> s5["skill opportunities<br/>and auto-promotion"]
     s4 --> done{"Run status"}
-    s5 --> done
     done --> ok["COMPLETED"]
     done --> partial["PARTIAL<br/>failed stage, dependants skipped"]
     done --> failed["FAILED"]

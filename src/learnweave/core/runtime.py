@@ -39,7 +39,6 @@ class Action(StrEnum):
     WRITE = "write"
     LEARN = "learn"
     GOVERN = "govern"
-    PROMOTE = "promote"
     DELETE = "delete"
     MAINTAIN = "maintain"
 

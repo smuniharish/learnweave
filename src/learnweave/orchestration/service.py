@@ -1,7 +1,7 @@
 """Learning Orchestration: bounded, idempotent, auditable learning runs.
 
 A run is a fixed sequence of stages over one scope. Every stage commits its
-own work, so a failure in a later stage, such as an AGSkillManager outage,
+own work, so a failure in a later stage, such as a retrieval index outage,
 never undoes stored experience or knowledge. This is not a workflow engine.
 """
 
@@ -40,7 +40,6 @@ if TYPE_CHECKING:
     from learnweave.intelligence.service import PatternService
     from learnweave.knowledge.ledger import KnowledgeLedger
     from learnweave.learning.service import LearningService
-    from learnweave.skills.service import SkillService
     from learnweave.temporal.service import TemporalService
 
 logger = logging.getLogger("learnweave")
@@ -50,19 +49,17 @@ class RunKind(StrEnum):
     """What a learning run does.
 
     Attributes:
-        INCREMENTAL: Discover over a time window, reassess, synthesize, sync, promote.
+        INCREMENTAL: Discover over a time window, reassess, synthesize, sync the index.
         HISTORICAL: Discover over all experiences, retiring unsupported patterns.
         REASSESSMENT: Reassess all governed knowledge against current evidence and policy.
         TEMPORAL_REVIEW: Reassess knowledge that is due, stale or expired.
-        SKILLS: Identify opportunities, auto-promote if configured, reconcile skills.
-        RECONCILE: Reconcile the retrieval index and skill links with authoritative state.
+        RECONCILE: Reconcile the retrieval index with authoritative state.
     """
 
     INCREMENTAL = "incremental"
     HISTORICAL = "historical"
     REASSESSMENT = "reassessment"
     TEMPORAL_REVIEW = "temporal_review"
-    SKILLS = "skills"
     RECONCILE = "reconcile"
 
 
@@ -194,7 +191,6 @@ class OrchestrationService:
         learning: LearningService,
         temporal: TemporalService,
         consumption: ConsumptionService,
-        skills: SkillService,
     ) -> None:
         self._runtime = runtime
         self._ledger = ledger
@@ -202,7 +198,6 @@ class OrchestrationService:
         self._learning = learning
         self._temporal = temporal
         self._consumption = consumption
-        self._skills = skills
         self._locks: dict[str, asyncio.Lock] = {}
 
     async def run(self, request: RunLearningRequest) -> LearningRun:
@@ -475,50 +470,22 @@ class OrchestrationService:
                 "failed": len(report.failed),
             }
 
-        async def promote() -> dict[str, int]:
-            await authorize(Action.LEARN, "skills.identify")
-            report = await self._skills.auto_promote(scope, actor, request.principal)
-            return {
-                "opportunities": report.opportunities,
-                "proposed": len(report.proposed),
-                "awaiting_approval": len(report.awaiting_approval),
-                "promoted": len(report.promoted),
-                "failed": len(report.failed),
-            }
-
-        async def reconcile_skills() -> dict[str, int]:
-            if not self._runtime.config.skills.enabled:
-                return {}
-            from learnweave.skills.service import ReconcileSkillsRequest
-
-            report = await self._skills.reconcile(
-                ReconcileSkillsRequest(scope=scope, principal=request.principal)
-            )
-            return {
-                "synced": len(report.synced),
-                "failed": len(report.failed),
-                "flagged": len(report.flagged),
-            }
-
         plans: dict[RunKind, list[_Stage]] = {
             RunKind.INCREMENTAL: [
                 ("discover", discover, ()),
                 ("reassess_patterns", reassess_patterns, ("discover",)),
                 ("synthesize", synthesize, ("discover",)),
                 ("index", index, ()),
-                ("skills", promote, ()),
             ],
             RunKind.REASSESSMENT: [
                 ("reassess", reassess_all, ()),
                 ("index", index, ()),
-                ("skills", promote, ()),
             ],
             RunKind.TEMPORAL_REVIEW: [
                 ("temporal_review", temporal_review, ()),
                 ("index", index, ()),
             ],
-            RunKind.SKILLS: [("skills", promote, ()), ("reconcile_skills", reconcile_skills, ())],
-            RunKind.RECONCILE: [("index", index, ()), ("reconcile_skills", reconcile_skills, ())],
+            RunKind.RECONCILE: [("index", index, ())],
         }
         plans[RunKind.HISTORICAL] = plans[RunKind.INCREMENTAL]
         return plans[request.kind]

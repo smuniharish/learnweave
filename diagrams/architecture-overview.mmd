@@ -22,7 +22,6 @@ flowchart LR
         subgraph use["Use"]
             direction TB
             cons["Knowledge consumption<br/>and qualification"]
-            skills["Skill promotion<br/>(optional)"]
         end
         facade --> learning
         facade --> trust
@@ -30,5 +29,4 @@ flowchart LR
     end
     lw --> store[("Authoritative storage<br/>Repository contract")]
     cons -- "retrieval requests" --> rl["RetrievalLoom<br/>retrieval and ranking"]
-    skills -- "proposals, approvals" --> agsm["AGSkillManager<br/>skill lifecycle (optional)"]
     syn -. "drafts only" .-> llm["Model provider<br/>(optional)"]

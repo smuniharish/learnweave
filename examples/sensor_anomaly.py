@@ -16,8 +16,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime, timedelta
 
-from learnweave import Components, LearnWeave, LearnWeaveConfig, Scope
-from learnweave.config import SkillsConfig
+from learnweave import Components, LearnWeave, Scope
 from learnweave.consumption import RetrieveKnowledgeRequest
 from learnweave.core import Provenance, SourceKind
 from learnweave.evidence import EvidenceInput, EvidenceType, RecordEvidenceRequest, Statistic
@@ -92,8 +91,7 @@ def corroboration(artifact_id: str) -> tuple[EvidenceInput, ...]:
 
 
 async def main() -> None:
-    config = LearnWeaveConfig(skills=SkillsConfig(enabled=False))
-    async with LearnWeave(config, components=Components(clock=lambda: NOW)) as lw:
+    async with LearnWeave(components=Components(clock=lambda: NOW)) as lw:
         readings = [reading(i, value) for i, value in enumerate(NORMAL)]
         readings.append(reading(len(NORMAL), 14.8, safety_stop=True))
         await lw.experiences.ingest(

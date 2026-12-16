@@ -4,7 +4,7 @@ flowchart LR
         principal["Principal<br/>on every request"]
         authn --> principal
     end
-    principal --> op["Public operation<br/>read, write, learn, govern,<br/>promote, delete, maintain"]
+    principal --> op["Public operation<br/>read, write, learn, govern,<br/>delete, maintain"]
     op --> check["AccessCheck<br/>principal, scope, action, operation"]
     check --> policy{"Access policy"}
     policy -- "True" --> work["Operation runs<br/>inside the request scope"]

@@ -22,7 +22,7 @@ proof of identity: knowing a tenant identifier grants nothing.
 
 Every public operation calls the policy before doing any work, with the
 principal, the scope, an action class (`read`, `write`, `learn`, `govern`,
-`promote`, `delete`, `maintain`) and the operation name, such as
+`delete`, `maintain`) and the operation name, such as
 `governance.review`. The check **fails closed**: a policy that raises, or
 returns anything other than `True`, denies the operation. A refusal raises
 `AccessDeniedError` with a message that does not reveal whether the target
@@ -30,8 +30,8 @@ exists.
 
 Learning runs keep the caller's authority. Each stage of a run is authorized
 again with the principal that started the run, so a run cannot do what its
-caller could not do directly, such as promoting skills without `promote`
-permission. A denied stage is recorded as failed, stages that depend on it are
+caller could not do directly, such as reconciling the index without
+`maintain` permission. A denied stage is recorded as failed, stages that depend on it are
 skipped, and the run finishes as partial or failed.
 
 ## Choosing a policy
@@ -67,12 +67,12 @@ policy = ScopedAccessPolicy(
     [
         # The ingestion service may write and learn for one tenant.
         AccessGrant(principal="svc-ingest", tenant_id="acme", actions=READ_WRITE),
-        # A reviewer may govern and promote, but only in the "ops" namespace.
+        # A reviewer may govern, but only in the "ops" namespace.
         AccessGrant(
             principal="alice",
             tenant_id="acme",
             namespaces=frozenset({"ops"}),
-            actions=frozenset({Action.READ, Action.GOVERN, Action.PROMOTE}),
+            actions=frozenset({Action.READ, Action.GOVERN}),
             # Established by your identity provider: alice is a person.
             principal_kind=SourceKind.HUMAN,
         ),
@@ -90,7 +90,7 @@ another tenant or namespace are all denied.
 
 ### Human decisions
 
-Approving or rejecting knowledge and skill proposals, and verifying an
+Approving or rejecting knowledge, and verifying an
 observation as a person, are human decisions. Permission alone is not enough:
 `AccessPolicy.identify` must also report the principal as `SourceKind.HUMAN`.
 `ScopedAccessPolicy` reports the `principal_kind` declared on the principal's
@@ -127,7 +127,7 @@ class TenantPolicy(AccessPolicy):
             check.principal, set()
         ):
             return False
-        if check.action in {Action.GOVERN, Action.PROMOTE, Action.DELETE}:
+        if check.action in {Action.GOVERN, Action.DELETE}:
             return check.principal in self._governors
         return True
 
@@ -165,9 +165,6 @@ The event types are:
 | `experience.deleted` | An experience is deleted (details hold only the reason code) |
 | `knowledge.changed` | A knowledge artifact gains a version or changes status |
 | `learning.run_finished` | A learning run completes, fails or is cancelled |
-| `skill.proposed` | A skill promotion proposal is created |
-| `skill.proposal_decided` | A proposal is approved or rejected |
-| `skill.synchronized` | A linked skill is synchronized with its knowledge |
 
 Delivery is best effort for every type except `experience.deleted`: a failing
 sink is logged and never undoes state. Use the audit trail, not events, when

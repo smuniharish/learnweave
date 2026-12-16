@@ -3,8 +3,7 @@
 `LearnWeave` is the entry point. Each of its attributes groups the operations
 of one responsibility. Every operation is async and takes one validated
 request object. `Components` replaces built-in infrastructure: storage, the
-RetrievalLoom engine, the skill gateway or manager, a model provider, the
-clock, an access policy, an event sink or the pattern detectors.
+RetrievalLoom engine, a model provider, the clock, an access policy, an event sink or the pattern detectors.
 
 ## Entry point
 
@@ -122,23 +121,3 @@ See [Temporal](temporal.md).
 | `evaluate` | `EvaluateLearningRequest` | `LearningEvaluation` |
 
 See [Evaluation](evaluation.md).
-
-### `skills`
-
-| Operation | Request | Returns |
-| --- | --- | --- |
-| `status` | `SkillCapabilityStatusRequest` | `SkillCapabilityStatus` |
-| `eligibility` | `SkillEligibilityRequest` | `SkillEligibility` |
-| `identify` | `IdentifyOpportunitiesRequest` | `SkillOpportunity` records |
-| `opportunities` | `ListOpportunitiesRequest` | `SkillOpportunity` records |
-| `propose` | `ProposeSkillRequest` | `SkillPromotionProposal` |
-| `proposals` | `ListProposalsRequest` | `SkillPromotionProposal` records |
-| `decide` | `DecideProposalRequest` | `SkillPromotionProposal` |
-| `promote` | `PromoteSkillRequest` | `PromotionResult` |
-| `links` | `ListSkillLinksRequest` | `SkillLink` records |
-| `reconcile` | `ReconcileSkillsRequest` | `SkillReconcileReport` |
-
-When skill management is disabled, the operations that create or change
-skill state (`identify` unless opportunities are retained while disabled, `propose`, `decide`,
-`promote` and `reconcile`) raise `SkillManagementDisabledError`; the read
-operations keep working. See [Skills](skills.md).

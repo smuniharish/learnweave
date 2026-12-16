@@ -1,10 +1,9 @@
-"""User preference: learned, governed knowledge that is not a skill.
+"""User preference: learned, governed, actor-scoped knowledge.
 
 Repeated feedback from one customer becomes preference knowledge that agents
 can retrieve for that customer. Each statement is recorded as a verified,
 first-person observation: the customer is the authority on their own
-preference. Without that, the pattern stays unverified and is not proposed. Preferences describe what someone wants, not
-how to do something, so skill eligibility reports why it is not a skill.
+preference. Without that, the pattern stays unverified and is not proposed.
 
 Illustrative only: the data is synthetic and the scenario demonstrates
 LearnWeave's behaviour; it is not operational, medical, financial or
@@ -16,8 +15,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime, timedelta
 
-from learnweave import Components, LearnWeave, LearnWeaveConfig, Scope
-from learnweave.config import SkillsConfig
+from learnweave import Components, LearnWeave, Scope
 from learnweave.consumption import RetrieveKnowledgeRequest
 from learnweave.core import Provenance, SourceKind
 from learnweave.experiences import (
@@ -31,7 +29,6 @@ from learnweave.experiences import (
 from learnweave.governance import ReviewDecision, ReviewKnowledgeRequest, ReviewQueueRequest
 from learnweave.knowledge import KnowledgeType
 from learnweave.orchestration import RunLearningRequest
-from learnweave.skills import ListOpportunitiesRequest, SkillEligibilityRequest
 
 SCOPE = Scope(tenant_id="acme", namespace="assistant")
 START = datetime(2026, 4, 1, 9, 0, tzinfo=UTC)
@@ -62,9 +59,7 @@ def feedback(index: int, preference: str) -> ExperienceInput:
 
 
 async def main() -> None:
-    # Skill management is off, but eligibility is still assessed and opportunities retained.
-    config = LearnWeaveConfig(skills=SkillsConfig(enabled=False))
-    async with LearnWeave(config, components=Components(clock=lambda: NOW)) as lw:
+    async with LearnWeave(components=Components(clock=lambda: NOW)) as lw:
         statements = [feedback(i, "short bullet-point answers") for i in range(12)]
         statements.append(feedback(12, "detailed explanations"))
         await lw.experiences.ingest(
@@ -107,15 +102,6 @@ async def main() -> None:
         print(
             f"retrieved for customer-7: {len(other.items)} item(s) ({other.excluded[0].reason.value})"
         )
-
-        eligibility = await lw.skills.eligibility(
-            SkillEligibilityRequest(scope=SCOPE, artifact_id=active.id)
-        )
-        print(f"skill eligible: {eligibility.eligible}")
-        for reason in eligibility.unmet:
-            print(f"  unmet: {reason}")
-        for opportunity in await lw.skills.opportunities(ListOpportunitiesRequest(scope=SCOPE)):
-            print(f"skill opportunity recorded as: {opportunity.state.value}")
 
 
 if __name__ == "__main__":

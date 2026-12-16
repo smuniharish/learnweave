@@ -33,14 +33,12 @@ from learnweave.namespaces import (
     KnowledgeNamespace,
     LearningNamespace,
     PatternNamespace,
-    SkillNamespace,
     TemporalNamespace,
 )
 from learnweave.orchestration.service import OrchestrationService
 from learnweave.repositories.base import Durability, Store
 from learnweave.repositories.memory import InMemoryRepository
 from learnweave.repositories.sqlite import SQLiteRepository
-from learnweave.skills.service import SkillService
 from learnweave.temporal.retention import RetentionService
 from learnweave.temporal.service import TemporalService
 
@@ -51,14 +49,12 @@ if TYPE_CHECKING:
 
     from retrievalloom import RetrievalEngine
     from retrievalloom.contracts.models import NLIABC
-    from skill_manager import SkillManager
 
     from learnweave.core.runtime import AccessPolicy, EventSink
     from learnweave.integrations.assistant import ModelAssistant
     from learnweave.integrations.llm import ModelProvider
     from learnweave.intelligence.detectors import PatternDetector
     from learnweave.repositories.base import Repository
-    from learnweave.skills.gateway import SkillGateway
 
 
 class LifecycleState(StrEnum):
@@ -103,12 +99,6 @@ class Components:
             Production deployments require `Durability.DURABLE`.
         retrieval_engine: A configured RetrievalLoom engine. The caller owns
             its lifecycle. Defaults to an in-memory engine LearnWeave owns.
-        skill_gateway: Skill lifecycle gateway. Defaults to the AGSkillManager
-            adapter, created on first use when skills are enabled. LearnWeave
-            starts it on first use and closes it.
-        skill_manager: A configured AGSkillManager `SkillManager` for the
-            default adapter to use. The caller owns its lifecycle. Ignored when
-            `skill_gateway` is supplied.
         model_provider: Model provider. Defaults to the chat-completions
             provider when ``config.model`` is set. Requires ``config.model``.
             LearnWeave closes it; a provider closes only clients it created.
@@ -126,8 +116,6 @@ class Components:
 
     repository: Repository | None = None
     retrieval_engine: RetrievalEngine | None = None
-    skill_gateway: SkillGateway | None = None
-    skill_manager: SkillManager | None = None
     model_provider: ModelProvider | None = None
     claim_entailment: NLIABC | None = None
     clock: Callable[[], datetime] = utc_now
@@ -190,21 +178,12 @@ class LearnWeave:
         experiences = ExperienceService(runtime, self._assistant, retention)
         patterns = PatternService(runtime, experiences, self._assistant, parts.detectors)
         evaluation = EvaluationService(runtime, ledger, temporal)
-        self._skills = SkillService(
-            runtime,
-            ledger,
-            evaluation,
-            self._assistant,
-            gateway=parts.skill_gateway,
-            manager=parts.skill_manager,
-        )
         consumption = ConsumptionService(runtime, ledger, self._index)
         learning = LearningService(runtime, ledger, assessor, self._assistant)
         orchestration = OrchestrationService(
-            runtime, ledger, patterns, learning, temporal, consumption, self._skills
+            runtime, ledger, patterns, learning, temporal, consumption
         )
         ledger.subscribe(consumption.on_change)
-        ledger.subscribe(self._skills.on_change)
 
         self.experiences = ExperienceNamespace(experiences)
         """Experiences, observations and outcomes."""
@@ -224,19 +203,17 @@ class LearnWeave:
         """Freshness, review schedules and reassessment."""
         self.evaluation = EvaluationNamespace(evaluation)
         """Usage, effectiveness and learning health."""
-        self.skills = SkillNamespace(self._skills)
-        """Skill opportunities, proposals and AGSkillManager synchronization."""
         self._state = LifecycleState.NOT_STARTED
         self._close_requested = False
         self._lifecycle = asyncio.Lock()
         # Startup opens in list order; release runs in reverse. Closing follows
-        # `_resources`: skills, model, retrieval, then storage last.
+        # `_resources`: model, retrieval, then storage last.
         self._startup = [
             _Resource("repository", self._repository.close),
             _Resource("retrieval", self._index.close),
         ]
         self._openers = [self._repository.initialize, self._index.start]
-        self._resources = [_Resource("skills", self._skills.close, is_open=True)]
+        self._resources: list[_Resource] = []
         if self._assistant is not None:
             self._resources.append(_Resource("model", self._assistant.close, is_open=True))
         self._resources += reversed(self._startup)

@@ -5,9 +5,9 @@ the chosen approach fits LearnWeave better. The trade-offs are stated plainly.
 
 ## 1. A modular monolith, not services
 
-**Context.** LearnWeave has ten domains, and their state is tightly
-coupled. Activating knowledge touches evidence, governance, temporal state, the
-retrieval index and skill links.
+**Context.** LearnWeave has nine domains, and their state is tightly
+coupled. Activating knowledge touches evidence, governance, temporal state and the
+retrieval index.
 
 **Alternatives.** Separate services per domain; a plugin framework with
 dynamically discovered domains.
@@ -69,7 +69,7 @@ let one strong signal mask a weak one.
 **Decision.** Evidence strength, claim confidence, validation status, freshness,
 applicability and operational effectiveness are separate values, each with its
 own inputs. Policies combine them explicitly: governance requires strength and
-sources, consumers set minimums, and skill eligibility lists each check.
+sources, and consumers set minimums.
 
 **Trade-offs.** Configuration has more knobs, and consumers must choose
 thresholds. In return every decision is explainable, and a failing dimension is
@@ -111,22 +111,27 @@ exclusion can return fewer than `top_k` items. In exchange, a stale index can
 never make revoked knowledge usable, and RetrievalLoom remains the only
 retrieval engine.
 
-## 7. Skills as a first-class, optional capability
+## 7. Knowledge is the product; skills are left to applications
 
-**Context.** Promotion to skills is central to the product, but AGSkillManager
-brings its own dependency tree and not every deployment needs it.
+**Context.** Turning validated procedures into executable skills needs a
+skill format, a registry, versioning and publication, and each deployment
+wants different ones. Carrying that lifecycle inside LearnWeave added a
+dependency tree, a synchronization protocol and failure modes that had
+nothing to do with deciding what is known.
 
-**Alternatives.** A hard dependency; a separate companion package; generating
-skills inside LearnWeave.
+**Alternatives.** A built-in skill capability with an optional manager; a
+skill registry inside LearnWeave; a separate companion package.
 
-**Decision.** Eligibility, proposals, approval policy and links live in the
-core. AGSkillManager is an optional `skills` extra, loaded only when a gateway
-operation runs. Skill management is enabled by default, auto-promotion is off,
-and a missing extra produces an actionable error instead of silent success.
+**Decision.** LearnWeave ends at governed, retrievable knowledge. Procedural
+artifacts keep their steps, conditions, evidence and history, and
+`knowledge.changed` events report every version and status change, so an
+application can build and withdraw skills from that state with the tools it
+already uses.
 
-**Trade-offs.** Users who want skills must install the extra. Users who do not
-want skills pay nothing, and their learning never depends on AGSkillManager's
-availability.
+**Trade-offs.** Applications that want skills write the translation
+themselves. In exchange, learning has one fewer external dependency, no
+second lifecycle to keep in step, and no state that could claim a skill
+exists when it does not.
 
 ## 8. Native temporal intelligence
 

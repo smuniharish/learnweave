@@ -15,7 +15,7 @@ from learnweave import (
     LearnWeaveConfig,
     Scope,
 )
-from learnweave.config import SkillsConfig, StorageConfig
+from learnweave.config import StorageConfig
 from learnweave.core import (
     AccessCheck,
     AccessGrant,
@@ -35,7 +35,7 @@ from learnweave.experiences import (
     ListExperiencesRequest,
 )
 from learnweave.knowledge import GetKnowledgeRequest
-from learnweave.orchestration import RunKind, RunLearningRequest, StageStatus
+from learnweave.orchestration import RunKind, RunLearningRequest, RunStatus, StageStatus
 from learnweave.repositories import Durability, InMemoryRepository, SQLiteRepository
 from tests.support import OTHER_SCOPE, SCOPE, active_procedure, recovery
 
@@ -231,10 +231,7 @@ async def test_learning_runs_cannot_exceed_their_callers_permissions(
     make: Factory, clock: Clock
 ) -> None:
     policy = Switchable()
-    lw = await make(
-        LearnWeaveConfig(skills=SkillsConfig(auto_promote=True, require_proposal_approval=False)),
-        access_policy=policy,
-    )
+    lw = await make(access_policy=policy)
     active = await active_procedure(lw, clock)
     policy.inner = ScopedAccessPolicy(
         [
@@ -250,14 +247,13 @@ async def test_learning_runs_cannot_exceed_their_callers_permissions(
     assert stages["index"].status is StageStatus.FAILED
     assert stages["index"].detail == "AccessDeniedError"
 
-    promoted = await lw.learning.run(
-        RunLearningRequest(scope=SCOPE, kind=RunKind.SKILLS, principal="ops")
+    full = await lw.learning.run(
+        RunLearningRequest(scope=SCOPE, kind=RunKind.RECONCILE, principal="ops")
     )
-    counts = {stage.name: stage.counts for stage in promoted.stages}
-    assert counts["skills"]["promoted"] == 1
+    assert full.status is RunStatus.COMPLETED
 
     with pytest.raises(AccessDeniedError):
-        await lw.learning.run(RunLearningRequest(scope=SCOPE, kind=RunKind.SKILLS))
+        await lw.learning.run(RunLearningRequest(scope=SCOPE, kind=RunKind.RECONCILE))
     with pytest.raises(AccessDeniedError):
         await lw.knowledge.get(
             GetKnowledgeRequest(scope=SCOPE, artifact_id=active.id, principal="learner")

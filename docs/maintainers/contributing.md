@@ -58,13 +58,11 @@ by any page.
 ## Guidelines
 
 - Every public operation takes one validated request object and is async.
-- Keep the boundaries: RetrievalLoom is the only retrieval engine and
-  AGSkillManager owns the skill lifecycle. Do not add a second index, ranker
-  or skill store. See [Boundaries](../architecture/boundaries.md).
-- Model output never creates evidence, verifies observations, activates
-  knowledge or publishes a skill. Validate every model response locally.
+- Keep the boundary: RetrievalLoom is the only retrieval engine. Do not add a
+  second index or ranker. See [Boundaries](../architecture/boundaries.md).
+- Model output never creates evidence, verifies observations, or activates
+  knowledge. Validate every model response locally.
 - Never weaken scope enforcement, provenance or the audit trail. History is
   superseded, not overwritten.
-- Import AGSkillManager lazily, and only when skill management is enabled.
 - Keep line and branch coverage at 100%.
 - Update the documentation and the changelog with every user-visible change.

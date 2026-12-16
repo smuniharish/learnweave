@@ -28,12 +28,6 @@ external component's own error text.
 
 ::: learnweave.errors.OperationTimeoutError
 
-::: learnweave.errors.OptionalDependencyError
-
 ::: learnweave.errors.RetrievalIntegrationError
-
-::: learnweave.errors.SkillIntegrationError
-
-::: learnweave.errors.SkillManagementDisabledError
 
 ::: learnweave.errors.StorageError

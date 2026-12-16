@@ -1,8 +1,8 @@
-"""Tool reliability: a recurring failure pattern becomes knowledge, not a skill.
+"""Tool reliability: a recurring failure pattern becomes governed knowledge.
 
 Agents call two geocoding tools. Calls to ``geocoder-a`` fail far more often,
 so LearnWeave learns a tool-reliability warning. Agents can retrieve it before
-choosing a tool, but a warning has no reusable procedure, so it is not a skill.
+choosing a tool.
 
 Illustrative only: the data is synthetic and the scenario demonstrates
 LearnWeave's behaviour; it is not operational, medical, financial or
@@ -14,8 +14,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime, timedelta
 
-from learnweave import Components, LearnWeave, LearnWeaveConfig, Scope
-from learnweave.config import SkillsConfig
+from learnweave import Components, LearnWeave, Scope
 from learnweave.consumption import RetrieveKnowledgeRequest
 from learnweave.core import Provenance, SourceKind
 from learnweave.experiences import (
@@ -28,7 +27,6 @@ from learnweave.experiences import (
 from learnweave.governance import ReviewDecision, ReviewKnowledgeRequest, ReviewQueueRequest
 from learnweave.knowledge import KnowledgeType
 from learnweave.orchestration import RunLearningRequest
-from learnweave.skills import SkillEligibilityRequest
 
 SCOPE = Scope(tenant_id="acme", namespace="logistics-agents")
 START = datetime(2026, 5, 4, 8, 0, tzinfo=UTC)
@@ -60,8 +58,7 @@ def calls() -> tuple[ExperienceInput, ...]:
 
 
 async def main() -> None:
-    config = LearnWeaveConfig(skills=SkillsConfig(enabled=False))
-    async with LearnWeave(config, components=Components(clock=lambda: NOW)) as lw:
+    async with LearnWeave(components=Components(clock=lambda: NOW)) as lw:
         await lw.experiences.ingest(IngestExperiencesRequest(scope=SCOPE, experiences=calls()))
         await lw.learning.run(RunLearningRequest(scope=SCOPE))
 
@@ -89,13 +86,7 @@ async def main() -> None:
             )
         )
         print(f"retrieved before calling geocoder-a: {[i.artifact.id for i in found.items]}")
-
-        eligibility = await lw.skills.eligibility(
-            SkillEligibilityRequest(scope=SCOPE, artifact_id=active.id)
-        )
-        print(f"skill eligible: {eligibility.eligible}")
-        for reason in eligibility.unmet:
-            print(f"  unmet: {reason}")
+        print(f"status: {active.status.value}")
 
 
 if __name__ == "__main__":

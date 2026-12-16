@@ -202,10 +202,6 @@ class EvaluationService:
         artifact = await self._ledger.require(request.scope, request.artifact_id)
         return await self._measure(request.scope, artifact.id, version=None)
 
-    async def measure(self, scope: Scope, artifact_id: str) -> Effectiveness:
-        """Return effectiveness across all versions; used by skill eligibility."""
-        return await self._measure(scope, artifact_id, version=None)
-
     async def evaluate(self, request: EvaluateLearningRequest) -> LearningEvaluation:
         """Summarise learning health in a scope."""
         runtime = self._runtime

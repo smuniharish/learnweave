@@ -18,8 +18,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime, timedelta
 
-from learnweave import Components, GovernanceError, LearnWeave, LearnWeaveConfig, Scope
-from learnweave.config import SkillsConfig
+from learnweave import Components, GovernanceError, LearnWeave, Scope
 from learnweave.consumption import RetrieveKnowledgeRequest
 from learnweave.core import Provenance, SourceKind
 from learnweave.evidence import EvidenceInput, EvidenceType, RecordEvidenceRequest, Statistic
@@ -123,8 +122,7 @@ def approval(artifact: KnowledgeArtifact, reason: str) -> ReviewKnowledgeRequest
 
 async def main() -> None:
     clock = Clock(START + timedelta(days=9))
-    config = LearnWeaveConfig(skills=SkillsConfig(enabled=False))
-    async with LearnWeave(config, components=Components(clock=clock)) as lw:
+    async with LearnWeave(components=Components(clock=clock)) as lw:
         await lw.experiences.ingest(
             IngestExperiencesRequest(scope=SCOPE, experiences=disruptions())
         )

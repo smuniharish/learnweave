@@ -23,14 +23,12 @@ from learnweave.integrations.llm import ModelProvider, ModelRequest, ModelRespon
 from learnweave.knowledge import GetKnowledgeRequest, KnowledgeType
 from learnweave.orchestration import RunLearningRequest
 from learnweave.repositories import InMemoryRepository
-from learnweave.skills import SkillGateway, SkillState
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
     from learnweave.knowledge import KnowledgeArtifact
     from learnweave.repositories.base import Operation
-    from learnweave.skills import SkillPromotionProposal
 
 START = datetime(2026, 1, 5, 8, 0, tzinfo=UTC)
 SCOPE = Scope(tenant_id="acme", namespace="ops")
@@ -173,90 +171,6 @@ async def active_procedure(
         await lw.evidence.record(verified_evidence(active.id, clock()))
         active = await current(lw, active.id)
     return active
-
-
-@dataclass
-class FakeGateway(SkillGateway):
-    """In-memory skill manager with failure injection."""
-
-    skills: dict[str, dict[str, Any]] = field(default_factory=dict)
-    failures: dict[str, list[Exception]] = field(default_factory=dict)
-    calls: list[str] = field(default_factory=list)
-    started: bool = False
-    closed: bool = False
-    ignored_removals: int = 0
-    """Removals that report success without removing anything."""
-
-    def fail(self, operation: str, *errors: Exception) -> None:
-        self.failures.setdefault(operation, []).extend(errors)
-
-    def _check(self, operation: str) -> None:
-        self.calls.append(operation)
-        pending = self.failures.get(operation)
-        if pending:
-            raise pending.pop(0)
-
-    def _state(self, skill_id: str) -> SkillState:
-        skill = self.skills[skill_id]
-        return SkillState(
-            skill_id=skill_id,
-            version=skill["version"],
-            lifecycle=skill["lifecycle"],
-            publication=f"memory://{skill_id}",
-            validation="valid",
-        )
-
-    @override
-    async def start(self) -> None:
-        self.started = True
-
-    @override
-    async def close(self) -> None:
-        self.closed = True
-
-    @override
-    async def find(self, proposal_id: str) -> SkillState | None:
-        self._check("find")
-        for skill_id, skill in self.skills.items():
-            if skill["proposal"] == proposal_id:
-                return self._state(skill_id)
-        return None
-
-    @override
-    async def register(self, proposal: SkillPromotionProposal) -> SkillState:
-        self._check("register")
-        skill_id = f"sk_{len(self.skills) + 1}"
-        self.skills[skill_id] = {
-            "proposal": proposal.id,
-            "version": f"{proposal.artifact_version}.0.0",
-            "lifecycle": "PENDING_APPROVAL",
-            "name": proposal.name,
-        }
-        return self._state(skill_id)
-
-    @override
-    async def approve(
-        self, skill_id: str, *, reviewer: str, reason: str, idempotency_key: str
-    ) -> SkillState:
-        self._check("approve")
-        self.skills[skill_id]["lifecycle"] = "ACTIVE"
-        return self._state(skill_id)
-
-    @override
-    async def reject(
-        self, skill_id: str, *, reviewer: str, reason: str, idempotency_key: str
-    ) -> SkillState:
-        self._check("reject")
-        self.skills[skill_id]["lifecycle"] = "REJECTED"
-        return self._state(skill_id)
-
-    @override
-    async def remove(self, skill_id: str) -> None:
-        self._check("remove")
-        if self.ignored_removals:
-            self.ignored_removals -= 1
-            return
-        self.skills.pop(skill_id, None)
 
 
 @dataclass

@@ -14,11 +14,9 @@ only where it adds value, and always has a deterministic fallback.
 | `patterns.explain` | A plain-language explanation | Remove the deterministic caveats |
 | `learning.synthesize(model_wording=True)` | Clearer wording of a synthesized claim | Change its structure, evidence, confidence or status |
 | `governance.review_summary` | A summary for the reviewer | Approve, reject or change the status |
-| `skills.propose(model_wording=True)` | The skill's name, purpose and description | Approve the proposal; model-worded proposals always need a person |
 
 Everything else, including detection, synthesis rules, evidence assessment,
-governance, temporal reassessment, retrieval qualification and promotion
-eligibility, is deterministic.
+governance, temporal reassessment and retrieval qualification, is deterministic.
 
 ## Safety guarantees
 
@@ -27,7 +25,7 @@ eligibility, is deterministic.
   in favour of the deterministic result.
 - **No privilege escalation.** Observations extracted by a model are always
   `inferred` and `unverified`. A model cannot create evidence, set
-  provenance, validate, activate, or approve anything. Reviews and skill decisions are
+  provenance, validate, activate, or approve anything. Reviews are
   accepted only from a principal the access policy identifies as a human, and
   model-derived provenance can never be presented as human-authored.
 - **Untrusted input stays data.** Experience text is redacted, stripped of

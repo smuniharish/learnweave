@@ -48,14 +48,6 @@ class InvalidTransitionError(GovernanceError):
     """A lifecycle transition is not allowed from the current state."""
 
 
-class OptionalDependencyError(LearnWeaveError, ImportError):
-    """An enabled capability needs an optional dependency that is not installed."""
-
-
-class SkillManagementDisabledError(LearnWeaveError):
-    """Skill management is disabled in the configuration."""
-
-
 class StorageError(LearnWeaveError):
     """The authoritative repository failed."""
 
@@ -85,10 +77,6 @@ class RetrievalIntegrationError(IntegrationError):
     """RetrievalLoom failed."""
 
 
-class SkillIntegrationError(IntegrationError):
-    """AGSkillManager failed."""
-
-
 class ModelIntegrationError(IntegrationError):
     """The model provider failed or returned unusable output."""
 
@@ -110,9 +98,6 @@ __all__ = [
     "ModelIntegrationError",
     "NotFoundError",
     "OperationTimeoutError",
-    "OptionalDependencyError",
     "RetrievalIntegrationError",
-    "SkillIntegrationError",
-    "SkillManagementDisabledError",
     "StorageError",
 ]

@@ -18,8 +18,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime, timedelta
 
-from learnweave import Components, LearnWeave, LearnWeaveConfig, Scope
-from learnweave.config import SkillsConfig
+from learnweave import Components, LearnWeave, Scope
 from learnweave.consumption import RetrieveKnowledgeRequest
 from learnweave.core import Provenance, RiskLevel, SourceKind
 from learnweave.evidence import (
@@ -135,8 +134,7 @@ async def retrieve(lw: LearnWeave) -> tuple[int, list[str]]:
 
 
 async def main() -> None:
-    config = LearnWeaveConfig(skills=SkillsConfig(enabled=False))
-    async with LearnWeave(config, components=Components(clock=lambda: NOW)) as lw:
+    async with LearnWeave(components=Components(clock=lambda: NOW)) as lw:
         await lw.experiences.ingest(IngestExperiencesRequest(scope=SCOPE, experiences=incidents()))
         await lw.learning.run(RunLearningRequest(scope=SCOPE))
 

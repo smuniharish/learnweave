@@ -10,7 +10,7 @@ vulnerability, follow the [security policy](https://github.com/smuniharish/learn
 | Threat | Control |
 | --- | --- |
 | One tenant reads or influences another tenant's knowledge | A mandatory scope on every request and record; per-scope queries, learning, evidence resolution and retrieval |
-| A caller performs operations it should not | An `AccessPolicy` consulted by every public operation and every learning-run stage, failing closed, with action classes for reading, writing, governance, promotion and deletion |
+| A caller performs operations it should not | An `AccessPolicy` consulted by every public operation and every learning-run stage, failing closed, with action classes for reading, writing, learning, governance, deletion and maintenance |
 | Unverified or false content becomes trusted knowledge | Governance policies, evidence thresholds with independent-source counting, and human review by default |
 | A model adds or strengthens facts while rewording a claim | Deterministic validation that the rewording preserves every fact of the original, with fallback to the deterministic claim |
 | Deleted experiences keep supporting patterns or knowledge | Patterns recomputed from the complete surviving history or retired with the deletion, held as pending when the history is too large to reassess, and derived knowledge withdrawn for review |
@@ -60,8 +60,7 @@ payloads are stored as provided: do not put secrets in them.
   unverified, and model wording never changes the evidence references that the
   deterministic synthesis attached.
 - A model cannot activate knowledge, change verification or validation status,
-  create evidence, or approve a skill. Model-worded skill proposals always
-  require human approval.
+  or create evidence.
 - Rejected or failed model output falls back to the deterministic path, and the
   fallback is reported.
 
@@ -101,7 +100,6 @@ restoring an older backup. See
   keep the service account dedicated.
 - Use `ScopedAccessPolicy` or your own `AccessPolicy`, never `AllowAllPolicy`,
   wherever more than one caller or tenant exists.
-- Keep the default human review for high-risk knowledge, and keep
-  `require_proposal_approval=True` for skills that act on production systems.
+- Keep the default human review for high-risk knowledge.
 - Provide model credentials through a secret store or environment variables,
   never through committed files.

@@ -14,7 +14,6 @@ that it still deserves that trust.
 | [Governance](governance.md) | Policies and people decide what becomes active, and every decision is audited. |
 | [Temporal intelligence](temporal.md) | Knowledge ages, gets re-checked, and changes by new versions rather than overwrites. |
 | [Consumption and retrieval](consumption.md) | RetrievalLoom ranks, LearnWeave qualifies, and consumers get knowledge with reasons and warnings. |
-| [Skills](skills.md) | Validated, repeatable procedures can be promoted to AGSkillManager skills. |
 | [Learning runs](orchestration.md) | Bounded, idempotent, resumable runs tie the steps together. |
 | [Model assistance](model-assistance.md) | A model may draft and explain, never decide. |
 

@@ -1,7 +1,4 @@
-"""HTTP 503 recovery: from agent experiences to a promoted, then revoked, skill.
-
-Uses the real AGSkillManager (``skills`` extra) with its skill storage in a
-temporary directory.
+"""HTTP 503 recovery: from agent experiences to governed, then revoked, knowledge.
 
 Illustrative only: the data is synthetic and the scenario demonstrates
 LearnWeave's behaviour; it is not operational, medical, financial or
@@ -11,12 +8,9 @@ safety guidance.
 from __future__ import annotations
 
 import asyncio
-import tempfile
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
-from learnweave import Components, LearnWeave, LearnWeaveConfig, Scope
-from learnweave.config import SkillsConfig
+from learnweave import Components, LearnWeave, Scope
 from learnweave.consumption import RetrieveKnowledgeRequest
 from learnweave.core import Provenance, SourceKind
 from learnweave.evidence import EvidenceInput, EvidenceType, RecordEvidenceRequest, Statistic
@@ -37,13 +31,6 @@ from learnweave.governance import (
 )
 from learnweave.knowledge import GetKnowledgeRequest, KnowledgeType
 from learnweave.orchestration import RunLearningRequest
-from learnweave.skills import (
-    DecideProposalRequest,
-    ListSkillLinksRequest,
-    PromoteSkillRequest,
-    ProposeSkillRequest,
-    SkillEligibilityRequest,
-)
 
 SCOPE = Scope(tenant_id="acme", namespace="ops")
 START = datetime(2026, 1, 5, 8, 0, tzinfo=UTC)
@@ -103,79 +90,49 @@ def chaos_test(artifact_id: str) -> RecordEvidenceRequest:
 
 
 async def main() -> None:
-    with tempfile.TemporaryDirectory(prefix="learnweave-example-") as tmp:
-        config = LearnWeaveConfig(skills=SkillsConfig(skills_directory=Path(tmp) / "skills"))
-        async with LearnWeave(config, components=Components(clock=lambda: NOW)) as lw:
-            await lw.experiences.ingest(
-                IngestExperiencesRequest(scope=SCOPE, experiences=experiences())
-            )
-            await lw.learning.run(RunLearningRequest(scope=SCOPE))
-            queue = await lw.governance.review_queue(ReviewQueueRequest(scope=SCOPE))
-            pending = next(a for a in queue if a.knowledge_type is KnowledgeType.PROCEDURAL)
-            print(f"learned: {pending.claim}")
+    async with LearnWeave(components=Components(clock=lambda: NOW)) as lw:
+        await lw.experiences.ingest(
+            IngestExperiencesRequest(scope=SCOPE, experiences=experiences())
+        )
+        await lw.learning.run(RunLearningRequest(scope=SCOPE))
+        queue = await lw.governance.review_queue(ReviewQueueRequest(scope=SCOPE))
+        pending = next(a for a in queue if a.knowledge_type is KnowledgeType.PROCEDURAL)
+        print(f"learned: {pending.claim}")
 
-            active = await lw.governance.review(
-                ReviewKnowledgeRequest(
-                    scope=SCOPE,
-                    artifact_id=pending.id,
-                    expected_version=pending.version,
-                    decision=ReviewDecision.APPROVE,
-                    principal="sre-lead",
-                    reason="matches the runbook",
-                )
+        active = await lw.governance.review(
+            ReviewKnowledgeRequest(
+                scope=SCOPE,
+                artifact_id=pending.id,
+                expected_version=pending.version,
+                decision=ReviewDecision.APPROVE,
+                principal="sre-lead",
+                reason="matches the runbook",
             )
-            await lw.evidence.record(chaos_test(active.id))
-            active = await lw.knowledge.get(GetKnowledgeRequest(scope=SCOPE, artifact_id=active.id))
-            print(f"status={active.status.value} evidence strength={active.evidence.strength:.2f}")
+        )
+        await lw.evidence.record(chaos_test(active.id))
+        active = await lw.knowledge.get(GetKnowledgeRequest(scope=SCOPE, artifact_id=active.id))
+        print(f"status={active.status.value} evidence strength={active.evidence.strength:.2f}")
 
-            found = await lw.knowledge.retrieve(
-                RetrieveKnowledgeRequest(scope=SCOPE, query="recover from 503", context=CONTEXT)
-            )
-            print(f"retrieved {len(found.items)} item(s) for 'recover from 503'")
+        found = await lw.knowledge.retrieve(
+            RetrieveKnowledgeRequest(scope=SCOPE, query="recover from 503", context=CONTEXT)
+        )
+        print(f"retrieved {len(found.items)} item(s) for 'recover from 503'")
 
-            eligibility = await lw.skills.eligibility(
-                SkillEligibilityRequest(scope=SCOPE, artifact_id=active.id)
+        await lw.governance.change(
+            ChangeLifecycleRequest(
+                scope=SCOPE,
+                artifact_id=active.id,
+                action=LifecycleAction.REVOKE,
+                actor="sre-lead",
+                reason="runbook replaced by a circuit breaker",
             )
-            print(f"skill eligible: {eligibility.eligible}")
-
-            proposal = await lw.skills.propose(
-                ProposeSkillRequest(
-                    scope=SCOPE,
-                    artifact_id=active.id,
-                    expected_version=active.version,
-                    name="recover-from-503",
-                )
-            )
-            await lw.skills.decide(
-                DecideProposalRequest(
-                    scope=SCOPE,
-                    proposal_id=proposal.id,
-                    approve=True,
-                    principal="platform-lead",
-                    reason="reusable across services",
-                )
-            )
-            promoted = await lw.skills.promote(
-                PromoteSkillRequest(scope=SCOPE, proposal_id=proposal.id)
-            )
-            link = promoted.link
-            print(f"promoted skill lifecycle={link.lifecycle} sync={link.sync.value}")
-
-            await lw.governance.change(
-                ChangeLifecycleRequest(
-                    scope=SCOPE,
-                    artifact_id=active.id,
-                    action=LifecycleAction.REVOKE,
-                    actor="sre-lead",
-                    reason="runbook replaced by a circuit breaker",
-                )
-            )
-            (link,) = await lw.skills.links(ListSkillLinksRequest(scope=SCOPE))
-            print(f"after revoke: skill lifecycle={link.lifecycle} sync={link.sync.value}")
-            found = await lw.knowledge.retrieve(
-                RetrieveKnowledgeRequest(scope=SCOPE, query="recover from 503", context=CONTEXT)
-            )
-            print(f"retrieved {len(found.items)} item(s) after revoke")
+        )
+        revoked = await lw.knowledge.get(GetKnowledgeRequest(scope=SCOPE, artifact_id=active.id))
+        print(f"after revoke: status={revoked.status.value}")
+        found = await lw.knowledge.retrieve(
+            RetrieveKnowledgeRequest(scope=SCOPE, query="recover from 503", context=CONTEXT)
+        )
+        print(f"retrieved {len(found.items)} item(s) after revoke")
 
 
 if __name__ == "__main__":

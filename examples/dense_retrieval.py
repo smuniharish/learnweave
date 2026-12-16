@@ -37,8 +37,7 @@ from retrievalloom.contracts.models import EmbeddingModelABC
 from retrievalloom.runtime.offloader import WorkloadKind
 from tokenizers import Tokenizer
 
-from learnweave import Components, LearnWeave, LearnWeaveConfig, Scope
-from learnweave.config import SkillsConfig
+from learnweave import Components, LearnWeave, Scope
 from learnweave.consumption import (
     ConsumerPolicy,
     RetrievedKnowledge,
@@ -191,8 +190,7 @@ def attempt(index: int, *, certificate: bool = False) -> ExperienceInput:
 
 async def learn_and_ask(components: Components) -> RetrievedKnowledge:
     """Learn both procedures, approve them and ask the reworded question."""
-    config = LearnWeaveConfig(skills=SkillsConfig(enabled=False))
-    async with LearnWeave(config, components=components) as lw:
+    async with LearnWeave(components=components) as lw:
         experiences = tuple(attempt(i, certificate=c) for c in (False, True) for i in range(12))
         await lw.experiences.ingest(IngestExperiencesRequest(scope=SCOPE, experiences=experiences))
         await lw.learning.run(RunLearningRequest(scope=SCOPE))

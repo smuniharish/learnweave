@@ -114,12 +114,6 @@ class _ReviewOutput(_Output):
     concerns: list[_SHORT] = Field(default_factory=list, max_length=10)
 
 
-class _SkillOutput(_Output):
-    name: Annotated[str, StringConstraints(pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$", max_length=64)]
-    purpose: _SHORT
-    description: _LONG
-
-
 class DraftedClaim(FrozenModel):
     """Claim wording for knowledge.
 
@@ -135,24 +129,6 @@ class DraftedClaim(FrozenModel):
     model: ModelProvenance | None = None
     fallback_reason: str | None = None
     rejected: ModelProvenance | None = None
-
-
-class SkillWording(FrozenModel):
-    """Model-drafted skill proposal wording.
-
-    Attributes:
-        name: Skill name.
-        purpose: One-sentence purpose.
-        description: Description for skill consumers.
-        model: Model step; ``None`` when no wording was drafted.
-        fallback_reason: Why no model wording is available.
-    """
-
-    name: str = ""
-    purpose: str = ""
-    description: str = ""
-    model: ModelProvenance | None = None
-    fallback_reason: str | None = None
 
 
 def deterministic_interpretation(
@@ -466,27 +442,6 @@ class ModelAssistant:
             concerns=(*concerns, *(c for c in output.concerns if c not in concerns))[:20],
             policy_failures=failures,
             model=model,
-        )
-
-    async def draft_skill(self, artifact: KnowledgeArtifact) -> SkillWording:
-        """Draft a skill name, purpose and description for a promotion proposal."""
-        answer = await self._ask(
-            "draft_skill",
-            _SkillOutput,
-            "Name and describe a reusable skill that performs this validated procedure. The "
-            "name is lowercase words joined by hyphens. Describe only what the steps do.",
-            {
-                "claim": artifact.claim,
-                "steps": artifact.representation.get("steps", []),
-                "conditions": [condition.describe() for condition in artifact.conditions],
-            },
-            (artifact.version_id,),
-        )
-        if isinstance(answer, str):
-            return SkillWording(fallback_reason=answer)
-        output, model = answer
-        return SkillWording(
-            name=output.name, purpose=output.purpose, description=output.description, model=model
         )
 
     async def _ask[T: _Output](

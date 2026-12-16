@@ -2,7 +2,6 @@
 
 This walkthrough records twelve attempts by agents to recover from HTTP 503
 errors, learns a recovery procedure from them, approves it, and retrieves it.
-It runs without the `skills` extra.
 
 <!-- fmt: off -->
 ```python title="examples/quickstart.py"
@@ -32,5 +31,4 @@ uv run python examples/quickstart.py
    supplied context, temporal validity and freshness.
 
 Next, read [Concepts](../concepts/index.md) or browse the
-[examples](../examples/index.md), which include skill promotion with
-AGSkillManager.
+[examples](../examples/index.md).

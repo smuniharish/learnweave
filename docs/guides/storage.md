@@ -2,7 +2,7 @@
 
 LearnWeave's repository is the authoritative store for experiences,
 observations, outcomes, evidence, patterns, knowledge versions, reassessments,
-audit events, learning runs, skill proposals and links. The RetrievalLoom index
+audit events and learning runs. The RetrievalLoom index
 is a projection that can be rebuilt from it at any time.
 
 ## SQLite
@@ -175,9 +175,8 @@ from experiences, but record content should still not contain personal data
 that you may later be obliged to erase from the audit trail itself.
 
 Deletion applies to LearnWeave's repository. It cannot reach copies outside
-it: database backups, event sinks, logs of your own application, a model
-provider that already received the text, or skills already registered in
-AGSkillManager. Expire backups according to your retention policy and handle
+it: database backups, event sinks, logs of your own application, or a model
+provider that already received the text. Expire backups according to your retention policy and handle
 those systems separately.
 
 Restoring a backup taken before a deletion brings the deleted experiences
@@ -268,6 +267,4 @@ LearnWeave closes only what it owns:
 | Repository, default or passed in `Components(repository=...)` | LearnWeave |
 | Default in-memory RetrievalLoom engine | LearnWeave |
 | RetrievalLoom engine passed in `Components(retrieval_engine=...)` | You |
-| Skill gateway, default or passed in `Components(skill_gateway=...)` | LearnWeave |
-| AGSkillManager `SkillManager` passed in `Components(skill_manager=...)` | You |
 | Model provider; it closes only HTTP clients it created | LearnWeave |

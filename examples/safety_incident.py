@@ -15,8 +15,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime, timedelta
 
-from learnweave import Components, GovernanceError, LearnWeave, LearnWeaveConfig, Scope
-from learnweave.config import SkillsConfig
+from learnweave import Components, GovernanceError, LearnWeave, Scope
 from learnweave.consumption import RetrieveKnowledgeRequest
 from learnweave.core import Provenance, RiskLevel, SourceKind
 from learnweave.evidence import (
@@ -104,8 +103,7 @@ async def retrievable(lw: LearnWeave) -> int:
 
 
 async def main() -> None:
-    config = LearnWeaveConfig(skills=SkillsConfig(enabled=False))
-    async with LearnWeave(config, components=Components(clock=lambda: NOW)) as lw:
+    async with LearnWeave(components=Components(clock=lambda: NOW)) as lw:
         await lw.experiences.ingest(
             IngestExperiencesRequest(
                 scope=SCOPE, experiences=tuple(jam_cleared(i) for i in range(16))

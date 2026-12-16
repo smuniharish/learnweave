@@ -61,7 +61,7 @@ if interpretation.model_assisted:
 
 Other model-assisted operations are `patterns.explain`,
 `governance.review_summary`, and the `model_wording` flags of
-`learning.synthesize`, `learning.run` and `skills.propose`.
+`learning.synthesize` and `learning.run`.
 
 ## Other providers
 

@@ -16,10 +16,9 @@ release; applications must use only the [API reference](../api/index.md).
 | Retrieval qualification and index synchronization | `learnweave.consumption` |
 | Usage and learning evaluation | `learnweave.evaluation` |
 | Learning runs | `learnweave.orchestration` |
-| Skill promotion | `learnweave.skills` |
 | Shared models, scope, runtime, resilience | `learnweave.core` |
 | Storage contract and repositories | `learnweave.repositories` |
-| RetrievalLoom, AGSkillManager and model adapters | `learnweave.integrations` |
+| RetrievalLoom and model adapters | `learnweave.integrations` |
 
 `learnweave.api` builds the services and the namespaces in
 `learnweave.namespaces`, which are the objects behind the facade attributes.
@@ -36,9 +35,8 @@ Both modules are internal: the facade and its operations are the contract.
 - **Domain events after commit.** Events describe committed changes and are
   advisory. The audit trail is the record of truth.
 - **Adapters at the edges.** RetrievalLoom is reached through
-  `integrations.retrievalloom.RetrievalLoomIndex`, AGSkillManager through
-  `integrations.agskillmanager.AGSkillManagerGateway` (imported lazily, behind
-  the `SkillGateway` contract), and models through `ModelProvider`, with
+  `integrations.retrievalloom.RetrievalLoomIndex`, and models through
+  `ModelProvider`, with
   `integrations.llm.ChatCompletionsProvider` as the built-in implementation.
   Domain models never contain external types.
 

@@ -3,7 +3,7 @@
 
 [project]
 site_name = "LearnWeave"
-site_description = "A framework-agnostic experience-learning system that transforms execution experience, feedback and validated evidence into reusable, context-aware knowledge and capabilities."
+site_description = "A framework-agnostic experience-learning system that transforms execution experience, feedback and validated evidence into reusable, context-aware knowledge."
 site_url = "https://learnweave.readthedocs.io/en/latest/"
 site_author = "S MUNI HARISH"
 repo_name = "smuniharish/learnweave"
@@ -29,7 +29,6 @@ nav = [
     { "Governance" = "concepts/governance.md" },
     { "Temporal intelligence" = "concepts/temporal.md" },
     { "Consumption and retrieval" = "concepts/consumption.md" },
-    { "Skills" = "concepts/skills.md" },
     { "Learning runs" = "concepts/orchestration.md" },
     { "Model assistance" = "concepts/model-assistance.md" },
   ] },
@@ -37,7 +36,6 @@ nav = [
     "guides/index.md",
     { "Durable storage" = "guides/storage.md" },
     { "Connect a model endpoint" = "guides/model-endpoint.md" },
-    { "Disable or extend skills" = "guides/skills.md" },
     { "Access control and events" = "guides/access-and-events.md" },
     { "Troubleshooting" = "guides/troubleshooting.md" },
   ] },
@@ -55,7 +53,6 @@ nav = [
     { "Temporal" = "api/temporal.md" },
     { "Consumption" = "api/consumption.md" },
     { "Evaluation" = "api/evaluation.md" },
-    { "Skills" = "api/skills.md" },
     { "Orchestration" = "api/orchestration.md" },
     { "Core and storage" = "api/core.md" },
     { "Model providers" = "api/integrations.md" },

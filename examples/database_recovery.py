@@ -14,8 +14,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime, timedelta
 
-from learnweave import Components, LearnWeave, LearnWeaveConfig, Scope
-from learnweave.config import SkillsConfig
+from learnweave import Components, LearnWeave, Scope
 from learnweave.consumption import RetrieveKnowledgeRequest
 from learnweave.core import Condition, Provenance, RiskLevel, SourceKind, Volatility
 from learnweave.evidence import EvidenceInput, EvidenceType, Statistic
@@ -55,8 +54,7 @@ def drill(team: str, days_ago: int, runs: int) -> EvidenceInput:
 
 
 async def main() -> None:
-    config = LearnWeaveConfig(skills=SkillsConfig(enabled=False))
-    async with LearnWeave(config, components=Components(clock=lambda: NOW)) as lw:
+    async with LearnWeave(components=Components(clock=lambda: NOW)) as lw:
         proposed = await lw.learning.propose(
             ProposeKnowledgeRequest(
                 scope=SCOPE,

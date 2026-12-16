@@ -10,12 +10,9 @@ from pathlib import Path
 
 import pytest
 
-from tests.conftest import HAS_SKILLS_EXTRA
-
 pytestmark = pytest.mark.examples
 
 EXAMPLES = sorted((Path(__file__).parents[1] / "examples").glob("*.py"))
-NEEDS_SKILLS_EXTRA = {"http_503_recovery"}
 MODELS = Path(__file__).parents[1] / "models"
 BGE_M3 = Path(os.environ.get("LEARNWEAVE_BGE_M3_DIR", MODELS / "bge-m3")) / "onnx" / "model.onnx"
 RERANKER = Path(os.environ.get("LEARNWEAVE_RERANKER_DIR", MODELS / "bge-reranker-v2-m3"))
@@ -37,8 +34,6 @@ TIMEOUTS = {"local_model_pipeline": 600}
 
 @pytest.mark.parametrize("path", EXAMPLES, ids=[path.stem for path in EXAMPLES])
 def test_example_runs(path: Path, tmp_path: Path) -> None:
-    if path.stem in NEEDS_SKILLS_EXTRA and not HAS_SKILLS_EXTRA:
-        pytest.skip("needs the skills extra")
     if path.stem in NEEDS_EXAMPLES_GROUP and not HAS_EXAMPLES_GROUP:
         pytest.skip("needs the examples dependency group (uv sync --group examples)")
     missing = [str(model) for model in NEEDS_LOCAL_MODELS.get(path.stem, ()) if not model.is_file()]

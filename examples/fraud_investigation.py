@@ -19,7 +19,7 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 
 from learnweave import Components, LearnWeave, LearnWeaveConfig, Scope
-from learnweave.config import DetectionConfig, SkillsConfig
+from learnweave.config import DetectionConfig
 from learnweave.consumption import RetrieveKnowledgeRequest
 from learnweave.core import Provenance, RiskLevel, SourceKind
 from learnweave.evidence import EvidenceInput, EvidenceType, RecordEvidenceRequest, Statistic
@@ -131,7 +131,6 @@ def corroboration(artifact_id: str) -> tuple[EvidenceInput, ...]:
 async def main() -> None:
     config = LearnWeaveConfig(
         detection=DetectionConfig(critical_categories=frozenset({"fraud"})),
-        skills=SkillsConfig(enabled=False),
     )
     async with LearnWeave(config, components=Components(clock=lambda: NOW)) as lw:
         await lw.experiences.ingest(

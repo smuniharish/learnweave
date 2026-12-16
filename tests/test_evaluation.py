@@ -105,16 +105,19 @@ async def test_effectiveness_compares_applied_uses_with_a_baseline(
     assert measured.lift_confidence == round(difference_confidence(4, 5, 2, 4), 6)
     assert measured.effect is EffectDirection.INSUFFICIENT_EVIDENCE, "9 uses cannot show a lift"
     assert measured.sufficient
-    assert await auto.evaluation._evaluation.measure(SCOPE, active.id) == measured
 
 
 async def test_effectiveness_without_usage_or_baseline_is_undetermined(
     auto: LearnWeave, clock: Clock
 ) -> None:
     active = await propose(auto, clock())
-    unused = await auto.evaluation._evaluation.measure(SCOPE, active.id)
+    unused = await auto.evaluation.effectiveness(
+        EffectivenessRequest(scope=SCOPE, artifact_id=active.id)
+    )
     await use(auto, active, OK, NA)
-    applied_only = await auto.evaluation._evaluation.measure(SCOPE, active.id)
+    applied_only = await auto.evaluation.effectiveness(
+        EffectivenessRequest(scope=SCOPE, artifact_id=active.id)
+    )
 
     assert unused.applied_success_rate is None
     assert unused.applied_success_interval is None

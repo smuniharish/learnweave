@@ -15,8 +15,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime, timedelta
 
-from learnweave import Components, LearnWeave, LearnWeaveConfig, Scope
-from learnweave.config import SkillsConfig
+from learnweave import Components, LearnWeave, Scope
 from learnweave.consumption import ConsumerPolicy, RetrieveKnowledgeRequest
 from learnweave.core import Provenance, SourceKind
 from learnweave.evidence import EvidenceInput, EvidenceType, RecordEvidenceRequest, Statistic
@@ -107,8 +106,7 @@ async def report(lw: LearnWeave, clock: Clock, artifact_id: str, label: str) -> 
 
 async def main() -> None:
     clock = Clock(START + timedelta(days=2))
-    config = LearnWeaveConfig(skills=SkillsConfig(enabled=False))
-    async with LearnWeave(config, components=Components(clock=clock)) as lw:
+    async with LearnWeave(components=Components(clock=clock)) as lw:
         await lw.experiences.ingest(IngestExperiencesRequest(scope=SCOPE, experiences=step_runs()))
         await lw.learning.run(RunLearningRequest(scope=SCOPE))
         queue = await lw.governance.review_queue(ReviewQueueRequest(scope=SCOPE))

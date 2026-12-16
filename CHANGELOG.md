@@ -33,9 +33,6 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Learning evaluation of operational effectiveness.
 - Learning orchestration with idempotency, bounded retries, timeouts,
   cancellation, concurrency limits and independently recoverable steps.
-- Skill management through AGSkillManager (`skills` extra): promotion
-  eligibility, promotion proposals, idempotent promotion, approval policy and
-  lifecycle synchronization. Enabled by default, with automatic promotion off.
 - A provider-neutral model boundary with a chat-completions adapter, strict
   schema validation, prompt-injection fencing and deterministic fallback.
 - In-memory and SQLite repositories with schema migrations, retention and
@@ -57,8 +54,6 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `retired_patterns`; deleted experiences leave content-free
   `DeletedExperience` tombstones.
 - `RetryPolicy.jitter` (default 0.2) randomizes retry delays.
-- AGSkillManager version check: only the supported major version (3.x) is
-  accepted.
 - Examples for software engineering, finance and risk, healthcare (synthetic
   data), logistics, cybersecurity, education and physical engineering, so that
   every documented domain has an executable, tested scenario.
@@ -145,8 +140,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   justifications tended to repeat the content being erased.
 - `Deployment.PRODUCTION` requires a repository whose `durability` is
   `Durability.DURABLE`; custom repositories must declare it.
-- Learning-run stages are authorized with the principal that started the run,
-  including automatic skill promotion.
+- Learning-run stages are authorized with the principal that started the run.
 - SQLite storage refuses to open where commits cannot be made durable, creates new
   database directories and files readable only by their owner on POSIX
   systems, and reports driver failures as `StorageError`. Both repositories
@@ -161,7 +155,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Breaking:** `KnowledgeNamespace` and `LearningNamespace` are no longer
   exported from `learnweave`; use the `LearnWeave.knowledge` and
   `LearnWeave.learning` attributes. The classes behind facade attributes and
-  the RetrievalLoom, AGSkillManager and chat-completions adapters are internal.
+  the RetrievalLoom and chat-completions adapters are internal.
 - **Breaking:** claim confidence compares each statistic only with its own
   baseline, combining several with a stratified test, and leaves statistics
   without a baseline out of a comparison. Stored pattern content now includes
@@ -194,15 +188,20 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   model-assisted evaluations is no longer enough.
 - Lift and other one-sided comparisons use one-sided confidence bounds, and
   effectiveness reports the direction of an effect.
-- Skills are removed or rejected when their source knowledge changes content,
-  status or eligibility, open proposals are withdrawn, and every promotion
-  retry re-validates its source. Knowledge that does not fit a complete skill
-  is ineligible; skill text is never truncated.
 - An orchestration idempotency key is bound to its request; reusing it for a
   different request raises `ConflictError`. Keyed runs hold a lease, so
   concurrent processes do not run the same key twice.
 - Examples state outcome provenance explicitly, or attach verified
   observations, as the stricter verification rules require.
+
+### Removed
+
+- **Breaking:** the skills capability and its AGSkillManager integration:
+  the `skills` extra, `LearnWeave.skills`, the `learnweave.skills` package,
+  `SkillsConfig`, `Action.PROMOTE`, `RunKind.SKILLS`, the promotion stages of
+  learning runs, `SkillManagementDisabledError`, `SkillIntegrationError` and
+  `OptionalDependencyError`. LearnWeave ends at governed, retrievable
+  knowledge; turning knowledge into skills is left to the application.
 
 ### Fixed
 
@@ -228,8 +227,6 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Evidence deduplication could keep a weaker or less severe duplicate, and
   confidence counted duplicates the assessment had removed.
 - Two concurrent corrections of one experience could create two branches.
-- A withdrawal racing a skill registration could orphan the skill in
-  AGSkillManager.
 - Learning runs read every experience, observation and outcome of a scope into
   memory before applying `max_records_per_run`.
 - Deleting experiences now recomputes derived patterns from the surviving
@@ -239,8 +236,6 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Model rewording could add numbers or causal claims that the set-based check
   missed; the rejected wording now falls back to the deterministic claim with
   the reason recorded.
-- A retried AGSkillManager registration whose reply was lost could register a
-  skill twice.
 - Threshold messages no longer round different values to the same text, as
   in "evidence strength 0.50 is below 0.50".
 - `close()` marked the instance closed before every resource was released, so
@@ -257,8 +252,6 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   recorded reason is redacted.
 - Two processes opening a new SQLite database at once could apply a migration
   twice, and a failed SQLite close could not be retried.
-- The AGSkillManager gateway could start after `close()`, leaked its temporary
-  directory when start failed, and could not retry a failed close.
 - An owned RetrievalLoom engine could not be restarted after a failed start.
 - Pattern reassessment after a deletion read only the newest
   `max_records_per_run` experiences, so older surviving evidence was ignored

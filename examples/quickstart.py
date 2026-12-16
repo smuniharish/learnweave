@@ -1,7 +1,5 @@
 """Quickstart: experiences become governed, retrievable knowledge.
 
-Skill management is disabled, so this runs without the ``skills`` extra.
-
 Illustrative only: the data is synthetic and the scenario demonstrates
 LearnWeave's behaviour; it is not operational, medical, financial or
 safety guidance.
@@ -12,8 +10,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime, timedelta
 
-from learnweave import Components, LearnWeave, LearnWeaveConfig, Scope
-from learnweave.config import SkillsConfig
+from learnweave import Components, LearnWeave, Scope
 from learnweave.consumption import RetrieveKnowledgeRequest
 from learnweave.core import Provenance, SourceKind
 from learnweave.experiences import (
@@ -53,8 +50,7 @@ def attempt(index: int) -> ExperienceInput:
 
 
 async def main() -> None:
-    config = LearnWeaveConfig(skills=SkillsConfig(enabled=False))
-    async with LearnWeave(config, components=Components(clock=lambda: NOW)) as lw:
+    async with LearnWeave(components=Components(clock=lambda: NOW)) as lw:
         ingested = await lw.experiences.ingest(
             IngestExperiencesRequest(scope=SCOPE, experiences=tuple(attempt(i) for i in range(12)))
         )

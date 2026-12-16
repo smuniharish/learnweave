@@ -10,8 +10,7 @@ script.
 1. Choose the next version according to Semantic Versioning. Update
    `pyproject.toml` and turn the `Unreleased` section of `CHANGELOG.md` into a
    dated entry.
-2. Review the supported Python versions, the RetrievalLoom and AGSkillManager
-   ranges, the examples and the documentation for accuracy.
+2. Review the supported Python versions, the RetrievalLoom range, the examples and the documentation for accuracy.
 3. Run the documented checks and confirm the intended branch has a successful
    CI run. See [Testing](testing.md).
 4. Review the final source diff. Do not include databases, caches, credentials
@@ -26,8 +25,7 @@ uvx twine check --strict dist/*
 
 Inspect the wheel and source archive to confirm they contain the expected
 package files, `py.typed`, README, license and metadata. Install the wheel in
-a clean environment, with and without the `skills` extra, and run
-`examples/quickstart.py`. Do not publish if anything differs from the reviewed
+a clean environment and run `examples/quickstart.py`. Do not publish if anything differs from the reviewed
 source.
 
 ## Publish manually

@@ -44,9 +44,8 @@ from learnweave.orchestration import (
     RunStatus,
 )
 from learnweave.repositories import InMemoryRepository, SQLiteRepository
-from learnweave.skills import SkillCapabilityStatusRequest
 from tests.conftest import MODEL
-from tests.support import SCOPE, FakeGateway, ScriptedProvider, learn, provenance
+from tests.support import SCOPE, ScriptedProvider, learn, provenance
 from tests.test_assistant import ScriptedNLI
 from tests.test_consumption import CLAIM, QUERY, propose_active
 
@@ -230,7 +229,7 @@ async def test_access_policy_sees_the_operation_and_action(make: Factory) -> Non
     lw = await make(access_policy=policy)
 
     await lw.knowledge.reconcile_index(ReconcileIndexRequest(scope=SCOPE, principal="ops"))
-    await lw.learning.run(RunLearningRequest(scope=SCOPE, kind=RunKind.SKILLS, principal="ops"))
+    await lw.learning.run(RunLearningRequest(scope=SCOPE, kind=RunKind.RECONCILE, principal="ops"))
 
     operations = {check.operation: check.action for check in policy.checks}
     assert operations["knowledge.reconcile"] is Action.MAINTAIN
@@ -317,9 +316,8 @@ async def test_failed_engine_start_releases_the_engine_and_storage_and_can_be_re
     [
         ("repository",),
         ("retrieval",),
-        ("skills",),
         ("model",),
-        ("skills", "model", "retrieval", "repository"),
+        ("model", "retrieval", "repository"),
     ],
 )
 async def test_failed_closes_are_retried_until_every_owned_resource_closes(
@@ -339,24 +337,18 @@ async def test_failed_closes_are_retried_until_every_owned_resource_closes(
         return attempt
 
     repository = FlakyRepository()
-    gateway = FakeGateway()
     monkeypatch.setattr(repository, "close", flaky("repository", repository.close))
-    monkeypatch.setattr(gateway, "close", flaky("skills", gateway.close))
     monkeypatch.setattr(provider, "close", flaky("model", provider.close))
     monkeypatch.setattr(RetrievalLoomIndex, "close", flaky_index(calls, pending))
     lw = LearnWeave(
         LearnWeaveConfig(model=MODEL),
-        components=Components(
-            repository=repository, skill_gateway=gateway, model_provider=provider
-        ),
+        components=Components(repository=repository, model_provider=provider),
     )
     await lw.start()
-    await lw._skills._gateway()
-    assert gateway.started
 
     with pytest.raises(RuntimeError, match=f"{failing[0]} close failed") as raised:
         await lw.close()
-    assert calls == ["skills", "model", "retrieval", "repository"]
+    assert calls == ["model", "retrieval", "repository"]
     assert lw.state is LifecycleState.CLEANUP_PENDING
     assert len(raised.value.__notes__) == len(failing)
     with pytest.raises(ClosedError):
@@ -365,17 +357,10 @@ async def test_failed_closes_are_retried_until_every_owned_resource_closes(
         await lw.start()
 
     await lw.close()
-    assert calls[4:] == [
-        name for name in ("skills", "model", "retrieval", "repository") if name in failing
-    ]
-    assert (lw.state, gateway.closed, provider.closed, repository._closed) == (
-        LifecycleState.CLOSED,
-        True,
-        True,
-        True,
-    )
+    assert calls[3:] == [name for name in ("model", "retrieval", "repository") if name in failing]
+    assert (lw.state, provider.closed, repository._closed) == (LifecycleState.CLOSED, True, True)
     await lw.close()
-    assert len(calls) == 4 + len(failing)
+    assert len(calls) == 3 + len(failing)
 
 
 def flaky_index(
@@ -492,7 +477,7 @@ async def test_concurrent_start_and_close_leave_one_consistent_outcome() -> None
 
 
 async def test_closed_instances_reject_operations_that_do_not_touch_storage() -> None:
-    lw = LearnWeave(components=Components(skill_gateway=FakeGateway()))
+    lw = LearnWeave()
     await lw.start()
     request = InterpretExperienceRequest(
         scope=SCOPE, text="retry worked", provenance=provenance(), occurred_at=datetime.now(UTC)
@@ -502,8 +487,6 @@ async def test_closed_instances_reject_operations_that_do_not_touch_storage() ->
 
     with pytest.raises(ClosedError):
         await lw.experiences.interpret(request)
-    with pytest.raises(ClosedError):
-        await lw.skills.status(SkillCapabilityStatusRequest())
 
 
 async def test_owned_storage_and_http_clients_are_released(tmp_path: Path) -> None:
@@ -523,9 +506,7 @@ async def test_caller_provided_engine_stays_open(clock: Clock) -> None:
     engine = RetrievalEngine(EngineSetup())
     await engine.initialize()
     try:
-        async with LearnWeave(
-            components=Components(retrieval_engine=engine, clock=clock, skill_gateway=FakeGateway())
-        ) as lw:
+        async with LearnWeave(components=Components(retrieval_engine=engine, clock=clock)) as lw:
             await propose_active(lw, clock)
         scope = IndexScope(
             tenant_id=SCOPE.tenant_id,

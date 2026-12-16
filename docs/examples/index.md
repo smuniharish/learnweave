@@ -12,12 +12,8 @@ domains differ only in their data and configuration.
 
 ```console
 uv run python examples/quickstart.py
-uv run --extra skills python examples/http_503_recovery.py
+uv run python examples/http_503_recovery.py
 ```
-
-Only `http_503_recovery.py` needs the `skills` extra. The other scripts disable
-skill management, or only check skill eligibility, which needs no
-AGSkillManager.
 
 `dense_retrieval.py` also needs a local copy of the
 [BAAI/bge-m3](https://huggingface.co/BAAI/bge-m3) ONNX export in `models/bge-m3`,
@@ -45,11 +41,11 @@ missing.
 | Script | Domain | What it shows |
 | --- | --- | --- |
 | `quickstart.py` | Operations | Experiences become governed, retrievable knowledge. |
-| `http_503_recovery.py` | AI agents | A recovery procedure learned from agent runs is proposed, approved and promoted to a skill through AGSkillManager. Revoking the knowledge then removes the skill. |
+| `http_503_recovery.py` | AI agents | A recovery procedure learned from agent runs is approved, strengthened by a chaos test and retrieved. Revoking it removes it from retrieval. |
 | `database_recovery.py` | Data platform | A runbook validated by drills depends on PostgreSQL 15. A change-based reassessment for PostgreSQL 16 sends it back to review, and every version is kept. |
 | `deployment_procedure.py` | Delivery | Durable SQLite storage, idempotent learning runs, and knowledge re-indexed from the authoritative store after a restart. |
-| `user_preference.py` | Customer experience | Repeated feedback becomes preference knowledge scoped to one customer. Skill eligibility explains why it is not a skill. |
-| `tool_reliability.py` | AI agents | A recurring tool failure becomes a reliability warning that agents can retrieve. It is knowledge, not a skill. |
+| `user_preference.py` | Customer experience | Repeated feedback becomes preference knowledge scoped to one customer, and is excluded for everyone else. |
+| `tool_reliability.py` | AI agents | A recurring tool failure becomes a reliability warning that agents can retrieve before choosing a tool. |
 | `sensor_anomaly.py` | Manufacturing | One critical reading is meaningful from a single occurrence, but still needs corroboration and human review. |
 | `supplier_performance.py` | Supply chain | A performance pattern is later contradicted by an audit. The contradiction is kept, lowers evidence strength, and is shown to consumers. |
 | `customer_support.py` | Support | Model-assisted interpretation of free text, validated against a schema and never ingested or activated on its own. With `LEARNWEAVE_LLM_*` set, every model step, including tickets that tell the model to verify and approve, uses that live endpoint; without it, a scripted model keeps the run offline. |

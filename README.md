@@ -12,13 +12,12 @@
 
 **A framework-agnostic experience-learning system that transforms execution
 experience, feedback and validated evidence into reusable, context-aware
-knowledge and capabilities.**
+knowledge.**
 
 LearnWeave records what agents, people, applications and machines experienced,
 finds what recurs, proposes claims, weighs independent evidence, puts reviewers
 in charge of what becomes authoritative, and keeps re-checking that knowledge
-as tools, suppliers and conditions change. Validated, repeatable procedures can
-be promoted to skills.
+as tools, suppliers and conditions change.
 
 Its founding rule: **knowledge is an evidence-backed claim with context,
 applicability, temporal validity, provenance and a history of reassessment.** A
@@ -47,31 +46,23 @@ hit is never knowledge on its own.
 - **Retrieval you can trust.** [RetrievalLoom](https://github.com/smuniharish/retrievalloom)
   ranks; LearnWeave decides. Every result is re-checked against the
   authoritative record, so a stale index never resurrects revoked knowledge.
-- **From knowledge to skills.** Promotion eligibility, proposals, approval and
-  lifecycle synchronization, with the skill lifecycle itself handled by
-  [AGSkillManager](https://github.com/smuniharish/agskillmanager).
 - **No infrastructure required.** One async Python package with in-memory or
   SQLite storage. No broker, vector database or graph database to run.
 
 ## Install
 
 ```bash
-uv pip install .              # core
-uv pip install ".[skills]"    # with AGSkillManager skill promotion
+uv pip install .
 ```
 
-LearnWeave supports Python 3.12, 3.13 and 3.14. Skill management is enabled by
-default; without the `skills` extra, skill operations raise a clear
-`OptionalDependencyError` and everything else works. Disable it explicitly with
-`SkillsConfig(enabled=False)`.
+LearnWeave supports Python 3.12, 3.13 and 3.14.
 
 ## Quick start
 
 ```python
 import asyncio
 
-from learnweave import LearnWeave, LearnWeaveConfig, Scope
-from learnweave.config import SkillsConfig
+from learnweave import LearnWeave, Scope
 from learnweave.consumption import RetrieveKnowledgeRequest
 from learnweave.governance import ReviewDecision, ReviewKnowledgeRequest, ReviewQueueRequest
 from learnweave.orchestration import RunLearningRequest
@@ -80,8 +71,7 @@ SCOPE = Scope(tenant_id="acme", namespace="ops")
 
 
 async def main() -> None:
-    config = LearnWeaveConfig(skills=SkillsConfig(enabled=False))
-    async with LearnWeave(config) as lw:
+    async with LearnWeave() as lw:
         # 1. Ingest experiences (see examples/quickstart.py for full inputs).
         # 2. Learn: detect patterns and propose knowledge.
         await lw.learning.run(RunLearningRequest(scope=SCOPE))
@@ -121,8 +111,7 @@ engineering on the same core.
 
 LearnWeave is not an agent runtime, a model-training platform, a retrieval
 engine, a vector database, a workflow engine or a skill-file generator. It uses
-RetrievalLoom for all retrieval and AGSkillManager for the skill lifecycle, and
-stays the authority on what is known, how well, where and until when.
+RetrievalLoom for all retrieval and stays the authority on what is known, how well, where and until when.
 
 ## Documentation
 

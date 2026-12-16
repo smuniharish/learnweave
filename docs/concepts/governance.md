@@ -38,7 +38,7 @@ access policy must authorize `govern` for the scope **and** identify the
 principal as a human through `AccessPolicy.identify`. Agents, automations and
 models are refused, as is a principal the policy cannot identify. The
 authenticated principal is what the audit trail and the `changed_by` of the new
-version record. `skills.decide` applies the same rule to skill proposals.
+version record.
 
 ```mermaid
 flowchart LR
@@ -81,12 +81,11 @@ lifecycle with `InvalidTransitionError`.
 
 With `suspend_on_critical_contradiction` (the default), usable knowledge is
 suspended as soon as contradicting evidence of high or critical severity is
-recorded. Suspension removes it from retrieval and, when it was promoted, starts
-skill synchronization.
+recorded. Suspension removes it from retrieval.
 
 ## Audit
 
-Every transition, review, reassessment, promotion and synchronization writes an
+Every transition, review, reassessment and learning run writes an
 `AuditEvent` with actor, action, subject and safe details.
 `governance.audit_trail` returns them in order. Together with the immutable
 knowledge versions, the audit trail answers "who decided what, when, and on

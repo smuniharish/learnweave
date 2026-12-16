@@ -616,7 +616,7 @@ async def test_supersession_refuses_inconsistent_relationships(
 ) -> None:
     old, replacement = await two_active(lw, clock)
     third = await approve(lw, await propose(lw, clock(), claim="Rotate keys ten days early"))
-    ledger = lw._skills._ledger
+    ledger = lw.knowledge._consumption._ledger
     await lw.governance.supersede(supersede(old, replacement))
     replacement = await current(lw, replacement.id)
 
@@ -644,7 +644,7 @@ async def test_supersession_refuses_inconsistent_relationships(
 async def test_cycle_checks_stop_at_loops_and_missing_links(lw: LearnWeave, clock: Clock) -> None:
     old, replacement = await two_active(lw, clock)
     third = await approve(lw, await propose(lw, clock(), claim="Rotate keys ten days early"))
-    ledger = lw._skills._ledger
+    ledger = lw.knowledge._consumption._ledger
     await ledger.write(old.evolve(supersedes=third.id), old, action="test.linked", actor="test")
     await ledger.write(third.evolve(supersedes=old.id), third, action="test.linked", actor="test")
     looped = await current(lw, old.id)

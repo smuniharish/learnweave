@@ -21,9 +21,9 @@ flowchart LR
         pb["process_bottleneck<br/>(review due, stale)"]
         dd["delivery_disruption<br/>(aged evidence)"]
     end
-    subgraph run["Consumption, operations and skills"]
+    subgraph run["Consumption and operations"]
         dp["deployment_procedure<br/>(SQLite, idempotent runs)"]
-        h5["http_503_recovery<br/>(AGSkillManager)"]
+        h5["http_503_recovery<br/>(approve, revoke)"]
         dn["dense_retrieval<br/>(RetrievalLoom + bge-m3)"]
         lm["local_model_pipeline<br/>(+ reranker and NLI)"]
     end

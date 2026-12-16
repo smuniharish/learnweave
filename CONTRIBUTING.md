@@ -6,7 +6,7 @@ Thank you for helping improve LearnWeave.
 
 Open an issue to discuss a substantial change before writing code, especially
 anything that touches a public request model, the storage schema, or the
-boundaries with RetrievalLoom and AGSkillManager. Small fixes and documentation
+boundary with RetrievalLoom. Small fixes and documentation
 improvements can go straight to a pull request.
 
 ## Development setup
@@ -38,10 +38,9 @@ uv sync --all-extras --group dev --group docs
 ## Design rules
 
 - One validated request object per public operation.
-- RetrievalLoom is the only retrieval engine; AGSkillManager owns the skill
-  lifecycle. Do not reimplement either.
-- Model output is untrusted. It never creates evidence, verifies observations,
-  activates knowledge or publishes a skill.
+- RetrievalLoom is the only retrieval engine. Do not reimplement it.
+- Model output is untrusted. It never creates evidence, verifies observations
+  or activates knowledge.
 - Scope, provenance and the audit trail are mandatory. History is superseded,
   never overwritten.
 

@@ -2,8 +2,8 @@
 
 LearnWeave is one installable library that turns experience into governed,
 evidence-backed knowledge. It owns the learning responsibilities end to end
-and delegates two problems to systems built for them: RetrievalLoom finds
-relevant knowledge, and AGSkillManager manages skills.
+and delegates retrieval to a system built for it: RetrievalLoom finds
+relevant knowledge.
 
 ![Architecture overview](../assets/diagrams/architecture-overview.png){ .diagram }
 
@@ -20,7 +20,6 @@ relevant knowledge, and AGSkillManager manages skills.
 | Temporal reassessment | Tracks freshness and validity, and reassesses knowledge when evidence, usage or time demand it |
 | Knowledge consumption | Qualifies retrieval results against authoritative state before anything is returned |
 | Evaluation | Measures whether applied knowledge works and whether learning improves outcomes |
-| Skill promotion (optional) | Decides whether knowledge should become a skill and hands it to AGSkillManager |
 
 Learning runs combine these capabilities into bounded, idempotent and
 resumable stages that the host application can schedule.
@@ -30,16 +29,15 @@ resumable stages that the host application can schedule.
 | Collaborator | Role | Relationship |
 | --- | --- | --- |
 | [RetrievalLoom](https://retrievalloom.readthedocs.io/en/latest/) | Retrieval and ranking | Mandatory; the only retrieval engine LearnWeave uses |
-| [AGSkillManager](https://github.com/smuniharish/agskillmanager) | Skill generation, validation, versioning, publication and discovery | Optional and disableable; LearnWeave calls it, never the reverse |
 | Model providers | Drafting and explanation | Optional; output is untrusted and validated locally |
 | Storage | Authoritative persistence | SQLite or in-memory built in; other databases through the `Repository` contract |
 | Your application | Authentication, scheduling and use of knowledge | Supplies principals, an access policy and an event sink |
 
 ## Design principles
 
-- **Authoritative state stays in LearnWeave.** The retrieval index and skill
-  registry are projections that can be rebuilt or reconciled; they never
-  decide what is trusted.
+- **Authoritative state stays in LearnWeave.** The retrieval index is a
+  projection that can be rebuilt or reconciled; it never decides what is
+  trusted.
 - **Every change is atomic and audited.** A change and its audit record are
   committed together, and history is versioned rather than overwritten.
 - **Deterministic decisions.** Detection, evidence weighting, governance and
@@ -50,8 +48,8 @@ resumable stages that the host application can schedule.
 
 ## Read further
 
-- [Boundaries](boundaries.md): what LearnWeave owns, and what RetrievalLoom and
-  AGSkillManager own.
+- [Boundaries](boundaries.md): what LearnWeave owns, and what RetrievalLoom
+  owns.
 - [Design decisions](decisions.md): the choices that shape the system, and the
   alternatives we rejected.
 - [Security](../security.md): the threat model and controls.

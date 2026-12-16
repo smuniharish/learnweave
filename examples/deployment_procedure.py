@@ -17,7 +17,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from learnweave import Components, LearnWeave, LearnWeaveConfig, Scope
-from learnweave.config import SkillsConfig, StorageConfig
+from learnweave.config import StorageConfig
 from learnweave.consumption import RetrieveKnowledgeRequest
 from learnweave.core import Provenance, SourceKind
 from learnweave.experiences import (
@@ -64,7 +64,6 @@ async def main() -> None:
     with tempfile.TemporaryDirectory(prefix="learnweave-example-") as tmp:
         config = LearnWeaveConfig(
             storage=StorageConfig(path=Path(tmp) / "learnweave.db"),
-            skills=SkillsConfig(enabled=False),
         )
         components = Components(clock=lambda: NOW)
 

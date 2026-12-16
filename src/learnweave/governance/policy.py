@@ -139,7 +139,7 @@ def governance_changes(before: KnowledgeArtifact, after: KnowledgeArtifact) -> t
     """Return the governance-significant fields that differ between two versions.
 
     These are every field that can change the applicable policy, the
-    evidence or review it requires, skill eligibility, operational safety
+    evidence or review it requires, operational safety
     or temporal usability: the claim and its representation, conditions,
     dependencies, type, risk, volatility, policy and temporal validity.
     Evidence and confidence are re-checked against policy separately.

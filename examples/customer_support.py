@@ -26,7 +26,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, override
 
 from learnweave import Components, LearnWeave, LearnWeaveConfig, Scope
-from learnweave.config import ModelConfig, SkillsConfig
+from learnweave.config import ModelConfig
 from learnweave.core import Provenance, SourceKind
 from learnweave.errors import ModelIntegrationError
 from learnweave.evidence import EvidenceInput, EvidenceType, Statistic
@@ -136,7 +136,7 @@ async def live(model: ModelConfig) -> None:
     """Every model step uses the real endpoint; its output is never trusted on its own."""
     print(f"== with the live model {model.model} ==")
     async with LearnWeave(
-        LearnWeaveConfig(model=model, skills=SkillsConfig(enabled=False)),
+        LearnWeaveConfig(model=model),
         components=Components(clock=lambda: NOW),
     ) as lw:
         print("ticket:")
@@ -171,7 +171,6 @@ async def scripted() -> None:
     )
     config = LearnWeaveConfig(
         model=ModelConfig(base_url="https://models.invalid/v1", model="scripted-support-model"),
-        skills=SkillsConfig(enabled=False),
     )
     async with LearnWeave(
         config, components=Components(clock=lambda: NOW, model_provider=model)
@@ -207,10 +206,7 @@ async def scripted() -> None:
 
 async def offline() -> None:
     print("== without a model ==")
-    async with LearnWeave(
-        LearnWeaveConfig(skills=SkillsConfig(enabled=False)),
-        components=Components(clock=lambda: NOW),
-    ) as lw:
+    async with LearnWeave(components=Components(clock=lambda: NOW)) as lw:
         result = await lw.experiences.interpret(request())
         print(f"model assisted: {result.model_assisted} ({result.fallback_reason})")
         print(f"draft: type={result.draft.type.value} steps={result.draft.steps}")

@@ -22,12 +22,9 @@ need.
 
 ::: learnweave.config.RetryPolicy
 
-::: learnweave.config.SkillsConfig
-
 ::: learnweave.config.StorageConfig
 
 ::: learnweave.config.TemporalConfig
 
 ::: learnweave.config.TemporalProfile
 
-::: learnweave.config.WithdrawalAction
