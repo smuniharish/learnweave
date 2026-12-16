@@ -130,6 +130,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Dependencies updated against PyPI: `retrievalloom>=1.1.0`, `uv_build>=0.13.16`
+  and the latest `hypothesis`, `ruff`, `pyrefly`, `zensical` and `transformers`.
+  The container build uses `uv` 0.13.16.
 - The last `GovernanceConfig` policy must select every artifact (no
   `knowledge_types`, no `namespaces`, `min_risk` `low`), so an artifact is never
   governed by a policy written for other knowledge.
