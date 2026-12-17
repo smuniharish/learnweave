@@ -10,7 +10,7 @@ hide:
 
 <p class="lw-tagline">A framework-agnostic experience-learning system that
 transforms execution experience, feedback and validated evidence into reusable,
-context-aware knowledge and capabilities.</p>
+context-aware knowledge.</p>
 
 [Get started](getting-started/index.md){ .md-button .md-button--primary }
 [Concepts](concepts/index.md){ .md-button }

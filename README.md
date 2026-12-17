@@ -14,10 +14,15 @@
 experience, feedback and validated evidence into reusable, context-aware
 knowledge.**
 
-LearnWeave records what agents, people, applications and machines experienced,
-finds what recurs, proposes claims, weighs independent evidence, puts reviewers
-in charge of what becomes authoritative, and keeps re-checking that knowledge
-as tools, suppliers and conditions change.
+Agents, people, workflows and machines repeat the same work every day. Most of
+what they learn is lost, or it is written down as notes nobody trusts: a fix
+that worked once, a guess that hardened into a rule, a runbook that went out of
+date.
+
+LearnWeave is a Python library for keeping that knowledge. It records what
+happened, finds what recurs and proposes claims. It then weighs independent
+evidence, lets reviewers decide what becomes authoritative, and keeps
+re-checking that knowledge as tools, suppliers and conditions change.
 
 Its founding rule: **knowledge is an evidence-backed claim with context,
 applicability, temporal validity, provenance and a history of reassessment.** A
@@ -111,7 +116,9 @@ engineering on the same core.
 
 LearnWeave is not an agent runtime, a model-training platform, a retrieval
 engine, a vector database, a workflow engine or a skill-file generator. It uses
-RetrievalLoom for all retrieval and stays the authority on what is known, how well, where and until when.
+RetrievalLoom for all retrieval and stays the authority on what is known, how
+well, where and until when. If you only need search over documents, use
+RetrievalLoom directly.
 
 ## Documentation
 

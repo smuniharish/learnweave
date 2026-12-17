@@ -102,4 +102,5 @@ restoring an older backup. See
   wherever more than one caller or tenant exists.
 - Keep the default human review for high-risk knowledge.
 - Provide model credentials through a secret store or environment variables,
-  never through committed files.
+  never through committed files, and use an `https` endpoint unless the model
+  gateway runs on the same host.

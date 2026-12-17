@@ -41,6 +41,10 @@ config = LearnWeaveConfig(model=ModelConfig.from_env())
 which leaves model assistance off. Keep keys in your secret store or
 environment. Never commit them or put them in a `.env` file that is tracked.
 
+The API key goes out as a bearer token with every request, so use an `https`
+base URL for any endpoint that is not on the same machine. Plain `http` is fine
+for a local gateway such as `http://localhost:4000/v1`.
+
 ## Use it
 
 ```python
