@@ -24,7 +24,7 @@ keywords = [
   "asyncio",
 ]
 classifiers = [
-  "Development Status :: 3 - Alpha",
+  "Development Status :: 5 - Production/Stable",
   "Framework :: AsyncIO",
   "Framework :: Pydantic :: 2",
   "Intended Audience :: Developers",
