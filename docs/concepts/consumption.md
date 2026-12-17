@@ -61,6 +61,12 @@ Exclusion reasons are `not_found`, `stale_index`, `not_active`,
 `scope_mismatch`, `not_applicable`, `unknown_applicability`,
 `temporally_invalid`, `not_fresh` and `consumer_policy`.
 
+Knowledge scoped to an actor, environment or other condition needs that
+attribute in `context`. When it is missing, the knowledge is excluded as
+`unknown_applicability`, and the result's `warnings` names the attributes the
+context lacked, so an omitted `context={"actor": ...}` is visible without
+inspecting `excluded`.
+
 ## Recording usage
 
 When a consumer applies knowledge, `evaluation.record_usage` records whether it

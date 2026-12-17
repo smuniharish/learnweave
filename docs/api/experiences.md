@@ -37,6 +37,8 @@ correct, verify, interpret and delete them. Import from `learnweave.experiences`
 
 ::: learnweave.experiences.ExperienceView
 
+::: learnweave.experiences.ExternalReference
+
 ::: learnweave.experiences.GetExperienceRequest
 
 ::: learnweave.experiences.IngestExperiencesRequest

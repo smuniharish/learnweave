@@ -473,10 +473,15 @@ async def test_applicability_decides_inclusion(lw: LearnWeave, clock: Clock) -> 
 
     unknown = await retrieve(lw)
     assert reasons(unknown) == {active.id: ExclusionReason.UNKNOWN_APPLICABILITY}
+    assert unknown.warnings == (
+        "knowledge was excluded because the context lacks env; supply it, or set "
+        "allow_unknown_applicability in the consumer policy",
+    )
 
     allowed = await retrieve(lw, policy=ConsumerPolicy(allow_unknown_applicability=True))
     (item,) = allowed.items
     assert item.warnings == ("applicability unknown: env == prod",)
+    assert allowed.warnings == ()
 
 
 async def test_consumer_policy_thresholds_exclude_knowledge(lw: LearnWeave, clock: Clock) -> None:

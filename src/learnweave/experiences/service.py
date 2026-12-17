@@ -698,7 +698,8 @@ class ExperienceService:
         revisions: dict[str, int] = {}
         earlier: dict[str, tuple[str, ...]] = {}
         operations: list[Operation] = []
-        for experience_id in sorted(request.experience_ids):
+        requested = _requested(request)
+        for experience_id in requested:
             experience = await self._store.get(Experience, scope, experience_id)
             tombstone = await self._store.get_with_revision(DeletedExperience, scope, experience_id)
             if experience is None:
@@ -783,7 +784,7 @@ class ExperienceService:
         await self._store.commit(operations)
         announced = [
             event
-            for experience_id in sorted(request.experience_ids)
+            for experience_id in requested
             for event in await self._store.find(
                 DeletionEvent, scope, field="experience", value=experience_id
             )
@@ -914,8 +915,19 @@ class ExperienceService:
 def _identity(scope: Scope, item: ExperienceInput) -> tuple[str, str]:
     digest = fingerprint(item.model_dump(mode="json"))
     if item.external_id is not None:
-        return stable_id("exp", scope.key, item.provenance.source_id, item.external_id), digest
+        return _external_id(scope, item.provenance.source_id, item.external_id), digest
     return stable_id("exp", scope.key, digest), digest
+
+
+def _external_id(scope: Scope, source_id: str, external_id: str) -> str:
+    return stable_id("exp", scope.key, source_id, external_id)
+
+
+def _requested(request: DeleteExperiencesRequest) -> list[str]:
+    resolved = {
+        _external_id(request.scope, r.source_id, r.external_id) for r in request.external_refs
+    }
+    return sorted(request.experience_ids | resolved)
 
 
 def _current_all[R: Observation | Outcome](records: list[R]) -> tuple[R, ...]:

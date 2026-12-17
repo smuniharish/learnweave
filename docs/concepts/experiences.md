@@ -48,7 +48,9 @@ outcome as proof that the steps caused it.
 original. Learning uses the correction; history keeps both.
 
 `experiences.delete` removes experiences, their observations and outcomes to
-honour retention or erasure obligations. Patterns derived from them are
+honour retention or erasure obligations. Callers can name experiences by the
+`external_id` and source they ingested them with, so they never need to know
+LearnWeave's identifiers. Patterns derived from them are
 recomputed from the surviving experiences, or retired when those no longer
 support them, and derived knowledge is withdrawn for review. The request takes
 a `DeletionReason` code rather than free text, so the deletion record cannot

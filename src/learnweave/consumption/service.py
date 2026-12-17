@@ -321,6 +321,7 @@ class ConsumptionService:
         excluded: list[Exclusion] = []
         resync: list[KnowledgeArtifact] = []
         orphans: list[str] = []
+        missing: set[str] = set()
         for hit in outcome.hits:
             if len(items) >= request.top_k:
                 break
@@ -357,9 +358,15 @@ class ConsumptionService:
                     )
                 )
                 continue
-            qualified = self._qualify(artifact, hit, request, at, excluded)
+            qualified = self._qualify(artifact, hit, request, at, excluded, missing)
             if qualified is not None:
                 items.append(qualified)
+        if missing:
+            warnings.append(
+                "knowledge was excluded because the context lacks "
+                + ", ".join(sorted(missing))
+                + "; supply it, or set allow_unknown_applicability in the consumer policy"
+            )
         if resync or orphans:
             await self._sync(request.scope, resync, orphans=orphans)
         return RetrievedKnowledge(
@@ -376,6 +383,7 @@ class ConsumptionService:
         request: RetrieveKnowledgeRequest,
         at: datetime,
         excluded: list[Exclusion],
+        missing: set[str],
     ) -> QualifiedKnowledge | None:
         policy = request.policy
         applicability = assess_applicability(artifact.conditions, request.context)
@@ -387,6 +395,9 @@ class ConsumptionService:
             )
             return None
         if applicability.result is Applicability.UNKNOWN and not policy.allow_unknown_applicability:
+            missing.update(
+                c.attribute for c in artifact.conditions if c.attribute not in request.context
+            )
             excluded.append(
                 _exclude(
                     artifact.id,

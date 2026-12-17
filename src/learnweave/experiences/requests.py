@@ -227,6 +227,18 @@ class ExperienceInterpretation(FrozenModel):
     rejected: ModelProvenance | None = None
 
 
+class ExternalReference(FrozenModel):
+    """An experience identified the way its producer ingested it.
+
+    Attributes:
+        source_id: The producer's `Provenance.source_id`.
+        external_id: The producer's `ExperienceInput.external_id`.
+    """
+
+    source_id: Identifier
+    external_id: Identifier
+
+
 class DeleteExperiencesRequest(Request):
     """Delete experiences for retention or privacy reasons.
 
@@ -235,17 +247,30 @@ class DeleteExperiencesRequest(Request):
     same transaction; knowledge derived from them is withdrawn for review.
     Repeating a request is safe and completes any interrupted reassessment.
 
+    Experiences can be named by LearnWeave identifier, by the producer's
+    source and external identifier, or both. The result reports every
+    experience by its LearnWeave identifier.
+
     Attributes:
         scope: Scope of the experiences.
-        experience_ids: Experiences to delete.
+        experience_ids: Experiences to delete, by LearnWeave identifier.
+        external_refs: Experiences to delete, by producer identifiers.
         reason: Reason code recorded with the deletion. Only the code is
             kept; free-text justifications are not accepted, so deletion
             records cannot retain erased content.
     """
 
     scope: Scope
-    experience_ids: Annotated[frozenset[Identifier], Field(min_length=1, max_length=10_000)]
+    experience_ids: Annotated[frozenset[Identifier], Field(max_length=10_000)] = frozenset()
+    external_refs: Annotated[frozenset[ExternalReference], Field(max_length=10_000)] = frozenset()
     reason: DeletionReason
+
+    @model_validator(mode="after")
+    def _names_experiences(self) -> Self:
+        count = len(self.experience_ids) + len(self.external_refs)
+        if not 1 <= count <= 10_000:
+            raise ValueError("name between 1 and 10000 experiences to delete")
+        return self
 
 
 class DeletionImpact(FrozenModel):

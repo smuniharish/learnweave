@@ -16,6 +16,44 @@ sources and the claim confidence against that policy:
 - **Thresholds met and `auto_activate`:** the artifact is validated and
   activated without a person. Use this only for low-impact knowledge.
 
+### A policy for stated preferences
+
+The default policy expects corroborated evidence: a strength of at least 0.5
+from two or more independent sources. Stated preferences rarely get there. Five
+consistent statements arriving through three channels reach about 0.29, or 0.36
+when each is recorded as `verified`, so the knowledge stays `assessed` with the
+shortfall in its status reason.
+
+Give preferences their own policy instead of lowering the default for every
+knowledge type. Policies are matched in order and the last one must match
+everything, so put it first:
+
+```python
+from learnweave import LearnWeaveConfig
+from learnweave.config import GovernanceConfig, GovernancePolicy
+from learnweave.knowledge import KnowledgeType
+
+config = LearnWeaveConfig(
+    governance=GovernanceConfig(
+        policies=(
+            GovernancePolicy(
+                name="preferences",
+                knowledge_types=frozenset({KnowledgeType.PREFERENCE}),
+                min_evidence_strength=0.3,
+            ),
+            *GovernanceConfig().policies,
+        )
+    )
+)
+```
+
+Review stays required. Record a first-person statement as `verified`, as the
+[user preference example](../examples/index.md) does: the person stating a
+preference is its authoritative source, and verification adds evidence
+strength. Preferences reported through a single source do not form a pattern at
+all, because pattern detection separately requires two independent sources
+(`DetectionConfig.min_independent_sources`).
+
 ## Human review
 
 `governance.review` applies one decision:

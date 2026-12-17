@@ -111,7 +111,28 @@ are synchronized.
 ## Retention and deletion
 
 `experiences.delete` removes experiences together with their observations and
-outcomes, and keeps the learned state consistent in the same transaction:
+outcomes, and keeps the learned state consistent in the same transaction.
+Name the experiences by LearnWeave identifier (`experience_ids`), by the
+`(source_id, external_id)` pair they were ingested with (`external_refs`), or
+both:
+
+```python
+from learnweave.experiences import (
+    DeleteExperiencesRequest,
+    DeletionReason,
+    ExternalReference,
+)
+
+await lw.experiences.delete(
+    DeleteExperiencesRequest(
+        scope=scope,
+        external_refs=frozenset(
+            {ExternalReference(source_id="feedback-api", external_id="ticket-42")}
+        ),
+        reason=DeletionReason.DATA_SUBJECT_REQUEST,
+    )
+)
+```
 
 ![Deletion impact](../assets/diagrams/deletion-impact.png){ .diagram }
 

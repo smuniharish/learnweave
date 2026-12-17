@@ -4,6 +4,23 @@ All notable changes to LearnWeave are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `DeleteExperiencesRequest.external_refs` deletes experiences by the
+  `(source_id, external_id)` pair they were ingested with, so callers no longer
+  rebuild LearnWeave's internal identifiers. `experience_ids` and
+  `external_refs` can be combined; together they name 1 to 10,000 experiences.
+- `knowledge.retrieve` adds a result warning naming the context attributes
+  whose absence excluded knowledge as `unknown_applicability`.
+- Governance guide: a recipe for a preference-specific policy.
+
+### Fixed
+
+- Preference claims quote the stated preference and drop its trailing
+  punctuation, instead of pasting a sentence into the middle of the claim.
+
 ## [0.1.0] - 2026-12-17
 
 ### Added

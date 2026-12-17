@@ -21,6 +21,7 @@ from learnweave.experiences import (
     Experience,
     ExperienceInput,
     ExperienceType,
+    ExternalReference,
     GetExperienceRequest,
     IngestExperiencesRequest,
     IngestStatus,
@@ -924,6 +925,60 @@ async def test_delete_removes_dependents_and_reports_missing(
     )
     assert (nothing.deleted, nothing.not_found, nothing.already_deleted) == ((), (), (doomed,))
     assert len(await audits(store, doomed)) == 1
+
+
+async def test_delete_by_external_reference_matches_deletion_by_identifier(
+    stored: tuple[LearnWeave, Store],
+) -> None:
+    lw, store = stored
+    source = provenance().source_id
+    doomed = await ingest_one(lw, plain("doomed", external_id="ticket-7"))
+    also = await ingest_one(lw, plain("also doomed", external_id="ticket-8"))
+    keep = await ingest_one(lw, plain("kept", external_id="ticket-9"))
+    theirs = await ingest_one(lw, plain("theirs", external_id="ticket-7"), OTHER_SCOPE)
+
+    impact = await lw.experiences.delete(
+        DeleteExperiencesRequest(
+            scope=SCOPE,
+            experience_ids=frozenset({also}),
+            external_refs=frozenset(
+                {
+                    ExternalReference(source_id=source, external_id="ticket-7"),
+                    ExternalReference(source_id=source, external_id="ticket-8"),
+                    ExternalReference(source_id="another-producer", external_id="ticket-9"),
+                }
+            ),
+            reason="data_subject_request",
+        )
+    )
+
+    assert impact.deleted == tuple(sorted({doomed, also}))
+    assert len(impact.not_found) == 1
+    assert (await view(lw, keep)).experience.description == "kept"
+    other = await lw.experiences.get(GetExperienceRequest(scope=OTHER_SCOPE, experience_id=theirs))
+    assert other.experience.description == "theirs"
+    again = await lw.experiences.delete(
+        DeleteExperiencesRequest(
+            scope=SCOPE,
+            external_refs=frozenset({ExternalReference(source_id=source, external_id="ticket-7")}),
+            reason="data_subject_request",
+        )
+    )
+    assert (again.deleted, again.already_deleted) == ((), (doomed,))
+    assert len(await audits(store, doomed)) == 1
+
+
+@pytest.mark.parametrize("count", [0, 10_001])
+def test_delete_request_names_between_one_and_ten_thousand_experiences(count: int) -> None:
+    ids = frozenset(f"exp_{index}" for index in range(min(count, 5_000)))
+    refs = frozenset(
+        ExternalReference(source_id="s", external_id=f"e{index}")
+        for index in range(count - len(ids))
+    )
+    with pytest.raises(ValidationError, match="between 1 and 10000"):
+        DeleteExperiencesRequest(
+            scope=SCOPE, experience_ids=ids, external_refs=refs, reason="other"
+        )
 
 
 async def test_delete_flags_derived_knowledge(stored: tuple[LearnWeave, Store]) -> None:

@@ -104,6 +104,12 @@ def _decided(views: Iterable[ExperienceView]) -> list[ExperienceView]:
     return [view for view in views if view.outcome is not None and view.outcome.status in decided]
 
 
+def _stated(value: object) -> str:
+    """Quote a stated preference verbatim, without its closing punctuation."""
+    text = str(value).strip().rstrip(".!;,").strip()
+    return f'"{text}"'
+
+
 def _refs(views: Iterable[ExperienceView]) -> tuple[str, ...]:
     return tuple(view.experience.id for view in views)
 
@@ -1062,7 +1068,9 @@ class PreferenceDetector(PatternDetector):
                         signature=("preference", actor or "*", repr(value)),
                         type=PatternType.FREQUENCY,
                         subject=f"preference of {actor or 'users'}",
-                        claim=f"{who} {value} ({count} of {len(views)} preference statements).",
+                        claim=(
+                            f"{who} {_stated(value)} ({count} of {len(views)} preference statements)."
+                        ),
                         explanation=f"Counted {len(views)} feedback experiences stating a preference.",
                         representation={"actor": actor, "preference": value, "count": count},
                         conditions=conditions,

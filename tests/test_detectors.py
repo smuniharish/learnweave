@@ -707,13 +707,29 @@ def test_preference_detector_counts_stated_preferences() -> None:
 
     assert set(drafts) == {("preference", "alice", "'dark mode'"), ("preference", "*", "'email'")}
     alice = drafts["preference", "alice", "'dark mode'"]
-    assert alice.claim == "Actor alice prefers dark mode (3 of 4 preference statements)."
+    assert alice.claim == 'Actor alice prefers "dark mode" (3 of 4 preference statements).'
     assert [c.describe() for c in alice.conditions] == ["actor == alice"]
     assert alice.knowledge_type is KnowledgeType.PREFERENCE
     assert alice.counter_experience_ids == ("exp-3",)
     anyone = drafts["preference", "*", "'email'"]
-    assert anyone.claim.startswith("Users in this scope prefer email")
+    assert anyone.claim.startswith('Users in this scope prefer "email"')
     assert anyone.conditions == ()
+
+
+def test_preference_claims_quote_a_sentence_without_its_closing_punctuation() -> None:
+    stated = "  Cite the refund policy section in every answer.  "
+    views = [
+        view(i, None, kind=ExperienceType.FEEDBACK, actor="agent", context={"preference": stated})
+        for i in range(3)
+    ]
+
+    (draft,) = detect(PreferenceDetector(), views).values()
+
+    assert draft.claim == (
+        'Actor agent prefers "Cite the refund policy section in every answer" '
+        "(3 of 3 preference statements)."
+    )
+    assert draft.representation["preference"] == stated
 
 
 def test_detectors_find_nothing_without_experiences() -> None:
