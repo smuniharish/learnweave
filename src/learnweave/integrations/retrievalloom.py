@@ -16,10 +16,13 @@ from retrievalloom import (
     ConfigurationError,
     DeleteRequest,
     DocumentInput,
+    EngineConfig,
     EngineSetup,
     IdentityError,
     In,
     IngestionRequest,
+    RerankingConfig,
+    RetrievalConfig,
     RetrievalEngine,
     RetrievalExecutionConfig,
     RetrievalRequest,
@@ -49,6 +52,10 @@ _PERMANENT = (
     IdentityError,
     TenantIsolationError,
     ValidationError,
+)
+_LEXICAL_ONLY = (
+    "retrieval lexical_only: the default index matches shared words only; "
+    "pass a RetrievalLoom engine with an embedding model for semantic matching"
 )
 
 
@@ -109,7 +116,8 @@ class RetrievalLoomIndex:
         caller: Bounded, retrying external-call runner.
         collection: RetrievalLoom collection used for knowledge.
         engine: A configured RetrievalLoom engine. When omitted, LearnWeave
-            creates and owns an in-memory engine with RetrievalLoom's defaults.
+            creates and owns an in-memory lexical engine without embeddings or
+            reranking, so it never needs model files.
     """
 
     def __init__(
@@ -118,7 +126,7 @@ class RetrievalLoomIndex:
         self._caller = caller
         self._collection = collection
         self._owned = engine is None
-        self._engine = RetrievalEngine(EngineSetup()) if engine is None else engine
+        self._engine = _owned_engine() if engine is None else engine
         self._spent = False
         # Index contents are never assumed to outlive this instance, so persisted
         # synchronization records from earlier processes are re-verified.
@@ -136,7 +144,7 @@ class RetrievalLoomIndex:
         """
         if self._owned:
             if self._spent:
-                self._engine = RetrievalEngine(EngineSetup())
+                self._engine = _owned_engine()
                 self.generation = new_id("idx")
                 self._spent = False
             await self._call("initialize", self._engine.initialize)
@@ -216,6 +224,8 @@ class RetrievalLoomIndex:
             f"{warning.method or (warning.channel.value if warning.channel else 'engine')}"
             for warning in result.warnings
         )
+        if self._owned and not hits:
+            warnings = (*warnings, _LEXICAL_ONLY)
         return SearchOutcome(
             hits=tuple(hits.values()), status=result.status.value, warnings=warnings
         )
@@ -230,6 +240,13 @@ class RetrievalLoomIndex:
                 ) from None
 
         return await self._caller.call(COMPONENT, attempt, error_type=RetrievalIntegrationError)
+
+
+def _owned_engine() -> RetrievalEngine:
+    # Reranking needs model files the default engine may not download.
+    reranking = RerankingConfig(enabled=False)
+    config = EngineConfig(retrieval=RetrievalConfig(reranking=reranking))
+    return RetrievalEngine(EngineSetup(config=config))
 
 
 __all__ = [

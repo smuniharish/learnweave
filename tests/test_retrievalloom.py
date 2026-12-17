@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 
 import pytest
@@ -15,6 +16,7 @@ from learnweave.core import Condition, ConditionOperator
 from learnweave.core.resilience import ExternalCaller
 from learnweave.integrations.retrievalloom import (
     RetrievalLoomIndex,
+    SearchOutcome,
     document_text,
     knowledge_uri,
     parse_uri,
@@ -92,12 +94,21 @@ def test_document_text_contains_only_searchable_facts(artifact: KnowledgeArtifac
     ]
 
 
-async def test_owned_engine_lifecycle() -> None:
+async def test_owned_engine_lifecycle(
+    artifact: KnowledgeArtifact, caplog: pytest.LogCaptureFixture
+) -> None:
     index = RetrievalLoomIndex(CALLER, "knowledge")
-    await index.start()
-    outcome = await index.search(SCOPE, QUERY, top_k=3, knowledge_types=EVERY_TYPE)
-    assert outcome.hits == ()
-    assert outcome.warnings == ()
+    with caplog.at_level(logging.WARNING):
+        await index.start()
+        missed = await index.search(SCOPE, QUERY, top_k=3, knowledge_types=EVERY_TYPE)
+        await index.upsert(SCOPE, [artifact])
+        found = await index.search(SCOPE, QUERY, top_k=3, knowledge_types=EVERY_TYPE)
+    assert missed.hits == ()
+    (warning,) = missed.warnings
+    assert warning.startswith("retrieval lexical_only:")
+    assert [hit.artifact_id for hit in found.hits] == [artifact.id]
+    assert found.warnings == ()
+    assert not [record for record in caplog.records if "reranker" in record.getMessage()]
     await index.close()
 
 
@@ -136,7 +147,9 @@ async def test_search_is_scoped_filtered_and_reports_engine_warnings(
     other = frozenset({KnowledgeType.FAILURE, KnowledgeType.TOOL})
     assert len((await index.search(SCOPE, QUERY, top_k=5, knowledge_types=wanted)).hits) == 1
     assert (await index.search(SCOPE, QUERY, top_k=5, knowledge_types=other)).hits == ()
-    assert (await index.search(OTHER_SCOPE, QUERY, top_k=5, knowledge_types=EVERY_TYPE)).hits == ()
+    assert (await index.search(OTHER_SCOPE, QUERY, top_k=5, knowledge_types=EVERY_TYPE)) == (
+        SearchOutcome(hits=(), status="empty", warnings=())
+    )
 
     await index.remove(SCOPE, [artifact.id, "kn_absent"])
     assert (await index.search(SCOPE, QUERY, top_k=5, knowledge_types=EVERY_TYPE)).hits == ()

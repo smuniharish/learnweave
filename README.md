@@ -129,6 +129,21 @@ systems, software engineering, business operations, finance and risk,
 healthcare, manufacturing, logistics, cybersecurity, education and physical
 engineering on the same core. All of them run offline by default.
 
+## Agent Skills for coding agents
+
+Two [Agent Skills](https://agentskills.io) teach coding agents such as Claude
+Code, Codex, Cursor and GitHub Copilot to use LearnWeave correctly.
+`learnweave` covers adding it to an application, and `learnweave-extend`
+covers writing detectors, storage backends and other extensions. Each comes
+with an offline setup check and tested templates.
+
+```bash
+npx skills add smuniharish/learnweave
+```
+
+See [Agent Skills](https://learnweave.readthedocs.io/en/latest/agent-skills/)
+for other ways to install them.
+
 ## What LearnWeave is not
 
 LearnWeave is not an agent runtime, a model-training platform, a retrieval

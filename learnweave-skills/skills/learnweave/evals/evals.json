@@ -1,0 +1,45 @@
+{
+  "skill_name": "learnweave",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "Our support bot in bot.py gets customer ratings and comments through on_customer_feedback. Use LearnWeave so the bot learns each customer's stated preferences and uses approved ones when drafting replies. Keep it testable offline.",
+      "expected_output": "bot.py opens one LearnWeave instance with SQLite storage, records each piece of feedback as a FEEDBACK experience with the customer as actor_ref, human provenance, an external_id from the ticket and a verified preference observation, runs learning on a schedule, and in handle retrieves with context={'actor': ticket.customer} and passes approved claims as hints. A test exercises the flow offline.",
+      "files": ["files/support_bot/bot.py"],
+      "assertions": [
+        "A single LearnWeave instance is created and opened with async with or start(), not one per ticket",
+        "Feedback is ingested as an ExperienceInput with actor_ref set to the customer and provenance with SourceKind.HUMAN",
+        "Each experience sets external_id from the ticket so it can be deleted later",
+        "Retrieval passes context containing 'actor' with the ticket's customer",
+        "Only retrieved (active) knowledge is used as hints; nothing is activated without governance.review",
+        "No GovernancePolicy fallback threshold is lowered to make the flow pass"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "We ingest agent runs into LearnWeave and call learning.run every night, but governance.review_queue is always empty and nothing ever becomes retrievable. Figure out why and fix it properly.",
+      "expected_output": "Lists knowledge with knowledge.list and reads status and status_reason, identifies whether nothing was learned (support, sources, outcomes) or artifacts are held in assessed below the policy's evidence thresholds, and fixes the data (real per-agent provenance source_id, outcomes from an evaluator, enough runs) or adds a narrow policy with the owner's agreement, keeping human review.",
+      "files": [],
+      "assertions": [
+        "Inspects knowledge.list (or patterns.list) and status_reason before changing configuration",
+        "Explains that the default policy needs evidence strength 0.5 and two independent sources",
+        "Checks that experiences use distinct provenance.source_id values and carry outcomes",
+        "Does not set auto_activate=True or lower the fallback policy's thresholds",
+        "Keeps approval as a human review via governance.review"
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "A customer asked us to erase their feedback. We stored it in LearnWeave with external_id set to our ticket IDs and source_id 'zendesk'. Delete it and tell me what else we must do.",
+      "expected_output": "Calls experiences.delete with DeleteExperiencesRequest(external_refs={ExternalReference(source_id='zendesk', external_id=...)}, reason=DeletionReason.DATA_SUBJECT_REQUEST) and a pseudonymous principal, reads DeletionImpact (not_found, affected_patterns, pending_patterns, events_pending), and lists what deletion cannot reach: backups, own logs, event sinks, model providers.",
+      "files": [],
+      "assertions": [
+        "Uses external_refs with ExternalReference rather than recomputing LearnWeave identifiers",
+        "Uses DeletionReason.DATA_SUBJECT_REQUEST and no free-text reason",
+        "Checks DeletionImpact.not_found and pending_patterns",
+        "States that backups, application logs, event sinks or model providers need separate handling",
+        "Notes that repeating the deletion is safe"
+      ]
+    }
+  ]
+}

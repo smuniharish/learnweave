@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from learnweave.experiences.service import Population
     from learnweave.intelligence.service import PatternWriter
     from learnweave.knowledge.ledger import KnowledgeLedger
+    from learnweave.learning.service import LearningService
     from learnweave.repositories.base import Operation
     from learnweave.temporal.service import TemporalService
 
@@ -56,11 +57,13 @@ class RetentionService:
         ledger: KnowledgeLedger,
         temporal: TemporalService,
         writer: PatternWriter,
+        learning: LearningService,
     ) -> None:
         self._runtime = runtime
         self._ledger = ledger
         self._temporal = temporal
         self._writer = writer
+        self._learning = learning
 
     async def plan(
         self,
@@ -142,10 +145,18 @@ class RetentionService:
         )
 
     async def reassess(self, scope: Scope, artifact_ids: Iterable[str], reason: str) -> None:
-        """Withdraw affected knowledge for review; evidence from deleted experiences no longer counts."""
+        """Rebuild or withdraw affected knowledge; evidence from deleted experiences no longer counts.
+
+        Knowledge whose source pattern was revised from the surviving
+        experiences gets a new version with the revised claim and evidence,
+        so a reviewer can act on it straight away. The rest is reassessed
+        and returned to review.
+        """
+        requested = set(artifact_ids)
+        rebuilt = await self._learning.resynthesize(scope, requested, RETENTION_ACTOR)
         artifacts = [
             await self._ledger.require(scope, artifact_id)
-            for artifact_id in sorted(set(artifact_ids))
+            for artifact_id in sorted(requested - rebuilt)
         ]
         await self._temporal.run(
             artifacts,

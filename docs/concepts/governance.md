@@ -95,6 +95,18 @@ flowchart LR
 principal is present the actor defaults to it and any different actor is refused,
 so the audit trail cannot attribute a change to someone else.
 
+`principal` and `actor` are different things. Every request has a `principal`:
+the identity your access policy authenticated, which decides what the caller may
+do. `actor` is only the name written to the audit trail, and it exists only
+where a request can be made without a principal, such as a scheduled learning
+run. Review and usage reports take no `actor` because they must be attributed
+to the authenticated caller.
+
+Review applies to knowledge pending review. Approving knowledge that is already
+active raises `GovernanceError`, and repeating a decision after the knowledge
+moved on raises `ConflictError` because `expected_version` is stale. Read the
+current version with `knowledge.get` before deciding what to do next.
+
 `governance.review_summary` gives the reviewer the claim, evidence, caveats and
 concerns. A model may write the prose of the summary, but the summary never
 changes the status.

@@ -176,14 +176,14 @@ class LearnWeave:
         )
 
         temporal = TemporalService(runtime, ledger, assessor)
+        learning = LearningService(runtime, ledger, assessor, self._assistant)
         retention = RetentionService(
-            runtime, ledger, temporal, PatternWriter(runtime, parts.detectors)
+            runtime, ledger, temporal, PatternWriter(runtime, parts.detectors), learning
         )
         experiences = ExperienceService(runtime, self._assistant, retention)
         patterns = PatternService(runtime, experiences, self._assistant, parts.detectors)
         evaluation = EvaluationService(runtime, ledger, temporal)
         consumption = ConsumptionService(runtime, ledger, self._index)
-        learning = LearningService(runtime, ledger, assessor, self._assistant)
         orchestration = OrchestrationService(
             runtime, ledger, patterns, learning, temporal, consumption
         )

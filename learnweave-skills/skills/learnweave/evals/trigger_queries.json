@@ -1,0 +1,25 @@
+{
+  "skill_name": "learnweave",
+  "queries": [
+    {"query": "make my python agent learn from its past runs so it stops repeating the same mistakes", "should_trigger": true, "split": "train"},
+    {"query": "we use learnweave; the review queue stays empty after learning.run, why?", "should_trigger": true, "split": "train"},
+    {"query": "store customer feedback with learnweave and use approved preferences when answering that customer", "should_trigger": true, "split": "train"},
+    {"query": "learnweave retrieve returns no items and excluded says unknown_applicability", "should_trigger": true, "split": "train"},
+    {"query": "delete a user's experiences from learnweave by our ticket id for a GDPR request", "should_trigger": true, "split": "train"},
+    {"query": "set up learnweave for production with sqlite and a scoped access policy", "should_trigger": true, "split": "train"},
+    {"query": "record whether the knowledge my agent applied actually helped, per knowledge version", "should_trigger": true, "split": "validation"},
+    {"query": "turn incident postmortems into reviewed, reusable runbook knowledge with evidence and provenance", "should_trigger": true, "split": "validation"},
+    {"query": "learning.run comes back partial with a failed stage, how do I resume it", "should_trigger": true, "split": "validation"},
+    {"query": "approve pending learnweave knowledge as a human reviewer and handle the ConflictError", "should_trigger": true, "split": "validation"},
+    {"query": "write a custom learnweave pattern detector that groups tickets by queue", "should_trigger": false, "split": "train"},
+    {"query": "implement a postgres repository backend for learnweave", "should_trigger": false, "split": "train"},
+    {"query": "build a BM25 search index over my markdown docs", "should_trigger": false, "split": "train"},
+    {"query": "fine-tune a small language model on our support transcripts", "should_trigger": false, "split": "train"},
+    {"query": "add a vector database to my RAG chatbot", "should_trigger": false, "split": "train"},
+    {"query": "explain why my langgraph agent routed this loan to manual review", "should_trigger": false, "split": "train"},
+    {"query": "write an EventSink that forwards learnweave events to kafka", "should_trigger": false, "split": "validation"},
+    {"query": "set up reinforcement learning from human feedback for my model", "should_trigger": false, "split": "validation"},
+    {"query": "configure retrievalloom hybrid search with a reranker", "should_trigger": false, "split": "validation"},
+    {"query": "cache LLM responses in redis to save cost", "should_trigger": false, "split": "validation"}
+  ]
+}

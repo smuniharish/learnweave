@@ -35,6 +35,11 @@ example, `synthesize` is skipped when `discover` failed.
 Each `StageResult` carries counts, such as patterns created, knowledge revised
 and documents indexed. `learning.get_run` and `learning.runs` return past runs.
 
+Only active knowledge is indexed, and a run produces knowledge that is still
+waiting for review, so a first run usually reports `indexed: 0`. Knowledge is
+indexed the moment a reviewer activates it; the index stage of a later run
+only repairs anything that fell out of step.
+
 ## Scheduling
 
 LearnWeave has no scheduler of its own. Call `learning.run` from whatever your

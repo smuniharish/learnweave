@@ -150,7 +150,10 @@ await lw.experiences.delete(
   them once the history fits the limit (raise it, or delete older
   experiences).
 - Knowledge derived from those patterns or experiences is withdrawn for review,
-  and evidence from deleted experiences no longer counts toward it.
+  and evidence from deleted experiences no longer counts toward it. When its
+  pattern was recomputed, the knowledge gets a new version rebuilt from that
+  pattern, so the claim, evidence and confidence the reviewer sees reflect only
+  the surviving experiences and the reviewer can approve it straight away.
 - Tombstones record which experiences were deleted, without their content, so
   repeating a request is safe: it reports `already_deleted` and completes any
   reassessment an interrupted or pending request left behind. An experience

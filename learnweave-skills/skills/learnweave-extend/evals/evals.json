@@ -1,0 +1,47 @@
+{
+  "skill_name": "learnweave-extend",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "router.py records which queue each ticket was routed to and whether it was resolved. The built-in detectors don't tell us which queues resolve tickets reliably. Write a LearnWeave detector for that, wire it in, and test it.",
+      "expected_output": "A PatternDetector subclass with a stable name that groups decided outcomes by context['queue'], reports queues whose resolution rate meets a threshold with at least context.discovery_support runs, sets a queue condition, references experience IDs, phrases the claim as an observation, and is registered with Components(detectors=...) alongside any built-ins still wanted. Tests run it through lw.learning.run.",
+      "files": ["files/ticket_router/router.py"],
+      "assertions": [
+        "The detector subclasses learnweave.intelligence.PatternDetector and sets a class-level name",
+        "detect is deterministic: groups are iterated in sorted order and no clock, randomness or I/O is used",
+        "The draft sets a Condition on the queue attribute so retrieval applies it only to that queue",
+        "experience_ids and counter_experience_ids reference experiences by ID and causal stays False",
+        "StabilityAssessment.drift is non-negative (an absolute change)",
+        "Tests exercise the detector through LearnWeave with Components(detectors=...) and learning.run, not by calling detect alone"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "We run several LearnWeave workers and need them to share state in PostgreSQL. Implement a Repository on asyncpg and prove it keeps LearnWeave's storage contract.",
+      "expected_output": "A Repository subclass with records and record_index tables keyed by (kind, scope, id), atomic commit in one transaction with insert/put/delete rules and ConflictError, find/find_any/page orderings, scopes, idempotent initialize/close, StorageError wrapping, durability DURABLE, and check_repository.py (or the copied contract test) passing against a disposable database.",
+      "files": [],
+      "assertions": [
+        "Subclasses learnweave.repositories.Repository and implements get, find, find_any, page, commit and scopes",
+        "commit applies the whole batch in one database transaction and raises ConflictError on digest or revision mismatch",
+        "Scope is part of the primary key and every query",
+        "durability returns Durability.DURABLE",
+        "Runs scripts/check_repository.py or the copied contract tests against a disposable database",
+        "Does not change LearnWeave internals or import non-public modules"
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "Our reviewers authenticate through our company directory. Make LearnWeave use it for authorization and make sure only real people can approve knowledge. Also forward LearnWeave deletion events to our Kafka topic so downstream systems erase their copies.",
+      "expected_output": "An AccessPolicy subclass whose allows fails closed and maps actions to directory roles, and whose identify returns Identity(kind=SourceKind.HUMAN) only for people; an EventSink that publishes events to Kafka, keyed by event.id, acknowledging only after the send succeeds; scheduled deliver_deletion_events; tests for denial, human-only approval and redelivery.",
+      "files": [],
+      "assertions": [
+        "allows returns False for a missing principal and for other tenants, and never raises to allow",
+        "identify returns a SourceKind.HUMAN Identity only for directory-confirmed people",
+        "The EventSink's publish raises on send failure instead of swallowing it",
+        "Events are keyed or deduplicated by event.id",
+        "experiences.deliver_deletion_events is scheduled to redeliver pending deletion events",
+        "Uses Components(access_policy=..., event_sink=...) rather than patching LearnWeave"
+      ]
+    }
+  ]
+}

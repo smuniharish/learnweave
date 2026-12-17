@@ -1,0 +1,25 @@
+{
+  "skill_name": "learnweave-extend",
+  "queries": [
+    {"query": "write a custom learnweave pattern detector that groups tickets by the queue they were routed to", "should_trigger": true, "split": "train"},
+    {"query": "implement a postgres repository backend for learnweave and run its storage contract", "should_trigger": true, "split": "train"},
+    {"query": "learnweave refuses to start in production with my custom repository, durability unknown", "should_trigger": true, "split": "train"},
+    {"query": "check_repository.py says commit_is_atomic is broken for my DynamoDB store", "should_trigger": true, "split": "train"},
+    {"query": "write an EventSink that forwards learnweave events to kafka with at-least-once deletion delivery", "should_trigger": true, "split": "train"},
+    {"query": "connect learnweave authorization to our LDAP directory so only people can approve knowledge", "should_trigger": true, "split": "train"},
+    {"query": "use the anthropic sdk as the learnweave model provider instead of a chat-completions endpoint", "should_trigger": true, "split": "validation"},
+    {"query": "my learnweave detector runs but its patterns never show up in the review queue", "should_trigger": true, "split": "validation"},
+    {"query": "store learnweave records in mongodb instead of sqlite", "should_trigger": true, "split": "validation"},
+    {"query": "subclass AccessPolicy for learnweave so each tenant only sees its own namespaces", "should_trigger": true, "split": "validation"},
+    {"query": "make my python agent learn from its past runs so it stops repeating mistakes", "should_trigger": false, "split": "train"},
+    {"query": "learnweave retrieve returns nothing and excluded says unknown_applicability", "should_trigger": false, "split": "train"},
+    {"query": "configure sqlite storage for learnweave with a file path", "should_trigger": false, "split": "train"},
+    {"query": "write a FrameworkInstrumentor for CrewAI in agxai", "should_trigger": false, "split": "train"},
+    {"query": "build a custom hybrid search engine with BM25 and embeddings", "should_trigger": false, "split": "train"},
+    {"query": "write a postgres migration for our users table", "should_trigger": false, "split": "train"},
+    {"query": "approve pending learnweave knowledge as a reviewer", "should_trigger": false, "split": "validation"},
+    {"query": "delete a customer's learnweave experiences by ticket id", "should_trigger": false, "split": "validation"},
+    {"query": "set up a kafka consumer group in python", "should_trigger": false, "split": "validation"},
+    {"query": "point learnweave at our local litellm gateway with LEARNWEAVE_LLM_BASE_URL", "should_trigger": false, "split": "validation"}
+  ]
+}

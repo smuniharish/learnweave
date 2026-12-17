@@ -57,6 +57,7 @@ test = [
   "pytest>=9.2.0",
   "pytest-asyncio>=1.5.0",
   "pytest-cov>=7.1.0",
+  "skills-ref>=0.1.1,<1",
 ]
 lint = ["ruff>=0.17.7"]
 types = ["pyrefly>=1.5.3"]
@@ -145,13 +146,22 @@ max-line-length = 120
 "examples/**/*.py" = ["D", "T201"]
 "scripts/**/*.py" = ["D", "T201"]
 "tests/**/*.py" = ["ARG", "D", "S101", "S105", "S106", "S311"]
+"learnweave-skills/**/scripts/*.py" = ["BLE001", "D", "T201"]
+"learnweave-skills/**/assets/*.py" = ["ARG", "D", "S101"]
+"learnweave-skills/**/evals/files/**/*.py" = ["ARG", "D", "T201"]
 
 [tool.ruff.format]
 docstring-code-format = true
 
 [tool.pyrefly]
-project-includes = ["src", "tests", "examples", "scripts"]
-search-path = ["src", ".", "examples"]
+project-includes = ["src", "tests", "examples", "scripts", "learnweave-skills"]
+search-path = [
+  "src",
+  ".",
+  "examples",
+  "learnweave-skills/skills/learnweave-extend/assets",
+  "learnweave-skills/skills/learnweave/assets",
+]
 # Installed only by the `examples` dependency group; CI type-checks without it.
 ignore-missing-imports = ["torch", "torch.*", "transformers", "transformers.*"]
 

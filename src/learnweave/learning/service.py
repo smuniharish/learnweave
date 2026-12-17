@@ -49,6 +49,8 @@ from learnweave.knowledge.types import KnowledgeStatus, KnowledgeType
 from learnweave.repositories.base import Store
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from learnweave.core.models import ModelProvenance
     from learnweave.core.runtime import Runtime
     from learnweave.governance.policy import Assessor, PolicyCheck
@@ -439,6 +441,34 @@ class LearningService:
         ]
         items.sort(key=lambda candidate: (candidate.created_at, candidate.id), reverse=True)
         return tuple(items[: request.limit])
+
+    async def resynthesize(
+        self, scope: Scope, artifact_ids: Iterable[str], actor: str
+    ) -> frozenset[str]:
+        """Revise knowledge whose source pattern a deletion revised; return the revised ids.
+
+        The claim, evidence and confidence are rebuilt from the surviving
+        pattern version with deterministic wording, so the review sees what
+        the remaining experiences support. Knowledge whose pattern is no
+        longer eligible for synthesis is left for reassessment.
+        """
+        store = self._runtime.store
+        revised: set[str] = set()
+        for artifact_id in sorted(set(artifact_ids)):
+            artifact = await self._ledger.require(scope, artifact_id)
+            if artifact.status.is_terminal or len(artifact.source_pattern_ids) != 1:
+                continue
+            pattern_id = artifact.source_pattern_ids[0].split("@")[0]
+            pattern = await store.get(Pattern, scope, pattern_id)
+            if (
+                pattern is None
+                or pattern.status is not PatternStatus.ELIGIBLE_FOR_SYNTHESIS
+                or pattern.version_id in artifact.source_pattern_ids
+            ):
+                continue
+            wording = await self._wording(pattern, enabled=False)
+            revised.add(await self._revise(artifact, pattern, wording, actor))
+        return frozenset(revised)
 
     async def _require_pattern(self, scope: Scope, pattern_id: str) -> None:
         pattern = await self._runtime.store.get(Pattern, scope, pattern_id)

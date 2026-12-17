@@ -84,8 +84,12 @@ are kept.
 
 Retrieval and ranking belong to RetrievalLoom, including which retrieval
 methods run, embedding models, rerankers and storage. By default LearnWeave
-creates an in-memory RetrievalLoom engine with RetrievalLoom's default
-configuration, owns it, and closes it on shutdown.
+creates an in-memory RetrievalLoom engine, owns it, and closes it on shutdown.
+That default engine is lexical: it has no embedding model or reranker, so it
+never needs model files and matches knowledge by the words a query shares with
+it. When a query finds nothing, the response carries a
+`retrieval lexical_only` warning. For semantic matching, supply an engine with
+an embedding model.
 
 To choose models, methods or persistent storage, configure a RetrievalLoom
 engine as described in the

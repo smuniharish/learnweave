@@ -23,6 +23,7 @@ from learnweave.experiences import (
     IngestExperiencesRequest,
 )
 from learnweave.experiences.models import deletion_actor
+from learnweave.governance import ReviewDecision, ReviewKnowledgeRequest
 from learnweave.intelligence import (
     Detection,
     DiscoverPatternsRequest,
@@ -49,6 +50,7 @@ from tests.support import (
     SCOPE,
     START,
     active_procedure,
+    approve,
     current,
     pending_procedure,
     recovery,
@@ -222,19 +224,60 @@ async def test_linked_knowledge_is_withdrawn_and_stale_evidence_stops_counting(
     impact = await delete(lw, active.source_experience_ids[0])
 
     assert impact.affected_artifacts == (active.id,)
+    assert impact.revised_patterns == (pattern_id,)
     withdrawn = await current(lw, active.id)
     assert withdrawn.status is KnowledgeStatus.PENDING_REVIEW
-    assert withdrawn.evidence.supporting < active.evidence.supporting
-    (record,) = (
-        await lw.temporal.history(ReassessmentHistoryRequest(scope=SCOPE, artifact_id=active.id))
-    )[-1:]
-    assert (record.trigger, record.actor) == (ReassessmentTrigger.POLICY, "learnweave-retention")
+    assert withdrawn.changed_by == "learnweave-retention"
+    assert active.source_experience_ids[0] not in withdrawn.source_experience_ids
+    assert analysis not in withdrawn.evidence_ids
+    assert withdrawn.source_pattern_ids != active.source_pattern_ids
     report = await lw.evidence.assess(AssessEvidenceRequest(scope=SCOPE, subject_id=pattern_id))
     assert ExcludedEvidence(evidence_id=analysis, reason=ExclusionReason.WITHDRAWN) in (
         report.excluded
     )
     assert analysis not in {evidence.id for evidence in report.evidence}
     assert report.evidence
+    assert (await approve(lw, withdrawn)).status is KnowledgeStatus.ACTIVE
+
+
+async def test_knowledge_whose_pattern_is_retired_is_reassessed_for_review(
+    lw: LearnWeave, clock: Clock
+) -> None:
+    active = await active_procedure(lw, clock, evidence=False)
+    pattern_id = active.source_pattern_ids[0].split("@")[0]
+    clock.advance(minutes=1)
+
+    impact = await delete(lw, *active.source_experience_ids)
+
+    assert impact.retired_patterns == (pattern_id,)
+    withdrawn = await current(lw, active.id)
+    assert withdrawn.status is KnowledgeStatus.PENDING_REVIEW
+    assert withdrawn.source_pattern_ids == active.source_pattern_ids
+    (record,) = (
+        await lw.temporal.history(ReassessmentHistoryRequest(scope=SCOPE, artifact_id=active.id))
+    )[-1:]
+    assert (record.trigger, record.actor) == (ReassessmentTrigger.POLICY, "learnweave-retention")
+    assert record.reasons[0] == "source experiences were deleted: data_subject_request"
+
+
+async def test_rejected_knowledge_is_not_rebuilt_by_a_deletion(lw: LearnWeave) -> None:
+    pending = await pending_procedure(lw)
+    rejected = await lw.governance.review(
+        ReviewKnowledgeRequest(
+            scope=SCOPE,
+            artifact_id=pending.id,
+            expected_version=pending.version,
+            decision=ReviewDecision.REJECT,
+            principal="sre-lead",
+            reason="not our runbook",
+        )
+    )
+
+    impact = await delete(lw, pending.source_experience_ids[0])
+
+    assert impact.affected_artifacts == (pending.id,)
+    assert impact.revised_patterns
+    assert await current(lw, pending.id) == rejected
 
 
 async def test_repeating_a_deletion_changes_nothing(

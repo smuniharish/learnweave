@@ -15,11 +15,26 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `knowledge.retrieve` adds a result warning naming the context attributes
   whose absence excluded knowledge as `unknown_applicability`.
 - Governance guide: a recipe for a preference-specific policy.
+- Agent Skills for coding agents: `learnweave` for adding LearnWeave to an
+  application and `learnweave-extend` for writing detectors, repositories,
+  access policies, event sinks and model providers, each with an offline
+  setup or contract check and tested templates. Install them with
+  `npx skills add smuniharish/learnweave`.
 
 ### Fixed
 
 - Preference claims quote the stated preference and drop its trailing
   punctuation, instead of pasting a sentence into the middle of the claim.
+- Deleting an experience rebuilds knowledge whose pattern was recomputed from
+  the surviving experiences. The claim, evidence and confidence the reviewer
+  sees are current and the knowledge can be approved immediately; before, the
+  stale version could not be approved until the next learning run.
+- The default RetrievalLoom engine is created without a reranker, so a default
+  `LearnWeave()` no longer logs a `reranker_unavailable` warning when no
+  reranking model is installed.
+- An empty result from the default lexical engine carries a
+  `retrieval lexical_only` warning that explains why and how to get semantic
+  matching.
 
 ## [0.1.0] - 2026-12-17
 
@@ -240,8 +255,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The documentation stated that every example runs offline;
   `customer_support.py` uses a live endpoint when `LEARNWEAVE_LLM_*` is set.
 - Internal implementation and release notes were published with the user
-  documentation. They now live in `maintainers/`, outside the published site;
-  contributor setup and testing remain under Contributing.
+  documentation. They were removed from the site; contributor setup and
+  testing remain under Contributing.
 
 - Records declaring a `human` source could carry model-generated or
   model-extracted content, and a caller could record a decision under another

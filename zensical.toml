@@ -40,6 +40,13 @@ nav = [
     { "Troubleshooting" = "guides/troubleshooting.md" },
   ] },
   { "Examples" = "examples/index.md" },
+  { "Agent Skills" = [
+    "agent-skills/index.md",
+    { "learnweave" = "agent-skills/learnweave.md" },
+    { "learnweave-extend" = "agent-skills/learnweave-extend.md" },
+    { "Install in your agent" = "agent-skills/install.md" },
+    { "Evaluation" = "agent-skills/evaluation.md" },
+  ] },
   { "Security" = "security.md" },
   { "API reference" = [
     "api/index.md",

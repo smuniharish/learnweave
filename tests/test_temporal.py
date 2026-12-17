@@ -571,10 +571,13 @@ async def test_deleting_source_experiences_requires_review(lw: LearnWeave, clock
 
     assert impact.affected_patterns
     assert impact.affected_artifacts == (active.id,)
-    *_, record = await history(lw, active.id)
-    assert (record.trigger, record.decision) == (Trigger.POLICY, Decision.REVIEW_REQUIRED)
-    assert record.actor == "learnweave-retention"
-    assert record.reasons[0] == "source experiences were deleted: data_subject_request"
+    assert impact.revised_patterns
+    revised = await current(lw, active.id)
+    assert (revised.status, revised.changed_by) == (
+        KnowledgeStatus.PENDING_REVIEW,
+        "learnweave-retention",
+    )
+    assert not set(active.source_experience_ids[:2]) & set(revised.source_experience_ids)
 
 
 async def test_evidence_about_patterns_or_evidence_reaches_linked_knowledge(
