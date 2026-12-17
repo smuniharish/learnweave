@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "learnweave"
-version = "0.1.0"
+version = "0.2.0"
 description = "A framework-agnostic experience-learning system that transforms execution experience, feedback and validated evidence into reusable, context-aware knowledge."
 readme = "README.md"
 requires-python = ">=3.12,<3.15"
