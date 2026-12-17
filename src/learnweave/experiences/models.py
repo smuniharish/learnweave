@@ -8,7 +8,7 @@ from datetime import UTC
 from enum import StrEnum
 from typing import TYPE_CHECKING, Annotated, ClassVar, Self, override
 
-from pydantic import AwareDatetime, Field, StringConstraints, model_validator
+from pydantic import AwareDatetime, Field, PlainSerializer, StringConstraints, model_validator
 
 from learnweave.core.models import (
     Context,
@@ -33,6 +33,11 @@ if TYPE_CHECKING:
 
 Category = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]{0,63}$", strict=True)]
 """An extensible lowercase category such as ``tool_usage``."""
+
+Categories = Annotated[
+    frozenset[Category], PlainSerializer(sorted, return_type=list[str], when_used="json")
+]
+"""A category set; serialized sorted because set order varies with ``PYTHONHASHSEED``."""
 
 
 class ExperienceType(StrEnum):
@@ -252,7 +257,7 @@ class ExperienceInput(FrozenModel):
     """
 
     type: ExperienceType
-    categories: Annotated[frozenset[Category], Field(max_length=32)] = frozenset()
+    categories: Annotated[Categories, Field(max_length=32)] = frozenset()
     description: Text
     payload: Payload = {}
     occurred_at: AwareDatetime
@@ -302,7 +307,7 @@ class Experience(Record):
 
     KIND: ClassVar[str] = "experience"
     type: ExperienceType
-    categories: frozenset[Category]
+    categories: Categories
     description: Text
     payload: Payload
     occurred_at: AwareDatetime

@@ -18,7 +18,7 @@ compatibility: >-
   learnweave). The templates and scripts run offline and need no database
   driver.
 metadata:
-  version: "0.2.0"
+  version: "0.2.1"
   documentation: "https://learnweave.readthedocs.io"
 ---
 

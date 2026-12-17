@@ -18,7 +18,7 @@ compatibility: >-
   RetrievalLoom, Pydantic and httpx. scripts/verify_setup.py runs offline in
   the project's Python environment.
 metadata:
-  version: "0.2.0"
+  version: "0.2.1"
   documentation: "https://learnweave.readthedocs.io"
 ---
 

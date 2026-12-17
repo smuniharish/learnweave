@@ -4,6 +4,18 @@ All notable changes to LearnWeave are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-17
+
+### Fixed
+
+- Experience categories are serialized in sorted order, so an experience's
+  content digest no longer depends on `PYTHONHASHSEED`. Before this, ingesting
+  the same experience with two or more categories in another process could
+  create a second copy, or report `CONFLICT` when it had an `external_id`.
+  Experiences stored by 0.2.0 or earlier keep their original digest, so
+  ingesting one of them again can still be reported as `CONFLICT` once, or
+  stored once more when it has no `external_id`.
+
 ## [0.2.0] - 2026-12-17
 
 ### Added

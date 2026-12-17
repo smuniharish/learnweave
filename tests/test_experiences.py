@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import subprocess
+import sys
 from datetime import timedelta, timezone
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -55,7 +59,6 @@ from tests.support import (
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable
-    from pathlib import Path
 
     from learnweave import LearnWeave
     from learnweave.experiences import ExperienceView
@@ -211,6 +214,46 @@ async def test_ingest_is_idempotent_and_detects_conflicts(lw: LearnWeave) -> Non
     assert again.created == 0
     stored = await view(lw, first.items[0].experience_id)
     assert stored.experience.description == recovery(1).description
+
+
+_INGEST_IN_PROCESS = """
+import asyncio, sys
+from pathlib import Path
+from learnweave import Components, LearnWeave
+from learnweave.experiences import IngestExperiencesRequest
+from learnweave.repositories import SQLiteRepository
+from tests.support import SCOPE
+from tests.test_experiences import plain
+
+async def main():
+    lw = LearnWeave(components=Components(repository=SQLiteRepository(Path(sys.argv[1]))))
+    await lw.start()
+    item = plain(categories=frozenset({"feedback", "preference"}))
+    result = await lw.experiences.ingest(IngestExperiencesRequest(scope=SCOPE, experiences=(item,)))
+    await lw.close()
+    print(result.items[0].status.value)
+
+asyncio.run(main())
+"""
+
+
+def test_ingest_is_idempotent_across_processes_with_different_hash_seeds(
+    tmp_path: Path,
+) -> None:
+    # Seeds 0 and 1 iterate {"feedback", "preference"} in opposite orders.
+    database = tmp_path / "seeded.db"
+    statuses = [
+        subprocess.run(  # noqa: S603 - runs this interpreter on a fixed script
+            [sys.executable, "-c", _INGEST_IN_PROCESS, str(database)],
+            cwd=Path(__file__).parent.parent,
+            env={**os.environ, "PYTHONHASHSEED": seed},
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        for seed in ("0", "1")
+    ]
+    assert statuses == [IngestStatus.CREATED.value, IngestStatus.DUPLICATE.value]
 
 
 async def test_conflict_within_one_batch_keeps_the_first(lw: LearnWeave) -> None:
