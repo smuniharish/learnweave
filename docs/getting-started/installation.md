@@ -15,8 +15,8 @@ LearnWeave supports Python 3.12, 3.13 and 3.14.
     ```
 
 !!! note "Release status"
-    LearnWeave `0.1.0` is under development and has not been published to PyPI
-    yet. Until it is, install from a local checkout with `uv pip install .`.
+    LearnWeave `0.1.0` is released and available on PyPI. Install it with
+    either `uv add learnweave` or `pip install learnweave`.
 
 ## What gets installed
 

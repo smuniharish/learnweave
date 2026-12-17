@@ -1,22 +1,10 @@
-flowchart LR
-    req["Delete request<br/>scope, experience ids, reason"] --> auth{"Access policy<br/>DELETE allowed?"}
-    auth -- "no" --> denied["AccessDeniedError<br/>nothing changes"]
-    auth -- "yes" --> load["Read the complete<br/>surviving history"]
-    load -- "read failed" --> retry["Nothing committed<br/>repeat the request"]
-    subgraph tx["1. One transaction"]
-        direction TB
-        del["Remove experiences,<br/>observations, outcomes"]
-        tomb["Content-free tombstones<br/>and audit events"]
-        pat{"Affected pattern"}
-        rev["Revised<br/>recomputed support"]
-        ret["Retired<br/>no support left"]
-        pend["Pending reassessment<br/>history over the limit"]
-        del --> tomb --> pat
-        pat --> rev
-        pat --> ret
-        pat --> pend
+flowchart TB
+    req["Delete experiences, with a reason code"] --> auth{"Allowed?"}
+    auth -- "no" --> denied["Refused. Nothing changes."]
+    auth -- "yes" --> del["Content removed. A content-free tombstone is kept."]
+    del --> after
+    subgraph after["Then"]
+        direction LR
+        pat["Dependent patterns are re-checked against what remains."] --> know["Knowledge built on them is withdrawn for review."]
+        know ~~~ notify["Downstream systems are notified until they acknowledge."]
     end
-    load --> del
-    tx --> deliver["2. Deletion events<br/>delivered until acknowledged"]
-    deliver --> know["3. Derived knowledge withdrawn,<br/>evidence from deleted experiences<br/>no longer counts"]
-    pend -. "repeat the request<br/>or a complete discovery" .-> load

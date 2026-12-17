@@ -12,14 +12,10 @@ LearnWeave has no search or ranking of its own and no fallback path.
 
 ![Retrieval qualification](../assets/diagrams/retrieval-qualification.png){ .diagram }
 
-1. **Synchronize.** Active knowledge is written to a RetrievalLoom collection
-   as one document per artifact, at its current version, with its claim,
-   subject, conditions and steps as text. Anything no longer active is
-   removed. LearnWeave tracks what it indexed, at which version and in which
-   index instance.
+1. **Synchronize.** Active knowledge is kept in sync with a RetrievalLoom
+   collection at its current version. Anything no longer active is removed.
 2. **Search.** `knowledge.retrieve` sends the query to RetrievalLoom in the
-   request's scope, asking for more candidates than `top_k` so that
-   qualification can still fill the result.
+   request's scope.
 3. **Resolve.** Each hit is resolved against the authoritative ledger by
    artifact ID and version.
 4. **Qualify.** A hit is kept only if it is active, the indexed version is the
@@ -41,9 +37,8 @@ The index is a projection, never the source of truth.
 - A hit at an older version is excluded (`stale_index`) and re-synchronized.
 - A hit for knowledge that no longer exists is excluded (`not_found`) and
   removed from the index.
-- After a restart, LearnWeave detects that index state was recorded against a
-  different index instance and re-indexes the scope before the first
-  retrieval.
+- After a restart, LearnWeave re-indexes a scope whose index is new before its
+  first retrieval.
 - `knowledge.reconcile_index`, or a `reconcile` learning run, re-synchronizes a
   scope explicitly.
 

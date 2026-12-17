@@ -2,8 +2,7 @@
 
 ## Supported versions
 
-LearnWeave has not had its first release yet. Security fixes land on the
-`main` branch and, once releases exist, in the latest release only.
+Security fixes land on the `main` branch and the latest released version only.
 
 ## Reporting a vulnerability
 

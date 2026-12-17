@@ -63,6 +63,9 @@ new immutable version is written. Each version keeps:
 - A stability assessment that compares it with the previous version, and the
   drift between them.
 
+When a newer version replaces a pattern version, the older one becomes
+`superseded` and stays queryable as history.
+
 A historical run that reads the complete history retires patterns whose
 support has disappeared; their history stays queryable. When the history is
 larger than `limits.max_records_per_run`, discovery reads only the most recent

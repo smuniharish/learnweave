@@ -1,8 +1,11 @@
-flowchart LR
-    u["Untrusted experience text"] --> red["Redacted and<br/>quoted as data"]
-    red --> m["Model provider<br/>(optional)"]
-    m --> val["Local validation<br/>schema and facts preserved"]
-    val -- "valid" --> draft["Draft wording only<br/>provenance recorded"]
+flowchart TB
+    subgraph mcall["Model call"]
+        direction LR
+        u["Untrusted<br/>experience text"] --> red["Redacted and<br/>quoted as data"]
+        red --> m["Optional<br/>model provider"]
+    end
+    mcall --> val["Local validation:<br/>schema checked,<br/>facts preserved"]
+    val -- "valid" --> draft["Draft wording only,<br/>with provenance"]
     val -- "invalid or failed" --> det["Deterministic fallback"]
     draft --> gov["Evidence, governance and<br/>authorization still decide"]
     det --> gov

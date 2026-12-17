@@ -1,16 +1,10 @@
-sequenceDiagram
-    autonumber
-    participant C as Consumer
-    participant K as LearnWeave
-    participant R as RetrievalLoom
-    C->>K: RetrieveKnowledgeRequest(scope, query, context, policy)
-    K->>K: authorize, keep the scope's index in sync
-    K->>R: retrieval request in the caller's scope
-    R-->>K: ranked candidates
-    loop every candidate
-        K->>K: current version of active knowledge?
-        K->>K: in scope, temporally valid, applicable?
-        K->>K: meets the consumer policy?
+flowchart TB
+    q["Question:<br/>query, context and policy"] --> rl["RetrievalLoom<br/>ranks candidates"]
+    rl --> checks
+    subgraph checks["LearnWeave checks every candidate against its own records"]
+        direction LR
+        c1["Active and current"] ~~~ c2["Valid now and<br/>applicable here"]
+        c2 ~~~ c3["Meets the<br/>consumer's policy"]
     end
-    K-->>C: qualified knowledge, warnings and exclusions with reasons
-    Note over K,R: Relevance is not truth. Stale, revoked, expired, deleted<br/>or out-of-scope knowledge is never returned as qualified.
+    checks -- "passes every check" --> ok["Returned with freshness,<br/>applicability and warnings"]
+    checks -- "fails any check" --> ex["Excluded,<br/>with the reason"]

@@ -1,17 +1,11 @@
 stateDiagram-v2
     [*] --> DETECTED
-    DETECTED --> ANALYZED: stability and contradictions measured
-    ANALYZED --> ACCEPTED: support meets the type's policy
+    DETECTED --> ANALYZED: measured
+    ANALYZED --> ACCEPTED: enough support
     ACCEPTED --> ELIGIBLE_FOR_SYNTHESIS: no blocking contradiction
     ELIGIBLE_FOR_SYNTHESIS --> ANALYZED: drift or lost support
-    ANALYZED --> SUPERSEDED: a new version replaces it
-    ELIGIBLE_FOR_SYNTHESIS --> SUPERSEDED
-    ANALYZED --> RETIRED: no longer observed in the complete history
-    ELIGIBLE_FOR_SYNTHESIS --> RETIRED
-    ELIGIBLE_FOR_SYNTHESIS --> PENDING_REASSESSMENT: evidence deleted, history too large to reassess
-    ANALYZED --> PENDING_REASSESSMENT
-    PENDING_REASSESSMENT --> ANALYZED: complete reassessment
-    PENDING_REASSESSMENT --> ELIGIBLE_FOR_SYNTHESIS: complete reassessment
-    PENDING_REASSESSMENT --> RETIRED: survivors no longer support it
-    SUPERSEDED --> [*]
+    ELIGIBLE_FOR_SYNTHESIS --> PENDING_REASSESSMENT: supporting experiences deleted
+    PENDING_REASSESSMENT --> ANALYZED: reassessed
+    PENDING_REASSESSMENT --> RETIRED: support lost
+    ANALYZED --> RETIRED: no longer observed
     RETIRED --> [*]

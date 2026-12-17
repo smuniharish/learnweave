@@ -41,6 +41,7 @@
 /* Diagrams keep a white card so their colors read in both schemes. */
 .md-typeset img.diagram {
   display: block;
+  max-height: 40rem;
   margin: 1rem auto;
   padding: 0.6rem;
   border-radius: 0.6rem;

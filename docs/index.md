@@ -8,9 +8,13 @@ hide:
 
 # LearnWeave
 
-<p class="lw-tagline">A framework-agnostic experience-learning system that
-transforms execution experience, feedback and validated evidence into reusable,
-context-aware knowledge.</p>
+<p class="lw-tagline">Turn what your agents, people and workflows experience
+into knowledge you can trust, with the evidence, review and expiry that trust
+requires.</p>
+
+```bash
+pip install learnweave
+```
 
 [Get started](getting-started/index.md){ .md-button .md-button--primary }
 [Concepts](concepts/index.md){ .md-button }
@@ -25,11 +29,14 @@ what they learn is lost, or it is captured as notes nobody trusts: a fix that
 worked once, a guess that hardened into a rule, a runbook that quietly went out
 of date.
 
-LearnWeave treats knowledge as an **evidence-backed claim with context,
-applicability, temporal validity, provenance and a history of reassessment**. It
-records what happened, finds what recurs, proposes claims, weighs independent
-evidence, puts people in charge of what becomes authoritative, and keeps
-re-checking that knowledge as tools, suppliers and conditions change.
+Memory stores and RAG pipelines answer "what text is similar to this
+question?". LearnWeave answers "what do we actually know here, how well, and
+is it still true?". It treats knowledge as an **evidence-backed claim with
+context, applicability, temporal validity, provenance and a history of
+reassessment**. It records what happened, finds what recurs, proposes claims,
+weighs independent evidence, puts people in charge of what becomes
+authoritative, and keeps re-checking that knowledge as tools, suppliers and
+conditions change.
 
 <div class="grid cards" markdown>
 
@@ -61,9 +68,15 @@ re-checking that knowledge as tools, suppliers and conditions change.
 
     ---
 
-    RetrievalLoom ranks; LearnWeave decides. Every result is re-checked against
-    the authoritative record, so a stale index never resurrects revoked
-    knowledge.
+    RetrievalLoom ranks; LearnWeave decides. Every result is re-checked before
+    it is returned, so a stale index never brings back revoked knowledge.
+
+-   :material-lock-outline:{ .lg .middle } **Scoped and erasable**
+
+    ---
+
+    Tenant and namespace isolation, fail-closed access policies, and deletion
+    that withdraws what was learned from the deleted data.
 
 -   :material-feather:{ .lg .middle } **No infrastructure required**
 

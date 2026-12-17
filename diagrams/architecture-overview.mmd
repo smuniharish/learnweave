@@ -1,32 +1,27 @@
-flowchart LR
-    caller["Your application,<br/>agent or workflow"] --> facade["LearnWeave<br/>one validated request<br/>per operation"]
+flowchart TB
+    caller["Your application, agent or workflow"] --> lw
+    llm["Optional model provider:<br/>drafts wording only"] -.-> lw
+    store[("Storage:<br/>SQLite or your own")] --- lw
     subgraph lw["LearnWeave"]
-        direction LR
-        facade
-        subgraph learning["Learning"]
-            direction TB
-            exp["Experience collection"]
-            obs["Observations and outcomes"]
-            pat["Pattern discovery"]
-            syn["Knowledge synthesis"]
-            evid["Evidence and confidence"]
-            exp ~~~ obs ~~~ pat ~~~ syn ~~~ evid
+        direction TB
+        api["LearnWeave API"]
+        subgraph learning["Learn"]
+            direction LR
+            exp["Experiences, observations<br/>and outcomes"] --> pat["Pattern discovery"]
+            pat --> syn["Knowledge synthesis"]
+            syn --> evid["Evidence and confidence"]
         end
-        subgraph trust["Trust and upkeep"]
-            direction TB
-            gov["Governance and authorization"]
-            temp["Temporal reassessment"]
-            eval["Evaluation"]
-            gov ~~~ temp ~~~ eval
+        subgraph trust["Trust"]
+            direction LR
+            gov["Governance and review"] ~~~ temp["Temporal reassessment"]
+            temp ~~~ eval["Effectiveness evaluation"]
         end
         subgraph use["Use"]
-            direction TB
-            cons["Knowledge consumption<br/>and qualification"]
+            direction LR
+            cons["Qualified knowledge for each situation"]
         end
-        facade --> learning
-        facade --> trust
-        facade --> use
+        api --> learning
+        learning --> trust
+        trust --> use
     end
-    lw --> store[("Authoritative storage<br/>Repository contract")]
-    cons -- "retrieval requests" --> rl["RetrievalLoom<br/>retrieval and ranking"]
-    syn -. "drafts only" .-> llm["Model provider<br/>(optional)"]
+    use -- "search" --> rl["RetrievalLoom:<br/>retrieval and ranking"]

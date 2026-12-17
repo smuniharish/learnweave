@@ -4,11 +4,11 @@ All notable changes to LearnWeave are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.0] - 2026-12-17
 
 ### Added
 
-- Initial `0.1.0` development release of the `LearnWeave` facade, with an
+- Initial `0.1.0` release of the `LearnWeave` facade, with an
   async context manager and one validated request object per public operation.
 - Experience management: immutable experiences, observations and one canonical
   outcome per experience, with mandatory scope and provenance, idempotent
@@ -176,8 +176,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   decisions use exactly the evidence the report counts.
 - **Breaking:** custom repositories must implement `find_any` and `page`.
   Records stored before this change lack an index learning runs read and are
-  not loaded by them; the package was unreleased, so no migration is
-  provided.
+  not loaded by them; no migration is provided.
 - A human-authorship requirement rejects any model-derived provenance (a
   recorded model, model extraction or a model source), and model-derived
   evidence never counts as independent.

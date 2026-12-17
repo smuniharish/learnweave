@@ -34,8 +34,8 @@ The SQLite repository needs no additional dependency or server, and provides:
   Retry the operation after reading the current state.
 - **Idempotent inserts.** Re-inserting identical data under the same identifier
   is a no-op, and different data under it is a conflict.
-- **Responsive calls.** Database work runs off the event loop, one call at a
-  time, so concurrent operations on one instance are safe.
+- **Responsive calls.** Database work runs off the event loop, so concurrent
+  operations on one instance are safe.
 - **Write failures.** A full disk, a read-only file system or a locked file
   fails the operation with `StorageError` and nothing is written. The database
   stays usable once the cause is fixed.
@@ -119,13 +119,8 @@ outcomes, and keeps the learned state consistent in the same transaction:
   surviving history of the scope. If it still supports the pattern, the
   pattern gets a new version with the recomputed support; otherwise it is
   retired and can no longer be used for synthesis.
-- Every supporting and contradicting experience of a pattern is tracked, no
-  matter how many there are. A pattern shows at most 1,000 of each in
-  `experience_ids` and `counter_experience_ids`, but deleting any of its
-  experiences, including one not shown, finds the pattern. Patterns stored by
-  an earlier release whose lists reached that limit are treated as depending on
-  every experience in their scope until they are next revised, so no affected
-  pattern is missed.
+- Every experience a pattern depends on, supporting or contradicting, is
+  tracked, so deleting any of them always finds the pattern.
 - A pattern is never judged on part of the history. When more experiences
   survive than `limits.max_reassessment_records`, the affected patterns are
   marked `pending_reassessment` instead: they keep their content, cannot be
@@ -160,8 +155,8 @@ A deletion keeps only what is needed to make it permanent and accountable:
   tend to repeat the content being erased.
 - **The actor** is the request's principal, which should be a pseudonymous
   account or service identifier. A principal that looks like an e-mail address
-  is stored only as a stable pseudonym (`pseudonym:` followed by a SHA-256
-  prefix), and a request without a principal is attributed to `learnweave`.
+  is stored only as a stable pseudonym, and a request without a principal is
+  attributed to `learnweave`.
 - **The audit trail** gets one `experience.deleted` audit event per
   experience, with the same reason code and actor and no content. Log
   messages contain identifiers and counts only.
@@ -225,14 +220,11 @@ small on purpose:
 - `find` filters by kind, scope and one indexed field value.
 - `find_any` returns, ordered by identifier and once each, the records having
   any of several values of one indexed field.
-- `page` returns at most `limit` records ordered by one indexed field value and
-  then identifier, both descending, starting strictly below a
-  `(value, identifier)` cursor and stopping at a lower bound. LearnWeave reads
-  long histories this way, page by page, so no page has to hold the whole
-  history.
+- `page` returns a bounded page of records in descending order of one indexed
+  field, so long histories are read page by page and never held in memory at
+  once.
 
-A PostgreSQL implementation needs one table and one index table, which is
-roughly what the SQLite repository does, and declares
+A durable implementation, for example on PostgreSQL, declares
 `Durability.DURABLE`:
 
 ```python
@@ -254,18 +246,13 @@ closes it. See [Lifecycle and ownership](#lifecycle-and-ownership).
 
 `async with LearnWeave(...)` calls `start` and `close`; you may also call them
 yourself. Both are safe to call concurrently and repeatedly, and
-`LearnWeave.state` reports a `LifecycleState`:
+`LearnWeave.state` reports the current `LifecycleState`.
 
-![Instance lifecycle](../assets/diagrams/instance-lifecycle.png){ .diagram }
-
-- A failed or cancelled `start` releases everything it opened before the error
-  propagates, so `start` can be retried. If that release also fails, the next
-  `start` retries it first.
-- `close` waits for a running `start`, rejects new operations with
-  `ClosedError`, and attempts every release even when one fails. Cancellation
-  never interrupts a release midway. When a release fails, the first error is
-  raised with the others attached as notes, the state is `cleanup_pending`, and
-  calling `close` again retries only what is still open.
+- A failed or cancelled `start` releases what it opened, so `start` can be
+  retried.
+- `close` rejects new operations with `ClosedError` and releases every
+  resource. If a release fails, the error is raised and calling `close` again
+  retries what is still open.
 - A closed instance cannot be started again; create a new one.
 
 LearnWeave closes only what it owns:
