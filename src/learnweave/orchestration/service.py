@@ -8,6 +8,7 @@ never undoes stored experience or knowledge. This is not a workflow engine.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from datetime import UTC, timedelta
 from enum import StrEnum
@@ -135,6 +136,19 @@ class LearningRun(Record):
         return index_of(status=self.status.value, kind=self.kind.value)
 
 
+class RunLease(Record):
+    """Durable lease that admits one learning run per scope across instances.
+
+    Attributes:
+        holder: Random token of the attempt holding the lease.
+        expires_at: When the lease lapses; released leases expire at release time.
+    """
+
+    KIND: ClassVar[str] = "learning_lease"
+    holder: str
+    expires_at: AwareDatetime
+
+
 class RunLearningRequest(Request):
     """Start, or resume, a learning run.
 
@@ -174,10 +188,11 @@ class ListRunsRequest(Request):
     limit: Annotated[int, Field(ge=1, le=1_000)] = 50
 
 
-_Stage = tuple[str, "Callable[[], Awaitable[dict[str, int]]]", tuple[str, ...]]
+_Stage = tuple[str, "Callable[[], Awaitable[dict[str, int] | StageResult]]", tuple[str, ...]]
 _FINISHED = frozenset({RunStatus.COMPLETED, RunStatus.PARTIAL})
 # Margin past the run timeout for the owner to record its result.
 _LEASE_GRACE = timedelta(seconds=30)
+_LEASE_ID = "scope"
 
 
 class OrchestrationService:
@@ -203,37 +218,99 @@ class OrchestrationService:
     async def run(self, request: RunLearningRequest) -> LearningRun:
         """Run the stages of ``request.kind`` under the run timeout.
 
-        Runs in the same scope are serialized. Cancellation is recorded and
-        re-raised; a timeout ends the run as partial or failed.
+        Runs in the same scope are serialized on this instance, and across
+        instances sharing the storage by a durable scope lease that expires
+        shortly after the run timeout. Progress is saved after each stage.
+        Cancellation is recorded and re-raised; a timeout ends the run as
+        partial or failed.
+
+        Raises:
+            ConflictError: Another instance is running a learning run in the
+                scope. Repeating an idempotency key returns that run instead.
         """
         runtime = self._runtime
         await runtime.authorize(request.principal, request.scope, Action.LEARN, "learning.run")
         lock = self._locks.setdefault(request.scope.key, asyncio.Lock())
         async with lock:
-            run, execute = await self._open(request)
-            if not execute:
-                return run
-            stages: list[StageResult] = []
+            lease = await self._acquire(request.scope)
+            if lease is None:
+                existing = await self._existing(request)
+                if existing is not None:
+                    return existing
+                raise ConflictError("another learning run is in progress in this scope")
             try:
-                async with asyncio.timeout(runtime.config.limits.run_timeout):
-                    for name, operation, needs in self._plan(request):
-                        stages.append(await self._stage(name, operation, needs, stages))
-                status = _status(stages)
-            except TimeoutError:
-                stages.append(
-                    StageResult(
-                        name="timeout", status=StageStatus.FAILED, detail="run timeout exceeded"
+                return await self._execute(request)
+            finally:
+                await asyncio.shield(self._release(*lease))
+
+    async def _execute(self, request: RunLearningRequest) -> LearningRun:
+        runtime = self._runtime
+        run, execute = await self._open(request)
+        if not execute:
+            return run
+        stages: list[StageResult] = []
+        try:
+            async with asyncio.timeout(runtime.config.limits.run_timeout):
+                for name, operation, needs in self._plan(request):
+                    stages.append(await self._stage(name, operation, needs, stages))
+                    checkpoint = run.evolve(stages=tuple(stages), revision=run.revision + 1)
+                    await runtime.store.commit(
+                        [Store.put(checkpoint, expected_revision=run.revision)]
                     )
+                    run = checkpoint
+            status = _status(stages)
+        except TimeoutError:
+            stages.append(
+                StageResult(
+                    name="timeout", status=StageStatus.FAILED, detail="run timeout exceeded"
                 )
-                status = (
-                    RunStatus.PARTIAL
-                    if any(s.status is StageStatus.COMPLETED for s in stages)
-                    else RunStatus.FAILED
-                )
-            except asyncio.CancelledError:
-                await asyncio.shield(self._finish(run, stages, RunStatus.CANCELLED))
-                raise
-            return await self._finish(run, stages, status)
+            )
+            status = (
+                RunStatus.PARTIAL
+                if any(s.status is StageStatus.COMPLETED for s in stages)
+                else RunStatus.FAILED
+            )
+        except asyncio.CancelledError:
+            await asyncio.shield(self._finish(run, stages, RunStatus.CANCELLED))
+            raise
+        return await self._finish(run, stages, status)
+
+    async def _acquire(self, scope: Scope) -> tuple[RunLease, int] | None:
+        """Take the scope's run lease unless a live one is held; return it with its revision."""
+        store = self._runtime.store
+        found = await store.get_with_revision(RunLease, scope, _LEASE_ID)
+        if found is not None and self._runtime.clock() < found[0].expires_at:
+            return None
+        revision = 0 if found is None else found[1]
+        lease = RunLease(
+            id=_LEASE_ID, scope=scope, holder=new_id("lease"), expires_at=self._lease()
+        )
+        try:
+            await store.commit([Store.put(lease, expected_revision=revision)])
+        except ConflictError:
+            return None
+        return lease, revision + 1
+
+    async def _release(self, lease: RunLease, revision: int) -> None:
+        # A failed release only delays the next run until the lease expires.
+        with contextlib.suppress(LearnWeaveError):
+            await self._runtime.store.commit(
+                [
+                    Store.put(
+                        lease.evolve(expires_at=self._runtime.clock()), expected_revision=revision
+                    )
+                ]
+            )
+
+    async def _existing(self, request: RunLearningRequest) -> LearningRun | None:
+        """Return the run an idempotency key already names, if any."""
+        if request.idempotency_key is None:
+            return None
+        run_id = stable_id("run", request.scope.key, request.idempotency_key)
+        run = await self._runtime.store.get(LearningRun, request.scope, run_id)
+        if run is not None:
+            _require_same(run, _identity(request, request.principal or request.actor))
+        return run
 
     async def get(self, request: GetRunRequest) -> LearningRun:
         """Return one run."""
@@ -338,16 +415,26 @@ class OrchestrationService:
         self, run: LearningRun, stages: list[StageResult], status: RunStatus
     ) -> LearningRun:
         runtime = self._runtime
-        finished = run.evolve(
+        # A timeout or cancellation may race a successful checkpoint commit.
+        # Finalize only the current attempt, without trusting our last revision.
+        latest = await runtime.store.get_with_revision(LearningRun, run.scope, run.id)
+        if (
+            latest is None
+            or latest[0].attempts != run.attempts
+            or latest[0].status is not RunStatus.RUNNING
+        ):
+            raise ConflictError("the learning run is no longer owned by this attempt")
+        current, revision = latest
+        finished = current.evolve(
             status=status,
             stages=tuple(stages),
             finished_at=runtime.clock(),
             lease_expires_at=None,
-            revision=run.revision + 1,
+            revision=revision + 1,
         )
         await runtime.store.commit(
             [
-                Store.put(finished, expected_revision=run.revision),
+                Store.put(finished, expected_revision=revision),
                 runtime.audit(
                     run.scope,
                     subject_kind="learning_run",
@@ -358,15 +445,22 @@ class OrchestrationService:
                 ),
             ]
         )
+        assert finished.finished_at is not None
         await runtime.emit(
-            "learning.run_finished", run.scope, run.id, status=status.value, kind=run.kind.value
+            "learning.run_finished",
+            run.scope,
+            run.id,
+            status=status.value,
+            kind=run.kind.value,
+            attempts=finished.attempts,
+            duration_seconds=max(0.0, (finished.finished_at - run.started_at).total_seconds()),
         )
         return finished
 
     async def _stage(
         self,
         name: str,
-        operation: Callable[[], Awaitable[dict[str, int]]],
+        operation: Callable[[], Awaitable[dict[str, int] | StageResult]],
         needs: tuple[str, ...],
         done: list[StageResult],
     ) -> StageResult:
@@ -380,24 +474,25 @@ class OrchestrationService:
                 name=name, status=StageStatus.SKIPPED, detail=f"requires {', '.join(blocked)}"
             )
         try:
-            counts = await operation()
+            outcome = await operation()
         except LearnWeaveError as error:
             logger.warning(
                 "learning stage failed", extra={"stage": name, "error": type(error).__name__}
             )
             return StageResult(name=name, status=StageStatus.FAILED, detail=type(error).__name__)
-        return StageResult(name=name, status=StageStatus.COMPLETED, counts=counts)
+        if isinstance(outcome, StageResult):
+            return outcome
+        return StageResult(name=name, status=StageStatus.COMPLETED, counts=outcome)
 
     def _plan(self, request: RunLearningRequest) -> list[_Stage]:
         scope, actor = request.scope, request.principal or request.actor
-        changed: list[str] = []
 
         async def authorize(action: Action, operation: str) -> None:
             # Stages that call internal services check the run's principal here,
             # so a run never performs more than its caller may do directly.
             await self._runtime.authorize(request.principal, scope, action, operation)
 
-        async def discover() -> dict[str, int]:
+        async def discover() -> dict[str, int] | StageResult:
             historical = request.kind is RunKind.HISTORICAL
             result = await self._patterns.discover(
                 DiscoverPatternsRequest(
@@ -408,17 +503,25 @@ class OrchestrationService:
                     principal=request.principal,
                 )
             )
-            changed.extend(result.changed)
-            return {
+            counts = {
+                "analysed_experiences": result.analysed_experiences,
                 "created": len(result.created),
                 "updated": len(result.updated),
                 "unchanged": len(result.unchanged),
                 "retired": len(result.retired),
             }
+            if not result.complete:
+                return StageResult(
+                    name="discover",
+                    status=StageStatus.FAILED,
+                    counts=counts,
+                    detail="range exceeds max_records_per_run; no patterns were changed",
+                )
+            return counts
 
         async def reassess_patterns() -> dict[str, int]:
             await authorize(Action.LEARN, "temporal.reassess")
-            result = await self._temporal.on_patterns(scope, changed, actor)
+            result = await self._temporal.on_patterns(scope, None, actor)
             return {"reassessed": len(result.reassessments), "changed": len(result.changed)}
 
         async def synthesize() -> dict[str, int]:
@@ -435,21 +538,25 @@ class OrchestrationService:
             }
 
         async def reassess_all() -> dict[str, int]:
+            # Each batch stores its progress, so a timed-out or interrupted run
+            # leaves the sweep for the next reassessment run to continue.
             await authorize(Action.LEARN, "temporal.reassess")
-            result = await self._temporal.run(
-                await self._ledger.find(scope),
-                ReassessmentTrigger.POLICY,
-                "scheduled reassessment",
-                actor=actor,
-            )
-            return {"reassessed": len(result.reassessments), "changed": len(result.changed)}
+            reassessed = changed = batches = 0
+            while True:
+                result = await self._temporal.sweep(
+                    scope, ReassessmentTrigger.POLICY, "scheduled reassessment", actor=actor
+                )
+                batches += 1
+                reassessed += len(result.reassessments)
+                changed += len(result.changed)
+                if result.complete:
+                    return {"reassessed": reassessed, "changed": changed, "batches": batches}
 
         async def temporal_review() -> dict[str, int]:
-            from learnweave.temporal.service import DueReviewsRequest
-
             await authorize(Action.LEARN, "temporal.reassess")
-            due = await self._temporal.due(
-                DueReviewsRequest(scope=scope, principal=request.principal, limit=10_000)
+            await authorize(Action.READ, "temporal.due")
+            due = await self._temporal.due_batch(
+                scope, limit=self._runtime.config.limits.max_reassessment_records
             )
             artifacts = [
                 artifact
@@ -461,14 +568,22 @@ class OrchestrationService:
             )
             return {"due": len(due), "changed": len(result.changed)}
 
-        async def index() -> dict[str, int]:
+        async def index() -> dict[str, int] | StageResult:
             await authorize(Action.MAINTAIN, "knowledge.reconcile")
             report = await self._consumption.reconcile_scope(scope)
-            return {
+            counts = {
                 "indexed": len(report.indexed),
                 "removed": len(report.removed),
                 "failed": len(report.failed),
             }
+            if report.failed:
+                return StageResult(
+                    name="index",
+                    status=StageStatus.FAILED,
+                    counts=counts,
+                    detail="index synchronization incomplete; reconciliation can retry",
+                )
+            return counts
 
         plans: dict[RunKind, list[_Stage]] = {
             RunKind.INCREMENTAL: [

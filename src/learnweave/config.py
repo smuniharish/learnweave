@@ -49,13 +49,16 @@ class OperationLimits(FrozenModel):
         retry: Retry policy for external calls.
         max_batch_size: Most items accepted by one batch request.
         max_records_per_run: Most experiences analysed by one learning run;
-            a discovery over a longer history analyses the newest ones and
-            reports that its analysis was incomplete.
+            a discovery over a larger range reports incomplete without
+            publishing patterns from the truncated population.
         max_reassessment_records: Most surviving experiences a deletion
             holds in memory to recompute affected patterns from the complete
             surviving history. When more survive, the affected patterns are
             left pending reassessment instead of being judged on part of the
             history; repeating the deletion with a higher bound completes it.
+            Also bounds the artifacts in explicit reassessment requests, the
+            batch size of scheduled reassessment sweeps and the number of
+            artifacts a due-review scan returns.
     """
 
     max_concurrency: Annotated[int, Field(ge=1, le=256)] = 8

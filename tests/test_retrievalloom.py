@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import pytest
 import retrievalloom
 from retrievalloom import EngineSetup, RetrievalEngine
-from retrievalloom.domain.records import ErrorInfo
+from retrievalloom.domain.records import ErrorInfo, IngestOutcome
 
 from learnweave import RetrievalIntegrationError
 from learnweave.config import OperationLimits, RetryPolicy
@@ -112,6 +112,35 @@ async def test_owned_engine_lifecycle(
     await index.close()
 
 
+@pytest.mark.parametrize(
+    ("operation", "engine_method"), [("start", "initialize"), ("close", "close")]
+)
+async def test_owned_engine_lifecycle_does_not_retry_transient_failures(
+    monkeypatch: pytest.MonkeyPatch, operation: str, engine_method: str
+) -> None:
+    index = RetrievalLoomIndex(CALLER, "knowledge")
+    if operation == "close":
+        await index.start()
+    calls = 0
+
+    async def failing() -> None:
+        nonlocal calls
+        calls += 1
+        raise retrievalloom.BackendUnavailableError("private details")
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(index._engine, engine_method, failing)
+            with pytest.raises(
+                RetrievalIntegrationError, match="BackendUnavailableError"
+            ) as raised:
+                await getattr(index, operation)()
+        assert calls == 1
+        assert raised.value.retryable is False
+    finally:
+        await index.close()
+
+
 async def test_caller_engine_is_neither_initialized_nor_closed(
     engine: RetrievalEngine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -188,8 +217,43 @@ async def test_documents_rejected_by_ingestion_raise(
         return report.model_copy(update={"documents": documents})
 
     monkeypatch.setattr(engine, "ingest", rejecting)
-    with pytest.raises(RetrievalIntegrationError, match="1 documents were not indexed"):
+    with pytest.raises(RetrievalIntegrationError, match="1 documents were not indexed") as raised:
         await index.upsert(SCOPE, [artifact])
+    assert raised.value.retryable is False
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        RuntimeError("private details"),
+        retrievalloom.BackendError("private details", retryable=True),
+        retrievalloom.BackendTimeoutError("private details", retryable=False),
+        retrievalloom.OperationCancelledError("private details", retryable=True),
+        RetrievalIntegrationError("engine", "private details", retryable=True),
+    ],
+)
+async def test_unclassified_or_nonretryable_search_errors_are_sanitized_and_not_retried(
+    index: RetrievalLoomIndex,
+    engine: RetrievalEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: Exception,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    calls = 0
+
+    async def failing(request: retrievalloom.RetrievalRequest) -> retrievalloom.RetrievalResult:
+        nonlocal calls
+        calls += 1
+        raise failure
+
+    monkeypatch.setattr(engine, "retrieve", failing)
+    with pytest.raises(RetrievalIntegrationError) as raised:
+        await index.search(SCOPE, QUERY, top_k=1, knowledge_types=EVERY_TYPE)
+    assert calls == 1
+    assert raised.value.retryable is False
+    assert type(failure).__name__ in str(raised.value)
+    assert "private details" not in str(raised.value)
+    assert "private details" not in caplog.text
 
 
 async def test_permanent_engine_errors_are_not_retried(
@@ -202,7 +266,7 @@ async def test_permanent_engine_errors_are_not_retried(
 
     async def invalid(request: object) -> None:
         calls.append(request)
-        raise retrievalloom.ValidationError("bad request with private details")
+        raise retrievalloom.ValidationError("bad request with private details", retryable=True)
 
     monkeypatch.setattr(engine, "ingest", invalid)
     with pytest.raises(RetrievalIntegrationError) as raised:
@@ -212,7 +276,39 @@ async def test_permanent_engine_errors_are_not_retried(
     assert len(calls) == 1
 
 
-async def test_transient_engine_errors_are_retried(
+async def test_ingest_retried_after_a_committed_timeout_is_replayed_not_rewritten(
+    index: RetrievalLoomIndex,
+    engine: RetrievalEngine,
+    artifact: KnowledgeArtifact,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ingest = engine.ingest
+    requests: list[retrievalloom.IngestionRequest] = []
+    outcomes: list[IngestOutcome] = []
+
+    async def commit_before_failure(
+        request: retrievalloom.IngestionRequest,
+    ) -> retrievalloom.IngestReport:
+        requests.append(request)
+        report = await ingest(request)
+        outcomes.extend(result.outcome for result in report.documents)
+        if len(requests) == 1:
+            raise retrievalloom.BackendTimeoutError("private details")
+        return report
+
+    monkeypatch.setattr(engine, "ingest", commit_before_failure)
+    await index.upsert(SCOPE, [artifact])
+
+    assert requests[0] is requests[1]
+    assert outcomes[1] is IngestOutcome.REPLAYED
+    await index.upsert(SCOPE, [artifact])
+    assert requests[2].documents[0].appearance_id != requests[0].documents[0].appearance_id
+    assert outcomes[2] is not IngestOutcome.REPLAYED
+    outcome = await index.search(SCOPE, QUERY, top_k=1, knowledge_types=EVERY_TYPE)
+    assert [hit.artifact_id for hit in outcome.hits] == [artifact.id]
+
+
+async def test_transient_delete_errors_can_replay_a_committed_delete(
     index: RetrievalLoomIndex,
     engine: RetrievalEngine,
     artifact: KnowledgeArtifact,
@@ -220,13 +316,49 @@ async def test_transient_engine_errors_are_retried(
 ) -> None:
     delete = engine.delete
     calls: list[object] = []
+    await index.upsert(SCOPE, [artifact])
 
     async def flaky(request: retrievalloom.DeleteRequest) -> retrievalloom.DeleteReport:
         calls.append(request)
+        report = await delete(request)
         if len(calls) == 1:
             raise ConnectionError("reset")
-        return await delete(request)
+        assert report.already_deleted == (artifact.id,)
+        return report
 
     monkeypatch.setattr(engine, "delete", flaky)
     await index.remove(SCOPE, [artifact.id])
     assert len(calls) == 2
+
+
+async def test_active_ids_pages_through_active_documents_only(
+    index: RetrievalLoomIndex,
+    artifact: KnowledgeArtifact,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("learnweave.integrations.retrievalloom._LIST_PAGE", 1)
+    ids = ["kn_a", "kn_b", "kn_c"]
+    await index.upsert(SCOPE, [artifact.evolve(id=aid) for aid in ids])
+    await index.remove(SCOPE, ["kn_b"])
+
+    assert await index.active_ids(SCOPE) == {"kn_a", "kn_c"}
+    assert await index.active_ids(OTHER_SCOPE) == frozenset()
+
+
+async def test_transient_retrievalloom_timeout_is_retried_on_search(
+    index: RetrievalLoomIndex, engine: RetrievalEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    retrieve = engine.retrieve
+    calls = 0
+
+    async def flaky(request: retrievalloom.RetrievalRequest) -> retrievalloom.RetrievalResult:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise retrievalloom.OperationTimeoutError("private details")
+        return await retrieve(request)
+
+    monkeypatch.setattr(engine, "retrieve", flaky)
+    outcome = await index.search(SCOPE, QUERY, top_k=1, knowledge_types=EVERY_TYPE)
+    assert outcome.status == "empty"
+    assert calls == 2

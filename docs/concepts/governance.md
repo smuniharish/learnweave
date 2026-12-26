@@ -64,6 +64,10 @@ all, because pattern detection separately requires two independent sources
 | `reject` | `rejected`, which is terminal. |
 | `return` | Back to `assessed` for more evidence. |
 
+Critical contradictions block approval, activation and automatic routing into
+use when the matched policy enables that safeguard. Explicit activation
+re-checks the evidence even if a reviewer approved it earlier.
+
 Every review gives a reason and passes the `expected_version` it was based on.
 A decision about an outdated version is refused with `ConflictError`, so a
 reviewer never approves something they did not see. Approval and activation

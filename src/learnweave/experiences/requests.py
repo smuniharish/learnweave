@@ -292,6 +292,10 @@ class DeletionImpact(FrozenModel):
         events_pending: ``experience.deleted`` events of this request that the
             event sink has not acknowledged yet; retry them with
             ``deliver_deletion_events``.
+        index_erasure_pending: Affected knowledge whose earlier versions could
+            not be erased from the retrieval index. The deletion stays
+            unresolved, the knowledge is withheld from retrieval, and
+            repeating the deletion retries the erasure.
     """
 
     deleted: tuple[str, ...]
@@ -303,6 +307,68 @@ class DeletionImpact(FrozenModel):
     retired_patterns: tuple[str, ...] = ()
     pending_patterns: tuple[str, ...] = ()
     events_pending: tuple[str, ...] = ()
+    index_erasure_pending: tuple[str, ...] = ()
+
+
+class VerifyErasureRequest(Request):
+    """Check what remains of a deleted experience.
+
+    Attributes:
+        scope: Scope of the experience.
+        experience_id: Deleted experience, by LearnWeave identifier.
+    """
+
+    scope: Scope
+    experience_id: Identifier
+
+
+_UNVERIFIED = (
+    "backups and replicas of the storage",
+    "copies a model provider retained from prompts",
+    "consumers of experience.deleted events",
+    "documents written to RetrievalLoom outside LearnWeave",
+)
+
+
+class ErasureReport(FrozenModel):
+    """What LearnWeave can verify about the erasure of one deleted experience.
+
+    Attributes:
+        experience_id: The deleted experience.
+        tombstone: Whether a deletion was recorded for it.
+        source_records: Experience, observation and outcome records still stored.
+        resolved: Whether derived patterns and knowledge were fully reassessed
+            and their earlier versions erased from the retrieval index.
+        index_residue: Inactive derived knowledge the retrieval index still
+            held; the check erased it.
+        index_unverified: Whether the retrieval index could not be checked.
+        retained_evidence: Evidence that keeps the experience identifier, but
+            no experience content, so it no longer counts.
+        events_pending: ``experience.deleted`` events not yet acknowledged.
+        unverified: Copies outside what LearnWeave stores and can check.
+    """
+
+    experience_id: str
+    tombstone: bool
+    source_records: int
+    resolved: bool
+    index_residue: tuple[str, ...] = ()
+    index_unverified: bool = False
+    retained_evidence: tuple[str, ...] = ()
+    events_pending: tuple[str, ...] = ()
+    unverified: tuple[str, ...] = _UNVERIFIED
+
+    @property
+    def complete(self) -> bool:
+        """Return whether every copy LearnWeave can check is gone or settled."""
+        return (
+            self.tombstone
+            and self.source_records == 0
+            and self.resolved
+            and not self.index_residue
+            and not self.index_unverified
+            and not self.events_pending
+        )
 
 
 class DeletionEventsRequest(Request):

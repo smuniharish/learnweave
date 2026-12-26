@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
-from typing import TYPE_CHECKING, Any
+from datetime import UTC, datetime, timedelta, timezone
+from typing import TYPE_CHECKING, Any, override
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pytest
 from pydantic import ValidationError
 
 from learnweave.core import Provenance, SourceKind
-from learnweave.core.models import CollectionMethod, ModelProvenance, RiskLevel, Volatility
+from learnweave.core.models import (
+    CollectionMethod,
+    ModelProvenance,
+    RiskLevel,
+    Volatility,
+    fingerprint,
+)
+from learnweave.errors import ConflictError
 from learnweave.evidence import (
     AssessEvidenceRequest,
     EffectDirection,
@@ -22,8 +30,10 @@ from learnweave.evidence import (
     Statistic,
 )
 from learnweave.evidence.models import (
+    ANALYSIS_SOURCE,
     ExclusionReason,
     OutcomePolarity,
+    PendingEvidenceReview,
     assess_evidence,
     canonical_evidence,
     claim_confidence,
@@ -35,10 +45,17 @@ from learnweave.evidence.models import (
     wilson_interval,
 )
 from learnweave.experiences import VerificationStatus
-from tests.support import SCOPE, START, active_procedure, provenance
+from learnweave.repositories.base import Store
+from learnweave.repositories.memory import InMemoryRepository
+from learnweave.temporal.assessment import assess_freshness, schedule
+from tests.support import SCOPE, START, RacingRepository, active_procedure, current, provenance
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from learnweave import LearnWeave
+    from learnweave.repositories.base import Operation, Record
+    from tests.conftest import Factory
     from tests.support import Clock
 
 NOW = START + timedelta(days=2)
@@ -158,6 +175,15 @@ def test_a_later_rejection_of_the_same_evidence_removes_it() -> None:
     assert assess(accepted, rejected).supporting == 0
 
 
+def test_conflicting_simultaneous_decisions_do_not_depend_on_record_id() -> None:
+    rejected = record(1, verification=VerificationStatus.REJECTED)
+    accepted = record(2, verification=VerificationStatus.VERIFIED)
+
+    assert canonical_evidence([accepted, rejected]).counted == ()
+    later_accepted = accepted.evolve(recorded_at=NOW + timedelta(seconds=1))
+    assert assess(rejected, later_accepted).verified_share == 1
+
+
 def test_a_later_critical_report_of_the_same_contradiction_is_not_lost() -> None:
     against: dict[str, Any] = {"relation": EvidenceRelation.CONTRADICTS, "statistic": None}
     minor = record(1, **against, severity=RiskLevel.LOW)
@@ -195,6 +221,33 @@ def test_duplicate_statistics_do_not_inflate_confidence() -> None:
 
     assert repeated == alone
     assert assess(*copies).sample_size == 8
+
+
+def test_observation_copies_count_once_across_timezone_offsets() -> None:
+    original = record(1)
+    local = record(2, observed_at=NOW.astimezone(timezone(timedelta(hours=-5))))
+    data = local.model_dump(mode="json")
+    legacy = local.evolve(
+        content_fingerprint=fingerprint(
+            [
+                data["relation"],
+                data["summary"],
+                data["statistic"],
+                data["trend"],
+                data["origin_sources"],
+                data["context"],
+                data["observed_at"],
+            ]
+        )
+    )
+
+    assert original.content_fingerprint == local.content_fingerprint
+    assessment = assess(original, legacy)
+    assert (assessment.supporting, assessment.duplicates_ignored, assessment.sample_size) == (
+        1,
+        1,
+        40,
+    )
 
 
 def test_independent_origins_strengthen_evidence() -> None:
@@ -522,6 +575,105 @@ async def test_recording_is_idempotent_and_triggers_reassessment(
     assert again.evidence[0].recorded_at == first.evidence[0].recorded_at
     report = await lw.evidence.assess(AssessEvidenceRequest(scope=SCOPE, subject_id=active.id))
     assert [e.id for e in report.evidence] == [first.evidence[0].id]
+
+
+async def test_overlapping_evidence_batches_keep_the_winners_timestamp(
+    make: Factory, clock: Clock
+) -> None:
+    repository = RacingRepository()
+    lw = await make(repository=repository)
+    shared = item()
+    unique = item(summary="Separate observation")
+    first_attempt_at = clock()
+
+    async def competitor() -> object:
+        clock.advance(seconds=1)
+        return await lw.evidence.record(RecordEvidenceRequest(scope=SCOPE, evidence=(shared,)))
+
+    repository.race = (Evidence.KIND, competitor)
+    result = await lw.evidence.record(
+        RecordEvidenceRequest(scope=SCOPE, evidence=(shared, unique, shared))
+    )
+    won, added, repeated = result.evidence
+    assert won == repeated
+    assert won.recorded_at == clock()
+    assert added.recorded_at == first_attempt_at
+    report = await lw.evidence.assess(AssessEvidenceRequest(scope=SCOPE, subject_id="kn-1"))
+    assert {e.id for e in report.evidence} == {won.id, added.id}
+    assert report.assessment.duplicates_ignored == 0
+
+
+@pytest.mark.parametrize("winner", ["different", "review-only"])
+async def test_evidence_conflicting_with_a_different_winner_is_refused(
+    make: Factory, winner: str
+) -> None:
+    class Hijacked(InMemoryRepository):
+        """Commits a different record under the evidence id before the first evidence write."""
+
+        armed = True
+
+        @override
+        async def commit(self, operations: Sequence[Operation]) -> None:
+            if self.armed and any(op.kind == Evidence.KIND for op in operations):
+                self.armed = False
+                (evidence_id,) = {op.id for op in operations if op.kind == Evidence.KIND}
+                rival: Record = (
+                    Evidence.from_input(evidence_id, SCOPE, item(summary="Tampered"), NOW)
+                    if winner == "different"
+                    else PendingEvidenceReview(id=evidence_id, scope=SCOPE, subject_ids=("kn-2",))
+                )
+                await super().commit([Store.insert(rival)])
+            await super().commit(operations)
+
+    lw = await make(repository=Hijacked())
+
+    with pytest.raises(ConflictError):
+        await lw.evidence.record(RecordEvidenceRequest(scope=SCOPE, evidence=(item(),)))
+
+
+async def test_pattern_analysis_source_name_alone_does_not_exclude_evidence(
+    lw: LearnWeave, clock: Clock
+) -> None:
+    artifact = await active_procedure(lw, clock, evidence=False)
+    result = await lw.evidence.record(
+        RecordEvidenceRequest(
+            scope=SCOPE,
+            evidence=(
+                item(
+                    subject_ids=(artifact.id,),
+                    provenance=provenance(ANALYSIS_SOURCE, SourceKind.EXTERNAL_SYSTEM),
+                ),
+            ),
+        )
+    )
+    assert result.reassessed == (artifact.id,)
+    updated = await current(lw, artifact.id)
+    assert updated.evidence.supporting == artifact.evidence.supporting + 1
+
+
+async def test_temporal_evidence_age_and_review_use_elapsed_time_across_offset_changes(
+    lw: LearnWeave, clock: Clock
+) -> None:
+    try:
+        eastern = ZoneInfo("America/New_York")
+    except ZoneInfoNotFoundError:
+        pytest.skip("IANA timezone data unavailable")
+    artifact = await active_procedure(lw, clock, evidence=False)
+    anchor = datetime(2026, 3, 7, 12, tzinfo=eastern)
+    at = datetime(2026, 3, 8, 12, tzinfo=eastern)
+    artifact = artifact.evolve(
+        temporal=artifact.temporal.evolve(last_validated_at=anchor),
+        evidence=artifact.evidence.evolve(newest_evidence_at=anchor),
+    )
+    profile = lw.config.temporal.profiles[artifact.volatility]
+
+    freshness = assess_freshness(lw.config.temporal, artifact, at=at)
+    renewed = schedule(lw.config.temporal, artifact, now=anchor)
+    assert freshness.evidence_age_days == pytest.approx(23 / 24, abs=0.001)
+    assert renewed.review_after == anchor.astimezone(UTC) + profile.review_interval
+    evidence = record(1, observed_at=anchor)
+    recency = assess_evidence([evidence], now=at, half_life=timedelta(days=1)).recency
+    assert recency == pytest.approx(0.5 ** (23 / 24), abs=1e-6)
 
 
 async def test_a_report_shows_exactly_the_evidence_it_counted(lw: LearnWeave) -> None:

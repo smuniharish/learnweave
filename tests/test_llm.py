@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from typing import Any
@@ -139,6 +140,30 @@ async def test_http_400_retries_once_without_response_format() -> None:
     assert len(recorder.requests) == 3
 
 
+async def test_concurrent_json_mode_rejections_each_get_one_compatibility_request() -> None:
+    both_started = asyncio.Event()
+    modes: list[bool] = []
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        structured = "response_format" in json.loads(request.content)
+        modes.append(structured)
+        if structured:
+            if len(modes) == 2:
+                both_started.set()
+            await both_started.wait()
+            return httpx.Response(400)
+        return completion("{}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        provider = ChatCompletionsProvider(CONFIG, client=client)
+        responses = await asyncio.wait_for(
+            asyncio.gather(provider.complete(REQUEST), provider.complete(REQUEST)), 1
+        )
+        assert [response.data for response in responses] == [{}, {}]
+        assert (await provider.complete(REQUEST)).data == {}
+    assert modes == [True, True, False, False, False]
+
+
 @pytest.mark.parametrize(
     ("status", "retryable"),
     [
@@ -162,23 +187,36 @@ async def test_error_statuses_map_to_retryability(
 
 
 @pytest.mark.parametrize(
-    ("failure", "message"),
+    ("failure", "message", "retryable"),
     [
-        (httpx.ReadTimeout(f"timed out Bearer {KEY}"), "model: request timed out"),
-        (httpx.ConnectTimeout("connect"), "model: request timed out"),
-        (httpx.ConnectError(f"refused {KEY}"), "model: request failed (ConnectError)"),
-        (httpx.RemoteProtocolError("bad"), "model: request failed (RemoteProtocolError)"),
+        (httpx.ReadTimeout(f"timed out Bearer {KEY}"), "model: request timed out", True),
+        (httpx.ConnectTimeout("connect"), "model: request timed out", True),
+        *(
+            (kind(f"details Bearer {KEY}"), f"model: request failed ({kind.__name__})", True)
+            for kind in (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError)
+        ),
+        *(
+            (kind(f"details Bearer {KEY}"), f"model: request failed ({kind.__name__})", False)
+            for kind in (
+                httpx.HTTPError,
+                httpx.DecodingError,
+                httpx.LocalProtocolError,
+                httpx.UnsupportedProtocol,
+                httpx.TooManyRedirects,
+                httpx.InvalidURL,
+            )
+        ),
     ],
 )
-async def test_transport_failures_are_retryable_and_sanitized(
-    failure: Exception, message: str, caplog: pytest.LogCaptureFixture
+async def test_only_expected_httpx_failures_are_retryable_and_all_are_sanitized(
+    failure: Exception, message: str, retryable: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.DEBUG)
 
     with pytest.raises(ModelIntegrationError) as caught:
         await make(Recorder(failure)).complete(REQUEST)
 
-    assert caught.value.retryable is True
+    assert caught.value.retryable is retryable
     assert str(caught.value) == message
     assert caught.value.__cause__ is None
     assert caught.value.__suppress_context__ is True

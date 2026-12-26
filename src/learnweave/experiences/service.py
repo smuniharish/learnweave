@@ -40,6 +40,7 @@ from learnweave.experiences.requests import (
     DeletionImpact,
     DeliverDeletionEventsRequest,
     DeliveryReport,
+    ErasureReport,
     ExperienceInterpretation,
     GetExperienceRequest,
     IngestedExperience,
@@ -50,6 +51,7 @@ from learnweave.experiences.requests import (
     ListExperiencesRequest,
     RecordObservationRequest,
     RecordOutcomeRequest,
+    VerifyErasureRequest,
     VerifyObservationRequest,
 )
 from learnweave.repositories.base import Operation, Store
@@ -66,6 +68,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _LOAD_PAGE = 500
+# Deletions retried when a concurrent source change invalidates the surviving history read.
+_SNAPSHOT_ATTEMPTS = 3
 """Experiences read per repository query while loading."""
 
 
@@ -113,13 +117,46 @@ class ExperienceService:
         )
         if len(request.experiences) > runtime.config.limits.max_batch_size:
             raise InvalidRequestError("the batch exceeds limits.max_batch_size")
+        identities = [_identity(request.scope, item) for item in request.experiences]
+        winners: dict[str, str] = {}
+        while True:
+            items, operations, created = await self._ingest_batch(request, identities, winners)
+            try:
+                await self._store.commit(operations)
+            except ConflictError:
+                # The batch rolled back. Reclassify concurrent winners before
+                # retrying unrelated inserts; every retry must make progress.
+                refresh = {}
+                for experience_id in created:
+                    existing = await self._store.get(Experience, request.scope, experience_id)
+                    if existing is not None:
+                        refresh[experience_id] = existing.content_digest
+                if not refresh:
+                    raise
+                winners.update(refresh)
+                continue
+            break
+        for item in items:
+            if item.status is IngestStatus.CREATED:
+                await runtime.emit("experience.ingested", request.scope, item.experience_id)
+        return IngestExperiencesResult(items=tuple(items))
+
+    async def _ingest_batch(
+        self,
+        request: IngestExperiencesRequest,
+        identities: builtins.list[tuple[str, str]],
+        winners: dict[str, str],
+    ) -> tuple[builtins.list[IngestedExperience], builtins.list[Operation], dict[str, str]]:
         items: list[IngestedExperience] = []
         operations: list[Operation] = []
         seen: dict[str, str] = {}
-        for position, item in enumerate(request.experiences):
-            experience_id, digest = _identity(request.scope, item)
-            existing = await self._store.get(Experience, request.scope, experience_id)
-            known = existing.content_digest if existing else seen.get(experience_id)
+        for position, (item, (experience_id, digest)) in enumerate(
+            zip(request.experiences, identities, strict=True)
+        ):
+            known = winners.get(experience_id) or seen.get(experience_id)
+            if known is None:
+                existing = await self._store.get(Experience, request.scope, experience_id)
+                known = None if existing is None else existing.content_digest
             if known is not None:
                 status = IngestStatus.DUPLICATE if known == digest else IngestStatus.CONFLICT
                 items.append(
@@ -135,11 +172,7 @@ class ExperienceService:
                     position=position, experience_id=experience_id, status=IngestStatus.CREATED
                 )
             )
-        await self._store.commit(operations)
-        for item in items:
-            if item.status is IngestStatus.CREATED:
-                await runtime.emit("experience.ingested", request.scope, item.experience_id)
-        return IngestExperiencesResult(items=tuple(items))
+        return items, operations, seen
 
     def _build(
         self,
@@ -187,7 +220,7 @@ class ExperienceService:
             corrects=corrects,
             correction_reason=reason,
         )
-        operations: list[Operation] = [Store.insert(experience)]
+        operations: list[Operation] = [Store.put(experience, expected_revision=0)]
         operations.extend(Store.insert(observation) for observation in observations)
         if outcome is not None:
             operations.append(Store.insert(outcome))
@@ -213,6 +246,7 @@ class ExperienceService:
             verification=source.verification,
             provenance=source.provenance or default,
             recorded_at=now,
+            observed_at=source.observed_at,
         )
 
     @staticmethod
@@ -291,6 +325,14 @@ class ExperienceService:
                 event_id=stable_id("aud", request.scope.key, "experience.corrected", original.id),
             )
         )
+        operations.extend(
+            await self._impact.invalidate(
+                request.scope,
+                original.id,
+                actor=request.principal or request.replacement.provenance.source_id,
+                reason="a source experience was corrected; full reassessment is pending",
+            )
+        )
         try:
             await self._store.commit(operations)
         except ConflictError:
@@ -304,11 +346,7 @@ class ExperienceService:
         await self._runtime.emit(
             "experience.corrected", request.scope, original.id, correction_id=experience_id
         )
-        return await self.get(
-            GetExperienceRequest(
-                scope=request.scope, experience_id=experience_id, principal=request.principal
-            )
-        )
+        return await self._view(request.scope, await self._require(request.scope, experience_id))
 
     async def record_observation(self, request: RecordObservationRequest) -> Observation:
         """Add an observation to an experience.
@@ -365,6 +403,11 @@ class ExperienceService:
         current = await self._store.get(Observation, request.scope, request.observation_id)
         if current is None:
             raise NotFoundError("observation not found")
+        if (
+            request.verification is VerificationStatus.VERIFIED
+            and request.verifier.source_id == current.provenance.source_id
+        ):
+            raise InvalidRequestError("observation verification requires an independent source")
         successor_id = stable_id("obs", request.scope.key, "successor", current.id)
         basis = (
             ObservationBasis.DERIVED
@@ -409,8 +452,17 @@ class ExperienceService:
             },
             event_id=stable_id("aud", request.scope.key, "observation.superseded", current.id),
         )
+        operations: list[Operation] = [Store.insert(updated), audit]
+        operations.extend(
+            await self._impact.invalidate(
+                request.scope,
+                current.experience_id,
+                actor=actor,
+                reason="observation verification changed; full reassessment is pending",
+            )
+        )
         try:
-            await self._store.commit([Store.insert(updated), audit])
+            await self._store.commit(operations)
         except ConflictError:
             winner = await self._store.get(Observation, request.scope, successor_id)
             if winner is not None and same(winner):
@@ -471,6 +523,14 @@ class ExperienceService:
                     reason=request.reason,
                     details={"replacement_id": outcome.id},
                     event_id=stable_id("aud", request.scope.key, "outcome.corrected", current_id),
+                )
+            )
+            operations.extend(
+                await self._impact.invalidate(
+                    request.scope,
+                    experience.id,
+                    actor=request.principal or request.outcome.evaluator,
+                    reason="a source outcome was corrected; full reassessment is pending",
                 )
             )
         try:
@@ -689,6 +749,16 @@ class ExperienceService:
         runtime = self._runtime
         scope = request.scope
         await runtime.authorize(request.principal, scope, Action.DELETE, "experiences.delete")
+        for _ in range(_SNAPSHOT_ATTEMPTS - 1):
+            # A concurrent source change invalidated the surviving history read.
+            with contextlib.suppress(ConflictError):
+                return await self._delete(request)
+        return await self._delete(request)
+
+    async def _delete(self, request: DeleteExperiencesRequest) -> DeletionImpact:
+        runtime = self._runtime
+        scope = request.scope
+        source = await self._store.source_revision(scope)
         actor = deletion_actor(request.principal)
         reason = request.reason.value
         deleted: list[str] = []
@@ -781,7 +851,7 @@ class ExperienceService:
                         reason=request.reason,
                     )
                     operations.append(Store.put(event, expected_revision=0))
-        await self._store.commit(operations)
+        await self._store.commit(operations, source_guard=(scope, source))
         announced = [
             event
             for experience_id in requested
@@ -793,14 +863,18 @@ class ExperienceService:
         artifacts = sorted(
             {ref for tombstone, _ in pending for ref in tombstone.affected_artifacts}
         )
-        await self._impact.reassess(scope, artifacts, reason)
+        erasure = set(await self._impact.reassess(scope, artifacts, reason))
         settled = []
         for tombstone, revision in pending:
-            # A pattern stays pending until a reassessment over the complete history succeeds.
+            # A pattern stays pending until a reassessment over the complete history succeeds,
+            # and derived index text until it was erased from RetrievalLoom.
             remaining = tuple(ref for ref in tombstone.pending_patterns if ref in suspended)
+            unerased = erasure.intersection(tombstone.affected_artifacts)
             settled.append(
                 Store.put(
-                    tombstone.evolve(pending_patterns=remaining, resolved=not remaining),
+                    tombstone.evolve(
+                        pending_patterns=remaining, resolved=not remaining and not unerased
+                    ),
                     expected_revision=revision,
                 )
             )
@@ -816,6 +890,48 @@ class ExperienceService:
             pending_patterns=suspended,
             affected_artifacts=tuple(artifacts),
             events_pending=delivery.failed,
+            index_erasure_pending=tuple(sorted(erasure)),
+        )
+
+    async def verify_erasure(self, request: VerifyErasureRequest) -> ErasureReport:
+        """Check every copy of a deleted experience that LearnWeave stores or indexed.
+
+        The check reads the source records, the tombstone, retained evidence
+        references and pending deletion events, and probes RetrievalLoom for
+        inactive derived knowledge by purging it, which erases anything the
+        probe finds. Copies outside LearnWeave are listed in
+        `ErasureReport.unverified` and are not checked.
+        """
+        scope = request.scope
+        await self._runtime.authorize(
+            request.principal, scope, Action.DELETE, "experiences.verify_erasure"
+        )
+        experience_id = request.experience_id
+        source = int(await self._store.get(Experience, scope, experience_id) is not None)
+        for model in (Observation, Outcome):
+            source += len(
+                await self._store.find(model, scope, field="experience", value=experience_id)
+            )
+        tombstone = await self._store.get(DeletedExperience, scope, experience_id)
+        residue = (
+            ()
+            if tombstone is None
+            else await self._impact.residue(scope, list(tombstone.affected_artifacts))
+        )
+        events = await self._store.find(
+            DeletionEvent, scope, field="experience", value=experience_id
+        )
+        return ErasureReport(
+            experience_id=experience_id,
+            tombstone=tombstone is not None,
+            source_records=source,
+            resolved=tombstone is not None and tombstone.resolved,
+            index_residue=residue or (),
+            index_unverified=residue is None,
+            retained_evidence=await self._impact.retained_evidence(scope, experience_id),
+            events_pending=tuple(
+                sorted(event.id for event in events if event.state is DeliveryState.PENDING)
+            ),
         )
 
     async def deletion_events(self, request: DeletionEventsRequest) -> tuple[DeletionEvent, ...]:

@@ -301,7 +301,7 @@ class OutcomeAssociationDetector(PatternDetector):
                     matches,
                     failure_rate,
                     base_failure,
-                    len(rest),
+                    rest,
                     pattern_type or PatternType.FAILURE,
                     _knowledge_type(attribute, KnowledgeType.FAILURE),
                     f"Experiences where {described} fail {_percent(failure_rate)} of the time, "
@@ -323,7 +323,7 @@ class OutcomeAssociationDetector(PatternDetector):
                     matches,
                     success_rate,
                     base_success,
-                    len(rest),
+                    rest,
                     pattern_type or PatternType.SUCCESS,
                     _knowledge_type(attribute, KnowledgeType.SUCCESS),
                     f"Experiences where {described} succeed {_percent(success_rate)} of the time, "
@@ -343,7 +343,7 @@ class OutcomeAssociationDetector(PatternDetector):
         matches: Sequence[ExperienceView],
         rate: float,
         baseline: float,
-        baseline_size: int,
+        rest: Sequence[ExperienceView],
         pattern_type: PatternType,
         knowledge_type: KnowledgeType,
         claim: str,
@@ -370,12 +370,13 @@ class OutcomeAssociationDetector(PatternDetector):
             conditions=conditions,
             experience_ids=_refs(matches),
             counter_experience_ids=_refs(counter),
+            comparison_experience_ids=_refs(rest),
             support=_support(
                 matches,
                 len(group),
                 baseline,
                 rate,
-                baseline_size,
+                len(rest),
                 polarity=_POLARITY[polarity],
             ),
             stability=_stability(group, flag, context.drift_threshold),
@@ -473,6 +474,7 @@ class OutcomeAssociationDetector(PatternDetector):
                     conditions=(condition,),
                     experience_ids=_refs(matches),
                     counter_experience_ids=_refs(view for view in group if not _is_failure(view)),
+                    comparison_experience_ids=_refs(rest),
                     support=_support(
                         matches,
                         len(group),
@@ -534,7 +536,7 @@ class ProcedureDetector(PatternDetector):
                             attempts,
                             rate,
                             baseline,
-                            len(others),
+                            others,
                             success=True,
                         )
                     )
@@ -548,7 +550,7 @@ class ProcedureDetector(PatternDetector):
                             attempts,
                             rate,
                             baseline,
-                            len(others),
+                            others,
                             success=False,
                         )
                     )
@@ -563,7 +565,7 @@ class ProcedureDetector(PatternDetector):
         attempts: Sequence[ExperienceView],
         rate: float,
         baseline: float | None,
-        baseline_size: int,
+        others: Sequence[ExperienceView],
         *,
         success: bool,
     ) -> PatternDraft:
@@ -619,11 +621,12 @@ class ProcedureDetector(PatternDetector):
             conditions=(goal_condition, *shared),
             experience_ids=_refs(matches),
             counter_experience_ids=_refs(view for view in attempts if not flag(view)),
+            comparison_experience_ids=_refs(others),
             support=_support(
                 matches,
                 len(attempts),
                 None if baseline is None else (baseline if success else 1 - baseline),
-                baseline_size=baseline_size,
+                baseline_size=len(others),
                 polarity=OutcomePolarity.BENEFICIAL if success else OutcomePolarity.HARMFUL,
             ),
             stability=_stability(attempts, flag, context.drift_threshold),
@@ -679,13 +682,15 @@ class PerformanceDetector(PatternDetector):
                     group = [
                         (x, v) for x, v in points if v.experience.context.get(attribute) == value
                     ]
-                    rest = [x for x, v in points if v.experience.context.get(attribute) != value]
+                    rest = [
+                        (x, v) for x, v in points if v.experience.context.get(attribute) != value
+                    ]
                     if (
                         len(group) < context.discovery_support
                         or len(rest) < context.discovery_support
                     ):
                         continue
-                    rest_median = statistics.median(rest)
+                    rest_median = statistics.median(x for x, _ in rest)
                     group_median = statistics.median(x for x, _ in group)
                     if rest_median <= 0 or group_median < rest_median * context.config.min_lift:
                         continue
@@ -715,6 +720,7 @@ class PerformanceDetector(PatternDetector):
                             conditions=(condition,),
                             experience_ids=_refs(matches),
                             counter_experience_ids=_refs(v for x, v in group if x <= rest_median),
+                            comparison_experience_ids=_refs(v for _, v in rest),
                             support=_support(matches, len(group), 0.5),
                             stability=_stability(
                                 [v for _, v in group],
@@ -865,6 +871,7 @@ class AnomalyDetector(PatternDetector):
                 if not outliers:
                     continue
                 views = [view for _, view in outliers]
+                outlier_ids = {view.experience.id for view in views}
                 is_critical = any(view.experience.categories & critical for view in views)
                 unit = _unit(views[0], metric)
                 drafts.append(
@@ -888,6 +895,9 @@ class AnomalyDetector(PatternDetector):
                             "values": [value for value, _ in outliers][:50],
                         },
                         experience_ids=_refs(views),
+                        comparison_experience_ids=_refs(
+                            view for _, view in points if view.experience.id not in outlier_ids
+                        ),
                         support=_support(views, len(points)),
                         stability=StabilityAssessment(
                             early_rate=None, late_rate=None, drift=0.0, stable=True
@@ -978,19 +988,21 @@ class TemporalDetector(PatternDetector):
     @override
     def detect(self, context: DetectionContext) -> list[PatternDraft]:
         cases = _decided(context.views)
+        windows: dict[int, list[ExperienceView]] = defaultdict(list)
+        for view in cases:
+            windows[view.experience.occurred_at.astimezone(_UTC).hour // 6].append(view)
+        failures = sum(map(_is_failure, cases))
         drafts = []
-        for label, hours in _WINDOWS:
-            group = [
-                view for view in cases if view.experience.occurred_at.astimezone(_UTC).hour in hours
-            ]
-            rest = [view for view in cases if view not in group]
-            if len(group) < context.discovery_support or len(rest) < context.discovery_support:
-                continue
-            rate = sum(map(_is_failure, group)) / len(group)
-            baseline = sum(map(_is_failure, rest)) / len(rest)
-            if rate < 0.3 or rate < baseline * context.config.min_lift:
+        for index, (label, hours) in enumerate(_WINDOWS):
+            group = windows[index]
+            baseline_size = len(cases) - len(group)
+            if len(group) < context.discovery_support or baseline_size < context.discovery_support:
                 continue
             matches = [view for view in group if _is_failure(view)]
+            rate = len(matches) / len(group)
+            baseline = (failures - len(matches)) / baseline_size
+            if rate < 0.3 or rate < baseline * context.config.min_lift:
+                continue
             condition = Condition(
                 attribute="utc_hour", operator=ConditionOperator.IN, value=tuple(hours)
             )
@@ -1006,7 +1018,7 @@ class TemporalDetector(PatternDetector):
                     ),
                     explanation=(
                         f"Compared failure rates of {len(group)} experiences in the window "
-                        f"with {len(rest)} others."
+                        f"with {baseline_size} others."
                     ),
                     representation={
                         "window": label,
@@ -1017,11 +1029,14 @@ class TemporalDetector(PatternDetector):
                     conditions=(condition,),
                     experience_ids=_refs(matches),
                     counter_experience_ids=_refs(view for view in group if not _is_failure(view)),
+                    comparison_experience_ids=_refs(
+                        view for other, views in windows.items() if other != index for view in views
+                    ),
                     support=_support(
                         matches,
                         len(group),
                         baseline,
-                        baseline_size=len(rest),
+                        baseline_size=baseline_size,
                         polarity=OutcomePolarity.HARMFUL,
                     ),
                     stability=_stability(group, _is_failure, context.drift_threshold),

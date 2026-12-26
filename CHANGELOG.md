@@ -4,6 +4,71 @@ All notable changes to LearnWeave are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.2.2] - 2026-12-26
+
+### Fixed
+
+- Discovery and deletion commit against a per-scope source revision and reread
+  the history when experiences are ingested or deleted concurrently, so
+  patterns are never published from a stale snapshot.
+- Scheduled reassessment no longer fails on scopes larger than
+  `limits.max_reassessment_records`: it continues in bounded batches with
+  durable progress, and temporal review pages through the scope.
+- Learning runs hold a per-scope lease in the repository, so hosts sharing
+  PostgreSQL do not run learning in the same scope concurrently.
+- Index reconciliation lists the active document ids in RetrievalLoom and
+  compares them with authoritative knowledge: missing artifacts are indexed
+  again, inactive knowledge is removed and unknown documents are purged
+  (`ReconcileReport.foreign`). `verified` requires the listed ids to equal the
+  active artifacts. `ReconcileIndexRequest(verify=True)` also re-indexes every
+  active artifact. When the engine's access policy refuses `LIST_IDS`,
+  reconciliation falls back to comparing document counts (`exact` is false).
+- Source deletion purges affected knowledge from RetrievalLoom, erasing every
+  stored generation instead of tombstoning it. A failed purge keeps the
+  deletion unresolved and is listed in `DeletionImpact.index_erasure_pending`.
+- Concurrent ingests classify the winning experience as a duplicate or conflict
+  without discarding unrelated items in the losing batch.
+- Truncated discovery no longer publishes unsupported pattern versions.
+  Learning runs report incomplete discovery or index synchronization, and
+  save stage progress while running.
+- Corrections and verification changes invalidate dependent patterns; retrieval
+  and governance block outdated pattern versions and unresolved deletion impacts.
+- Comparison populations are tracked as pattern dependencies. Temporal detection
+  computes rates without repeatedly comparing whole experience records.
+- Critical contradictions prevent automatic activation and human approval, and
+  explicit activation checks the current evidence.
+- Evidence and its pending reassessment marker commit together. An interrupted
+  reassessment blocks qualified retrieval until retried.
+- SQLite rejects invalid or mismatched records and migrates unresolved deletion
+  indexes. Startup must succeed before facade operations can access storage.
+- External calls retry only when replay is safe and the failure is classified
+  as transient. Usage thresholds use unrounded failure rates.
+
+### Added
+
+- An optional PostgreSQL repository for shared authoritative storage, with
+  pooled connections, schema migrations and revision-checked transactions.
+- `experiences.verify_erasure` returns an `ErasureReport` of what a deletion
+  left behind in the repository, the RetrievalLoom index and event delivery,
+  and names the copies it cannot verify.
+- Schema migration 3 (SQLite) and 2 (PostgreSQL) index knowledge by `key`.
+  Custom repositories must backfill this index before serving traffic.
+- Observations can preserve an optional source `observed_at`, separate from
+  the experience's `occurred_at` and the version's `recorded_at`.
+- Requires RetrievalLoom 1.1.1 or later, for document id listing.
+- Index writes send a RetrievalLoom appearance id per call, so a timed-out
+  ingest is retried safely: documents already committed are replayed, not
+  written twice.- `scripts.benchmark_learning` measures a synthetic SQLite learning workflow,
+  including qualified retrieval and source deletion.
+
+### Changed
+
+- Updated the locked dependencies: RetrievalLoom 1.1.1 (with RapidFuzz 4 and
+  qdrant-client 1.21), psycopg 3.3.11, and the test, lint and documentation
+  tooling. Raised the minimum versions of the development tool groups.
+
 ## [0.2.1] - 2026-12-17
 
 ### Fixed

@@ -18,6 +18,7 @@ from learnweave.core.models import (
     new_id,
 )
 from learnweave.core.runtime import Action
+from learnweave.errors import InvalidRequestError
 from learnweave.governance.policy import routed_status
 from learnweave.intelligence.models import Pattern, PatternStatus
 from learnweave.knowledge.models import FreshnessAssessment, FreshnessState, KnowledgeArtifact
@@ -26,7 +27,8 @@ from learnweave.repositories.base import IndexValues, Record, Store, index_of
 from learnweave.temporal.assessment import assess_freshness, schedule
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import AsyncGenerator, Iterable
+    from datetime import datetime
 
     from learnweave.core.runtime import Runtime
     from learnweave.evidence.models import EvidenceAssessment
@@ -101,6 +103,30 @@ class Reassessment(Record):
         return index_of(artifact=self.artifact_id)
 
 
+class ReassessmentSweep(Record):
+    """Durable progress of a reassessment of every governed artifact of a scope.
+
+    A sweep visits artifacts in descending identifier order, one batch of at
+    most ``max_reassessment_records`` per call, and stores where it stopped,
+    so an interrupted or oversized sweep continues instead of starting over.
+    The record is deleted once the sweep has visited every artifact.
+
+    Attributes:
+        trigger: Trigger of the sweep; its value is the record id.
+        below: Identifier of the last artifact visited; the next batch starts below it.
+        started_at: When the sweep started.
+        batches: Batches completed so far.
+        reassessed: Reassessments performed so far.
+    """
+
+    KIND: ClassVar[str] = "reassessment_sweep"
+    trigger: ReassessmentTrigger
+    below: str
+    started_at: AwareDatetime
+    batches: int
+    reassessed: int
+
+
 class FreshnessRequest(Request):
     """Assess the temporal state of knowledge.
 
@@ -139,9 +165,18 @@ class ReassessKnowledgeRequest(Request):
 
 
 class ReassessmentResult(FrozenModel):
-    """Reassessments performed by one request."""
+    """Reassessments performed by one request.
+
+    Attributes:
+        reassessments: Reassessments performed.
+        complete: ``False`` when a reassessment of every governed artifact
+            exceeded ``max_reassessment_records``: one batch was reassessed and
+            the progress was stored, so repeating the request, from any process
+            sharing the storage, continues with the next batch.
+    """
 
     reassessments: tuple[Reassessment, ...]
+    complete: bool = True
 
     @property
     def changed(self) -> tuple[str, ...]:
@@ -200,23 +235,32 @@ class TemporalService:
     async def due(self, request: DueReviewsRequest) -> tuple[DueReview, ...]:
         """Return governed knowledge that needs temporal attention, most urgent first."""
         await self._runtime.authorize(request.principal, request.scope, Action.READ, "temporal.due")
-        at = request.at or self._runtime.clock()
-        found = []
-        for artifact in await self._ledger.find(request.scope):
-            if artifact.status not in _USABLE | {KnowledgeStatus.SUSPENDED}:
-                continue
-            freshness = assess_freshness(self._runtime.config.temporal, artifact, at=at)
-            if freshness.state is not FreshnessState.FRESH or freshness.review_due:
-                found.append(
-                    DueReview(
-                        artifact_id=artifact.id,
-                        version=artifact.version,
-                        status=artifact.status,
-                        freshness=freshness,
+        return await self.due_batch(request.scope, limit=request.limit, at=request.at)
+
+    async def due_batch(
+        self, scope: Scope, *, limit: int, at: datetime | None = None
+    ) -> tuple[DueReview, ...]:
+        """Return up to ``limit`` due records for an already authorized caller."""
+        at = at or self._runtime.clock()
+        found: list[DueReview] = []
+        async for page in self.pages(scope):
+            for artifact in page:
+                if artifact.status not in _USABLE | {KnowledgeStatus.SUSPENDED}:
+                    continue
+                freshness = assess_freshness(self._runtime.config.temporal, artifact, at=at)
+                if freshness.state is not FreshnessState.FRESH or freshness.review_due:
+                    found.append(
+                        DueReview(
+                            artifact_id=artifact.id,
+                            version=artifact.version,
+                            status=artifact.status,
+                            freshness=freshness,
+                        )
                     )
-                )
-        found.sort(key=lambda item: (item.freshness.decay_weight, item.artifact_id))
-        return tuple(found[: request.limit])
+            # Memory follows ``limit`` rather than the number of artifacts.
+            found.sort(key=lambda item: (item.freshness.decay_weight, item.artifact_id))
+            del found[limit:]
+        return tuple(found)
 
     async def history(self, request: ReassessmentHistoryRequest) -> tuple[Reassessment, ...]:
         """Return the reassessments of knowledge, oldest first."""
@@ -233,19 +277,30 @@ class TemporalService:
         await self._runtime.authorize(
             request.principal, request.scope, Action.LEARN, "temporal.reassess"
         )
+        bound = self._runtime.config.limits.max_reassessment_records
         if request.artifact_ids:
+            self._check_bound(len(request.artifact_ids))
             artifacts = [
                 await self._ledger.require(request.scope, aid)
                 for aid in sorted(request.artifact_ids)
             ]
         elif request.trigger is ReassessmentTrigger.CHANGE:
-            artifacts = []
+            affected = {}
             for attribute in sorted(request.changes):
-                artifacts.extend(
-                    await self._ledger.find(request.scope, field="dependency", value=attribute)
-                )
+                for artifact in await self._ledger.find(
+                    request.scope, field="dependency", value=attribute, limit=bound + 1
+                ):
+                    affected[artifact.id] = artifact
+                    self._check_bound(len(affected))
+            artifacts = list(affected.values())
         else:
-            artifacts = await self._ledger.find(request.scope)
+            return await self.sweep(
+                request.scope,
+                request.trigger,
+                request.reason,
+                actor=request.principal or "learnweave",
+                require_review=request.require_review,
+            )
         return await self.run(
             artifacts,
             request.trigger,
@@ -254,6 +309,87 @@ class TemporalService:
             changes=request.changes,
             require_review=request.require_review,
         )
+
+    async def pages(
+        self, scope: Scope, *, below: str | None = None, size: int | None = None
+    ) -> AsyncGenerator[list[KnowledgeArtifact]]:
+        """Yield every artifact of a scope below ``below``, in descending id pages.
+
+        Pages hold at most ``size`` artifacts, ``max_reassessment_records`` by
+        default, so memory follows the page size rather than the scope size.
+        """
+        size = size or self._runtime.config.limits.max_reassessment_records
+        while True:
+            page = await self._runtime.store.page(
+                KnowledgeArtifact,
+                scope,
+                field="key",
+                limit=size,
+                below=None if below is None else (below, below),
+            )
+            if page:
+                yield page
+            if len(page) < size:
+                return
+            below = page[-1].id
+
+    async def sweep(
+        self,
+        scope: Scope,
+        trigger: ReassessmentTrigger,
+        reason: str,
+        *,
+        actor: str,
+        require_review: bool = False,
+    ) -> ReassessmentResult:
+        """Reassess the next batch of every governed artifact, continuing a stored sweep.
+
+        Progress is stored after each batch, so a sweep larger than
+        ``max_reassessment_records``, or interrupted by a crash or timeout,
+        continues on the next call from any process sharing the storage. A
+        crash after a batch and before its progress was stored repeats that
+        batch, which records its reassessments again.
+
+        Raises:
+            ConflictError: Another caller advanced the same sweep concurrently.
+        """
+        store = self._runtime.store
+        bound = self._runtime.config.limits.max_reassessment_records
+        found = await store.get_with_revision(ReassessmentSweep, scope, trigger.value)
+        progress, revision = found if found is not None else (None, 0)
+        batch = await store.page(
+            KnowledgeArtifact,
+            scope,
+            field="key",
+            limit=bound + 1,
+            below=None if progress is None else (progress.below, progress.below),
+        )
+        more = len(batch) > bound
+        del batch[bound:]
+        result = await self.run(batch, trigger, reason, actor=actor, require_review=require_review)
+        if more:
+            done = len(result.reassessments)
+            advanced = ReassessmentSweep(
+                id=trigger.value,
+                scope=scope,
+                trigger=trigger,
+                below=batch[-1].id,
+                started_at=self._runtime.clock() if progress is None else progress.started_at,
+                batches=1 if progress is None else progress.batches + 1,
+                reassessed=done if progress is None else progress.reassessed + done,
+            )
+            await store.commit([Store.put(advanced, expected_revision=revision)])
+        elif progress is not None:
+            await store.commit([Store.delete(ReassessmentSweep, scope, trigger.value)])
+        return result.model_copy(update={"complete": not more})
+
+    def _check_bound(self, size: int) -> None:
+        bound = self._runtime.config.limits.max_reassessment_records
+        if size > bound:
+            raise InvalidRequestError(
+                f"reassessment exceeds max_reassessment_records ({bound}); "
+                "raise the limit or reassess explicit artifact batches"
+            )
 
     async def run(
         self,
@@ -287,7 +423,7 @@ class TemporalService:
         self, scope: Scope, subjects: tuple[str, ...], principal: str | None
     ) -> tuple[str, ...]:
         """Reassess knowledge affected by newly recorded evidence."""
-        artifacts = await self._linked(scope, subjects)
+        artifacts = await self.linked(scope, subjects)
         result = await self.run(
             artifacts,
             ReassessmentTrigger.EVIDENCE,
@@ -297,15 +433,27 @@ class TemporalService:
         return tuple(record.artifact_id for record in result.reassessments)
 
     async def on_patterns(
-        self, scope: Scope, pattern_ids: Iterable[str], actor: str
+        self, scope: Scope, pattern_ids: Iterable[str] | None, actor: str
     ) -> ReassessmentResult:
-        """Reassess knowledge whose source patterns lost support or drifted."""
+        """Reassess knowledge whose patterns lost support, including after a replay."""
+        if pattern_ids is None:
+            pattern_ids = {
+                ref.split("@", 1)[0]
+                async for page in self.pages(scope)
+                for artifact in page
+                if artifact.status in _USABLE
+                for ref in artifact.source_pattern_ids
+            }
         records: list[Reassessment] = []
         for pattern_id in sorted(set(pattern_ids)):
             pattern = await self._runtime.store.get(Pattern, scope, pattern_id)
             if pattern is None or pattern.status is PatternStatus.ELIGIBLE_FOR_SYNTHESIS:
                 continue
-            linked = await self._ledger.find(scope, field="pattern", value=pattern_id)
+            linked = [
+                artifact
+                for artifact in await self._ledger.find(scope, field="pattern", value=pattern_id)
+                if artifact.status in _USABLE
+            ]
             if not pattern.stability.stable:
                 trigger, reason = (
                     ReassessmentTrigger.DRIFT,
@@ -320,14 +468,20 @@ class TemporalService:
             records.extend(result.reassessments)
         return ReassessmentResult(reassessments=tuple(records))
 
-    async def _linked(self, scope: Scope, subjects: Iterable[str]) -> list[KnowledgeArtifact]:
+    async def linked(self, scope: Scope, subjects: Iterable[str]) -> list[KnowledgeArtifact]:
+        """Return the bounded set of knowledge linked to the supplied subjects."""
         found: dict[str, KnowledgeArtifact] = {}
+        bound = self._runtime.config.limits.max_reassessment_records
         for subject in subjects:
             if (artifact := await self._ledger.get(scope, subject)) is not None:
                 found[artifact.id] = artifact
+                self._check_bound(len(found))
             for field in ("pattern", "evidence"):
-                for artifact in await self._ledger.find(scope, field=field, value=subject):
+                for artifact in await self._ledger.find(
+                    scope, field=field, value=subject, limit=bound + 1
+                ):
                     found[artifact.id] = artifact
+                    self._check_bound(len(found))
         return list(found.values())
 
     async def _reassess(

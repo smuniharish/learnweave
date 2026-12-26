@@ -23,6 +23,8 @@ correct, verify, interpret and delete them. Import from `learnweave.experiences`
 
 ::: learnweave.experiences.DeliveryState
 
+::: learnweave.experiences.ErasureReport
+
 ::: learnweave.experiences.EvaluationMethod
 
 ::: learnweave.experiences.Experience
@@ -74,6 +76,8 @@ correct, verify, interpret and delete them. Import from `learnweave.experiences`
 ::: learnweave.experiences.RecordOutcomeRequest
 
 ::: learnweave.experiences.VerificationStatus
+
+::: learnweave.experiences.VerifyErasureRequest
 
 ::: learnweave.experiences.VerifyObservationRequest
 

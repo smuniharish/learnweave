@@ -388,7 +388,9 @@ class ModelAssistant:
         )
         try:
             judgements = list(
-                await self._caller.call(ENTAILMENT_COMPONENT, lambda: nli.judge(pairs))
+                await self._caller.call(
+                    ENTAILMENT_COMPONENT, lambda: nli.judge(pairs), retry_safe=True
+                )
             )
         except (IntegrationError, OperationTimeoutError) as failure:
             return (
@@ -459,7 +461,9 @@ class ModelAssistant:
             json_schema=json_schema,
         )
         try:
-            response = await self._caller.call(COMPONENT, lambda: self._provider.complete(request))
+            response = await self._caller.call(
+                COMPONENT, lambda: self._provider.complete(request), retry_safe=True
+            )
             output = schema.model_validate(response.data)
         except (IntegrationError, OperationTimeoutError) as failure:
             logger.warning(

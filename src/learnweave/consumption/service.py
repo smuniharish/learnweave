@@ -161,6 +161,7 @@ class ExclusionReason(StrEnum):
     STALE_INDEX = "stale_index"
     NOT_ACTIVE = "not_active"
     SCOPE_MISMATCH = "scope_mismatch"
+    REASSESSMENT_PENDING = "reassessment_pending"
     NOT_APPLICABLE = "not_applicable"
     UNKNOWN_APPLICABILITY = "unknown_applicability"
     TEMPORALLY_INVALID = "temporally_invalid"
@@ -193,9 +194,17 @@ class RetrievedKnowledge(FrozenModel):
 
 
 class ReconcileIndexRequest(Request):
-    """Bring the retrieval index in line with authoritative knowledge state."""
+    """Bring the retrieval index in line with authoritative knowledge state.
+
+    Attributes:
+        scope: Scope to reconcile.
+        verify: Re-index every active artifact even when RetrievalLoom
+            already holds exactly the expected documents, to repair
+            content changed outside LearnWeave.
+    """
 
     scope: Scope
+    verify: bool = False
 
 
 class ReconciliationStatus(StrEnum):
@@ -217,12 +226,46 @@ class ReconcileReport(FrozenModel):
         removed: Artifacts removed from the index.
         failed: Artifacts that could not be synchronized and will be retried.
         generation: Index generation the pass reconciled against.
+        foreign: Documents unknown to LearnWeave, for example written
+            directly to the collection or left behind by erased knowledge,
+            that were purged from the index.
+        generation: Index generation the pass reconciled against.
+        expected_documents: Active artifacts the index should hold.
+        index_documents: Active documents RetrievalLoom held after the pass;
+            ``None`` when they were not checked or could not be read.
+        exact: Whether the index was checked by listing document ids;
+            ``False`` when only RetrievalLoom's document count was available,
+            for example because the access policy does not grant listing.
+        missing: Active artifacts still absent from the index after repair.
+        unexpected: Documents still in the index after repair that should
+            not be, for example written concurrently by another process.
     """
 
     indexed: tuple[str, ...] = ()
     removed: tuple[str, ...] = ()
     failed: tuple[str, ...] = ()
+    foreign: tuple[str, ...] = ()
     generation: str | None = None
+    expected_documents: int | None = None
+    index_documents: int | None = None
+    exact: bool = False
+    missing: tuple[str, ...] = ()
+    unexpected: tuple[str, ...] = ()
+
+    @property
+    def verified(self) -> bool:
+        """Return whether RetrievalLoom holds exactly the expected documents.
+
+        With ``exact``, the listed ids equal the active artifacts. Otherwise
+        only the counts were compared. Retrieval never returns documents it
+        cannot resolve: every hit is checked against authoritative state.
+        """
+        return (
+            self.index_documents is not None
+            and self.index_documents == self.expected_documents
+            and not self.missing
+            and not self.unexpected
+        )
 
     @property
     def status(self) -> ReconciliationStatus:
@@ -253,22 +296,29 @@ class ConsumptionService:
         """Synchronize one changed artifact with the index."""
         was_indexed = previous is not None and previous.status is KnowledgeStatus.ACTIVE
         if current.status is KnowledgeStatus.ACTIVE or was_indexed:
-            await self._sync(current.scope, [current])
+            await self._sync_latest(current.scope, {current.id})
 
     async def reconcile(self, request: ReconcileIndexRequest) -> ReconcileReport:
         """Index every active artifact at its current version and remove everything else."""
         await self._runtime.authorize(
             request.principal, request.scope, Action.MAINTAIN, "knowledge.reconcile"
         )
-        return await self.reconcile_scope(request.scope)
+        return await self.reconcile_scope(request.scope, verify=request.verify)
 
-    async def reconcile_scope(self, scope: Scope) -> ReconcileReport:
+    async def reconcile_scope(self, scope: Scope, *, verify: bool = False) -> ReconcileReport:
         """Reconcile one scope; used by maintenance and lazily before retrieval.
 
         The scope counts as reconciled only when every required entry was
         synchronized with the current index generation; otherwise the next
         retrieval reconciles again and retries the failed entries, which
         are also persisted as failed so a restarted process retries them.
+
+        After synchronizing, the ids RetrievalLoom lists as active are
+        compared with the active artifacts. Missing artifacts are indexed
+        again, inactive knowledge is removed and documents LearnWeave does
+        not know are purged; ``verify`` re-indexes every active artifact.
+        When listing is unavailable, only the document count is compared,
+        and a difference re-indexes every active artifact.
         """
         lock = self._locks.setdefault(scope.key, asyncio.Lock())
         async with lock:
@@ -292,9 +342,154 @@ class ConsumptionService:
                 and (entry.indexed_version is not None or entry.state is IndexState.FAILED)
             ]
             report = await self._sync(scope, stale, orphans=orphans)
+            active = [a for a in artifacts.values() if _desired(a) is not None]
+            if report.status is ReconciliationStatus.RECONCILED:
+                listed = await self._list(scope)
+                if listed is not None:
+                    report = await self._repair(scope, report, active, listed, verify=verify)
+                    if report.status is ReconciliationStatus.RECONCILED:
+                        self._reconciled[scope.key] = generation
+                    return report.model_copy(
+                        update={"generation": generation, "expected_documents": len(active)}
+                    )
+                count = await self._count(scope)
+                if verify or (count is not None and count != len(active)):
+                    repair = await self._sync(scope, active)
+                    report = report.model_copy(
+                        update={
+                            "indexed": tuple(sorted({*report.indexed, *repair.indexed})),
+                            "failed": repair.failed,
+                        }
+                    )
+                    count = await self._count(scope)
+                report = report.model_copy(update={"index_documents": count})
             if report.status is ReconciliationStatus.RECONCILED:
                 self._reconciled[scope.key] = generation
-            return report.model_copy(update={"generation": generation})
+            return report.model_copy(
+                update={"generation": generation, "expected_documents": len(active)}
+            )
+
+    async def erase(self, scope: Scope, artifact_ids: list[str]) -> tuple[str, ...]:
+        """Erase every indexed version of artifacts, then re-index those still active.
+
+        Used when source experiences are deleted: earlier versions of
+        derived knowledge are purged from RetrievalLoom, not only marked
+        deleted, and current active versions are indexed again.
+
+        Returns:
+            Artifacts whose erasure failed; repeating the call retries them.
+        """
+        if not artifact_ids:
+            return ()
+        lock = self._locks.setdefault(scope.key, asyncio.Lock())
+        async with lock:
+            error = await self._attempt(self._index.purge(scope, artifact_ids))
+            if error is not None:
+                self._reconciled.pop(scope.key, None)
+                return tuple(sorted(artifact_ids))
+            artifacts, gone = [], []
+            for aid in sorted(artifact_ids):
+                artifact = await self._ledger.get(scope, aid)
+                if artifact is not None and _desired(artifact) is not None:
+                    artifacts.append(artifact)
+                else:
+                    gone.append(aid)
+            # Purged documents are already absent; removal only records that state.
+            await self._sync(scope, artifacts, orphans=gone)
+            return ()
+
+    async def residue(self, scope: Scope, artifact_ids: list[str]) -> tuple[str, ...] | None:
+        """Erase and return inactive artifacts that RetrievalLoom still stored.
+
+        A probe for erasure verification: a purge reports which documents it
+        found, so purging inactive knowledge shows whether any of it
+        remained, and removes it. Active artifacts are not probed, since
+        their current version is meant to be indexed.
+
+        Returns:
+            Inactive artifacts that were still stored, or ``None`` when
+            RetrievalLoom could not be reached.
+        """
+        inactive = []
+        for aid in sorted(artifact_ids):
+            artifact = await self._ledger.get(scope, aid)
+            if artifact is None or _desired(artifact) is None:
+                inactive.append(aid)
+        if not inactive:
+            return ()
+        try:
+            return await self._index.purge(scope, inactive)
+        except (IntegrationError, OperationTimeoutError):
+            return None
+
+    async def _repair(
+        self,
+        scope: Scope,
+        report: ReconcileReport,
+        active: list[KnowledgeArtifact],
+        listed: frozenset[str],
+        *,
+        verify: bool,
+    ) -> ReconcileReport:
+        """Repair the differences between listed documents and active artifacts."""
+        expected = {artifact.id for artifact in active}
+        targets = (expected | listed) if verify else (expected ^ listed)
+        known, foreign = [], []
+        for aid in sorted(targets):
+            # Re-read so a change committed since the pass started is not undone.
+            artifact = await self._ledger.get(scope, aid)
+            if artifact is None:
+                foreign.append(aid)
+            else:
+                known.append(artifact)
+        repair = await self._sync(scope, known) if known else ReconcileReport()
+        failed = list(repair.failed)
+        purged: tuple[str, ...] = ()
+        if foreign:
+            error = await self._attempt(self._index.purge(scope, foreign))
+            if error is None:
+                purged = tuple(foreign)
+            else:
+                failed.extend(foreign)
+        report = report.model_copy(
+            update={
+                "indexed": tuple(sorted({*report.indexed, *repair.indexed})),
+                "removed": tuple(sorted({*report.removed, *repair.removed})),
+                "failed": tuple(sorted(failed)),
+                "foreign": purged,
+            }
+        )
+        if failed:
+            self._reconciled.pop(scope.key, None)
+        after = await self._list(scope)
+        if after is None:
+            return report
+        return report.model_copy(
+            update={
+                "exact": True,
+                "index_documents": len(after),
+                "missing": tuple(sorted(expected - after)),
+                "unexpected": tuple(sorted(after - expected)),
+            }
+        )
+
+    async def _list(self, scope: Scope) -> frozenset[str] | None:
+        try:
+            return await self._index.active_ids(scope)
+        except (IntegrationError, OperationTimeoutError) as failure:
+            logger.warning(
+                "retrieval index listing unavailable", extra={"error": type(failure).__name__}
+            )
+            return None
+
+    async def _count(self, scope: Scope) -> int | None:
+        try:
+            return await self._index.active_count(scope)
+        except (IntegrationError, OperationTimeoutError) as failure:
+            logger.warning(
+                "retrieval index status unavailable", extra={"error": type(failure).__name__}
+            )
+            return None
 
     async def retrieve(self, request: RetrieveKnowledgeRequest) -> RetrievedKnowledge:
         """Retrieve through RetrievalLoom and return only authoritatively qualified knowledge."""
@@ -319,15 +514,14 @@ class ConsumptionService:
         at = request.at or runtime.clock()
         items: list[QualifiedKnowledge] = []
         excluded: list[Exclusion] = []
-        resync: list[KnowledgeArtifact] = []
-        orphans: list[str] = []
+        resync: set[str] = set()
         missing: set[str] = set()
         for hit in outcome.hits:
             if len(items) >= request.top_k:
                 break
             artifact = await self._ledger.get(request.scope, hit.artifact_id)
             if artifact is None:
-                orphans.append(hit.artifact_id)
+                resync.add(hit.artifact_id)
                 excluded.append(
                     _exclude(hit.artifact_id, ExclusionReason.NOT_FOUND, "no authoritative record")
                 )
@@ -339,7 +533,7 @@ class ConsumptionService:
                 )
                 continue
             if artifact.status is not KnowledgeStatus.ACTIVE:
-                resync.append(artifact)
+                resync.add(artifact.id)
                 excluded.append(
                     _exclude(
                         artifact.id,
@@ -349,12 +543,21 @@ class ConsumptionService:
                 )
                 continue
             if hit.version != artifact.version:
-                resync.append(artifact)
+                resync.add(artifact.id)
                 excluded.append(
                     _exclude(
                         artifact.id,
                         ExclusionReason.STALE_INDEX,
                         f"index holds version {hit.version}, authoritative version is {artifact.version}",
+                    )
+                )
+                continue
+            if blocker := await self._ledger.source_blocker(artifact):
+                excluded.append(
+                    _exclude(
+                        artifact.id,
+                        ExclusionReason.REASSESSMENT_PENDING,
+                        blocker,
                     )
                 )
                 continue
@@ -367,8 +570,8 @@ class ConsumptionService:
                 + ", ".join(sorted(missing))
                 + "; supply it, or set allow_unknown_applicability in the consumer policy"
             )
-        if resync or orphans:
-            await self._sync(request.scope, resync, orphans=orphans)
+        if resync:
+            await self._sync_latest(request.scope, resync)
         return RetrievedKnowledge(
             items=tuple(items),
             excluded=tuple(excluded),
@@ -454,6 +657,19 @@ class ConsumptionService:
             warnings=tuple(warnings),
         )
 
+    async def _sync_latest(self, scope: Scope, artifact_ids: set[str]) -> None:
+        """Serialize local index writes and resolve notifications against current state."""
+        lock = self._locks.setdefault(scope.key, asyncio.Lock())
+        async with lock:
+            artifacts, orphans = [], []
+            for aid in sorted(artifact_ids):
+                artifact = await self._ledger.get(scope, aid)
+                if artifact is None:
+                    orphans.append(aid)
+                else:
+                    artifacts.append(artifact)
+            await self._sync(scope, artifacts, orphans=orphans)
+
     async def _sync(
         self, scope: Scope, artifacts: list[KnowledgeArtifact], *, orphans: list[str] | None = None
     ) -> ReconcileReport:
@@ -514,7 +730,7 @@ class ConsumptionService:
             failed=tuple(aid for aid, error in errors.items() if error is not None),
         )
 
-    async def _attempt(self, call: Awaitable[None]) -> str | None:
+    async def _attempt(self, call: Awaitable[object]) -> str | None:
         try:
             await call
         except (IntegrationError, OperationTimeoutError) as failure:

@@ -8,7 +8,7 @@ import subprocess
 import sys
 from datetime import timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, override
 
 import pytest
 from pydantic import ValidationError
@@ -17,7 +17,7 @@ from learnweave import LearnWeaveConfig
 from learnweave.config import OperationLimits
 from learnweave.core import SourceKind
 from learnweave.core.runtime import AuditEvent
-from learnweave.errors import InvalidRequestError, NotFoundError
+from learnweave.errors import ConflictError, InvalidRequestError, NotFoundError
 from learnweave.experiences import (
     CorrectExperienceRequest,
     DeleteExperiencesRequest,
@@ -58,10 +58,11 @@ from tests.support import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable
+    from collections.abc import Awaitable, Sequence
 
     from learnweave import LearnWeave
     from learnweave.experiences import ExperienceView
+    from learnweave.repositories.base import Operation
     from tests.conftest import Factory
     from tests.support import Clock, ScriptedProvider
 
@@ -214,6 +215,62 @@ async def test_ingest_is_idempotent_and_detects_conflicts(lw: LearnWeave) -> Non
     assert again.created == 0
     stored = await view(lw, first.items[0].experience_id)
     assert stored.experience.description == recovery(1).description
+
+
+@pytest.mark.parametrize("identical", [True, False])
+async def test_concurrent_sqlite_ingestion_classifies_collision_and_keeps_unrelated_items(
+    make: Factory, tmp_path: Path, identical: bool
+) -> None:
+    barrier = asyncio.Barrier(2)
+
+    class CoordinatedRepository(SQLiteRepository):
+        first_batch = True
+
+        @override
+        async def commit(self, operations: Sequence[Operation]) -> None:
+            if self.first_batch and any(op.kind == Experience.KIND for op in operations):
+                self.first_batch = False
+                await barrier.wait()
+            await super().commit(operations)
+
+    path = tmp_path / "concurrent-ingest.db"
+    first = await make(repository=CoordinatedRepository(path), clock=lambda: START)
+    second = await make(
+        repository=CoordinatedRepository(path), clock=lambda: START + timedelta(seconds=1)
+    )
+    shared = recovery(1)
+    different = shared if identical else shared.evolve(description="different report")
+
+    left, right = await asyncio.gather(
+        first.experiences.ingest(
+            IngestExperiencesRequest(scope=SCOPE, experiences=(shared, recovery(2)))
+        ),
+        second.experiences.ingest(
+            IngestExperiencesRequest(scope=SCOPE, experiences=(different, recovery(3)))
+        ),
+    )
+
+    other = IngestStatus.DUPLICATE if identical else IngestStatus.CONFLICT
+    assert {left.items[0].status, right.items[0].status} == {IngestStatus.CREATED, other}
+    assert left.items[0].experience_id == right.items[0].experience_id
+    assert left.items[1].status is right.items[1].status is IngestStatus.CREATED
+    results = await first.experiences.list(ListExperiencesRequest(scope=SCOPE))
+    assert len(results) == 3
+    assert all(item.outcome is not None for item in results)
+
+
+async def test_an_ingest_conflict_without_a_concurrent_winner_is_raised(make: Factory) -> None:
+    class Refusing(InMemoryRepository):
+        @override
+        async def commit(self, operations: Sequence[Operation]) -> None:
+            if any(op.kind == Experience.KIND for op in operations):
+                raise ConflictError("a related record changed")
+            await super().commit(operations)
+
+    lw = await make(repository=Refusing())
+
+    with pytest.raises(ConflictError, match="related record"):
+        await lw.experiences.ingest(IngestExperiencesRequest(scope=SCOPE, experiences=(plain(),)))
 
 
 _INGEST_IN_PROCESS = """
@@ -509,6 +566,79 @@ async def test_a_verification_racing_another_keeps_one_decision(
 
 
 # --- observations -------------------------------------------------------------------------
+
+
+async def test_observation_source_time_survives_reload_and_verification(
+    make: Factory, tmp_path: Path, clock: Clock
+) -> None:
+    path = tmp_path / "observations.db"
+    lw = await make(repository=SQLiteRepository(path))
+    observed_at = START.astimezone(timezone(timedelta(hours=-5))) + timedelta(minutes=10)
+    item = plain(
+        observations=(
+            ObservationInput(
+                category=ObservationCategory.MEASUREMENT,
+                description="deploy latency",
+                observed_at=observed_at,
+            ),
+            ObservationInput(category=ObservationCategory.FACTUAL, description="time unknown"),
+        )
+    )
+    experience_id = await ingest_one(lw, item)
+    initial_recorded_at = clock()
+    await lw.close()
+
+    restarted = await make(repository=SQLiteRepository(path))
+    original = await view(restarted, experience_id)
+    measured, unknown = original.observations
+    assert original.experience.occurred_at == START
+    assert measured.observed_at == observed_at
+    assert measured.recorded_at == initial_recorded_at
+    assert unknown.observed_at is None
+    clock.advance(hours=1)
+    verified = await restarted.experiences.verify_observation(
+        VerifyObservationRequest(
+            scope=SCOPE,
+            observation_id=measured.id,
+            verification=VerificationStatus.VERIFIED,
+            verifier=HUMAN,
+            principal="reviewer",
+            reason="confirmed in deployment metrics",
+        )
+    )
+    assert verified.observed_at == observed_at
+    assert verified.recorded_at == clock()
+    assert original.experience.recorded_at == initial_recorded_at
+
+
+async def test_observation_producer_cannot_verify_its_own_observation(lw: LearnWeave) -> None:
+    experience_id = await ingest_one(
+        lw,
+        plain(
+            observations=(
+                ObservationInput(
+                    category=ObservationCategory.MEASUREMENT,
+                    description="initial probe reading",
+                    provenance=HUMAN,
+                ),
+            )
+        ),
+    )
+    (observation,) = (await view(lw, experience_id)).observations
+
+    with pytest.raises(InvalidRequestError, match="independent source"):
+        await lw.experiences.verify_observation(
+            VerifyObservationRequest(
+                scope=SCOPE,
+                observation_id=observation.id,
+                verification=VerificationStatus.VERIFIED,
+                verifier=HUMAN,
+                principal="reviewer",
+                reason="checked",
+            )
+        )
+
+    assert (await view(lw, experience_id)).observations == (observation,)
 
 
 async def test_observations_are_verified_by_supersession(

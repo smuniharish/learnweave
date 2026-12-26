@@ -17,7 +17,9 @@ PACKAGES = sorted(
     ["learnweave"]
     + [m.name for m in pkgutil.walk_packages(learnweave.__path__, "learnweave.") if m.ispkg]
 )
-PUBLIC = frozenset({*PACKAGES, "learnweave.config", "learnweave.errors"})
+PUBLIC = frozenset(
+    {*PACKAGES, "learnweave.config", "learnweave.errors", "learnweave.repositories.postgres"}
+)
 """Modules applications import from; every other module is internal."""
 
 

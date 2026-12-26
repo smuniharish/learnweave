@@ -7,8 +7,8 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from learnweave import LearnWeaveConfig
-from learnweave.config import GovernanceConfig, GovernancePolicy
+from learnweave import InvalidRequestError, LearnWeaveConfig
+from learnweave.config import GovernanceConfig, GovernancePolicy, OperationLimits
 from learnweave.core import RiskLevel
 from learnweave.evidence import RecordEvidenceRequest
 from learnweave.experiences import DeleteExperiencesRequest, IngestExperiencesRequest
@@ -16,6 +16,8 @@ from learnweave.governance import LifecycleAction, ReviewDecision
 from learnweave.intelligence import ListPatternsRequest, PatternStatus, RetirePatternRequest
 from learnweave.knowledge import FreshnessState, KnowledgeStatus, TemporalValidity
 from learnweave.orchestration import RunLearningRequest
+from learnweave.repositories import InMemoryRepository
+from learnweave.repositories.base import Store
 from learnweave.temporal import (
     DueReviewsRequest,
     FreshnessRequest,
@@ -25,6 +27,7 @@ from learnweave.temporal import (
     ReassessmentTrigger,
 )
 from learnweave.temporal.assessment import assess_freshness, schedule
+from learnweave.temporal.service import ReassessmentSweep
 from tests.support import SCOPE, START, active_procedure, current, recovery
 from tests.test_governance import AUTO, change, contradiction, propose, review, support
 
@@ -614,3 +617,27 @@ async def test_history_is_oldest_first(auto: LearnWeave, clock: Clock) -> None:
 
     assert await history(auto, active.id) == (first, second)
     assert await history(auto, "kn-unknown") == ()
+
+
+async def test_reassessing_everything_continues_in_bounded_batches(
+    make: Factory, clock: Clock
+) -> None:
+    repository = InMemoryRepository()
+    initial = await make(repository=repository)
+    first = await active_procedure(initial, clock)
+    second = await propose(initial, clock(), claim="Restart the worker after draining the queue")
+    capped = await make(
+        LearnWeaveConfig(limits=OperationLimits(max_reassessment_records=1)),
+        repository=repository,
+    )
+
+    batches = [await reassess(capped, Trigger.POLICY) for _ in range(2)]
+
+    assert [batch.complete for batch in batches] == [False, True]
+    reassessed = [r.artifact_id for batch in batches for r in batch.reassessments]
+    assert sorted(reassessed) == sorted([first.id, second.id])
+    assert await Store(repository).get(ReassessmentSweep, SCOPE, Trigger.POLICY.value) is None
+    again = await reassess(capped, Trigger.POLICY)
+    assert (again.complete, len(again.reassessments)) == (False, 1)
+    with pytest.raises(InvalidRequestError, match="max_reassessment_records"):
+        await reassess(capped, Trigger.POLICY, first.id, second.id)

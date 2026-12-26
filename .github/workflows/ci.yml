@@ -30,7 +30,7 @@ jobs:
         with:
           python-version: "3.14"
           enable-cache: true
-      - run: uv sync --locked --group dev
+      - run: uv sync --locked --group dev --all-extras
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run pyrefly check
@@ -43,11 +43,29 @@ jobs:
       matrix:
         os: [ubuntu-latest]
         python-version: ["3.12", "3.13", "3.14"]
+        coverage: ["100"]
         include:
+          # Hosted Windows and macOS runners have no service containers, so the
+          # PostgreSQL contract is skipped there and the coverage gate is Linux-only.
           - os: windows-latest
             python-version: "3.14"
+            coverage: "0"
           - os: macos-latest
             python-version: "3.14"
+            coverage: "0"
+    services:
+      postgres:
+        image: ${{ matrix.os == 'ubuntu-latest' && 'postgres:17-alpine' || '' }}
+        env:
+          POSTGRES_PASSWORD: learnweave
+          POSTGRES_DB: learnweave
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s
+          --health-timeout 5s --health-retries 15
+    env:
+      LEARNWEAVE_TEST_POSTGRES_DSN: ${{ matrix.os == 'ubuntu-latest' && 'postgresql://postgres:learnweave@127.0.0.1:5432/learnweave' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -56,10 +74,11 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
-      - run: uv sync --locked --group dev
-      # Offline: no model endpoint, network or model weights. Warnings are errors
+      - run: uv sync --locked --group dev --all-extras
+      # No model endpoint, network or model weights; on Linux a disposable
+      # PostgreSQL service backs tests/test_postgres.py. Warnings are errors
       # (pyproject.toml) and line and branch coverage must stay at 100%.
-      - run: uv run pytest -m "not live_llm" --cov=learnweave --cov-branch --cov-report=term-missing
+      - run: uv run pytest -m "not live_llm" --cov=learnweave --cov-branch --cov-report=term-missing --cov-fail-under=${{ matrix.coverage }}
 
   lowest:
     name: Test with the lowest supported dependencies
@@ -72,7 +91,7 @@ jobs:
         with:
           python-version: "3.12"
           enable-cache: true
-      - run: uv sync --resolution lowest-direct --group dev
+      - run: uv sync --resolution lowest-direct --group dev --all-extras
       - run: uv run --no-sync pytest -m "not live_llm" -p no:cov
 
   live-llm:

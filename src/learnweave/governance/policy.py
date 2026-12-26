@@ -7,9 +7,10 @@ from typing import TYPE_CHECKING
 
 from learnweave.core.models import compared
 from learnweave.evidence.models import (
-    ANALYSIS_SOURCE,
     Evidence,
+    analysis_evidence_reference,
     assess_evidence,
+    canonical_evidence,
     claim_confidence,
     withdrawn,
 )
@@ -76,7 +77,10 @@ class Assessor:
         records: dict[str, Evidence] = {}
         for subject in sorted(subjects):
             for record in await store.find(Evidence, scope, field="subject", value=subject):
-                if record.provenance.source_id == ANALYSIS_SOURCE and record.id not in evidence_ids:
+                if (
+                    analysis_evidence_reference(record) is not None
+                    and record.id not in evidence_ids
+                ):
                     continue
                 records[record.id] = record
         for evidence_id in evidence_ids:
@@ -98,12 +102,13 @@ class Assessor:
         """Assess ``evidence`` and compare it with the applicable policy."""
         config = self._runtime.config
         policy = config.governance.policy_for(knowledge_type, scope.namespace, risk)
+        canonical = canonical_evidence(evidence)
         assessment = assess_evidence(
-            evidence,
+            canonical,
             now=self._runtime.clock(),
             half_life=config.temporal.profiles[volatility].half_life,
         )
-        confidence = claim_confidence(evidence, assessment)
+        confidence = claim_confidence(canonical, assessment)
         failures: list[str] = []
         if assessment.strength < policy.min_evidence_strength:
             strength, floor = compared(assessment.strength, policy.min_evidence_strength)
@@ -205,6 +210,10 @@ def revised_status(
 
 def routed_status(check: PolicyCheck) -> tuple[KnowledgeStatus, str]:
     """Return the status an assessed, not yet validated claim should move to."""
+    if check.critical_contradiction:
+        return KnowledgeStatus.ASSESSED, "; ".join(
+            ("critical contradicting evidence", *check.failures)
+        )
     if not check.met:
         return KnowledgeStatus.ASSESSED, "; ".join(check.failures)
     if check.policy.require_human_review:

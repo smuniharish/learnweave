@@ -201,6 +201,7 @@ class KnowledgeArtifact(Record):
     @override
     def index_values(self) -> IndexValues:
         return index_of(
+            key=self.id,
             status=self.status.value,
             type=self.knowledge_type.value,
             pattern=[ref.split("@")[0] for ref in self.source_pattern_ids],

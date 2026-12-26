@@ -159,7 +159,7 @@ class LearnWeave:
             )
         self._repository = repository
         caller = ExternalCaller(self.config.limits)
-        self._store = Store(self._repository)
+        self._store = Store(self._repository, ready=False)
         runtime = Runtime(
             config=self.config,
             store=self._store,
@@ -177,13 +177,18 @@ class LearnWeave:
 
         temporal = TemporalService(runtime, ledger, assessor)
         learning = LearningService(runtime, ledger, assessor, self._assistant)
+        consumption = ConsumptionService(runtime, ledger, self._index)
         retention = RetentionService(
-            runtime, ledger, temporal, PatternWriter(runtime, parts.detectors), learning
+            runtime,
+            ledger,
+            temporal,
+            PatternWriter(runtime, parts.detectors),
+            learning,
+            consumption,
         )
         experiences = ExperienceService(runtime, self._assistant, retention)
         patterns = PatternService(runtime, experiences, self._assistant, parts.detectors)
         evaluation = EvaluationService(runtime, ledger, temporal)
-        consumption = ConsumptionService(runtime, ledger, self._index)
         orchestration = OrchestrationService(
             runtime, ledger, patterns, learning, temporal, consumption
         )
@@ -266,6 +271,7 @@ class LearnWeave:
                 if interrupted and not isinstance(error, asyncio.CancelledError):
                     raise asyncio.CancelledError from error
                 raise
+            self._store.mark_ready()
             self._state = LifecycleState.STARTED
 
     async def close(self) -> None:

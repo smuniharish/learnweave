@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 import re
 import statistics
+from datetime import UTC
 from enum import StrEnum
 from statistics import NormalDist
 from typing import TYPE_CHECKING, Annotated, ClassVar, Self, override
@@ -40,6 +41,17 @@ Fraction = Annotated[float, Field(ge=0.0, le=1.0)]
 
 ANALYSIS_SOURCE = "learnweave-pattern-analysis"
 """Provenance source of evidence that LearnWeave derives from pattern analysis."""
+
+
+class PendingEvidenceReview(Record):
+    """Blocks use of evidence-linked knowledge until recording is reassessed."""
+
+    KIND: ClassVar[str] = "pending_evidence_review"
+    subject_ids: tuple[Identifier, ...]
+
+    @override
+    def index_values(self) -> IndexValues:
+        return index_of(subject=self.subject_ids)
 
 
 class EvidenceType(StrEnum):
@@ -242,36 +254,41 @@ class Evidence(Record):
 
     @override
     def index_values(self) -> IndexValues:
-        return index_of(subject=self.subject_ids, relation=self.relation.value)
+        return index_of(
+            subject=self.subject_ids, relation=self.relation.value, experience=self.experience_refs
+        )
 
     @classmethod
     def from_input(
         cls, evidence_id: str, scope: object, item: EvidenceInput, recorded_at: datetime
     ) -> Evidence:
         """Build a record from an input."""
-        origins = item.origin_sources or (item.provenance.source_id,)
-        dumped = item.model_dump(mode="json")
-        content = fingerprint(
-            [
-                dumped["relation"],
-                dumped["summary"],
-                dumped["statistic"],
-                dumped["trend"],
-                sorted(set(origins)),
-                dumped["context"],
-                dumped["observed_at"],
-            ]
-        )
+        origins = tuple(sorted(set(item.origin_sources or (item.provenance.source_id,))))
         return cls.model_validate(
             {
                 **dict(item),
                 "id": evidence_id,
                 "scope": scope,
-                "origin_sources": tuple(sorted(set(origins))),
+                "origin_sources": origins,
                 "recorded_at": recorded_at,
-                "content_fingerprint": content,
+                "content_fingerprint": _observation_fingerprint(item, origins),
             }
         )
+
+
+def _observation_fingerprint(item: Evidence | EvidenceInput, origins: tuple[str, ...]) -> str:
+    observed = item.observed_at.astimezone(UTC).isoformat().removesuffix("+00:00") + "Z"
+    return fingerprint(
+        [
+            item.relation.value,
+            item.summary,
+            None if item.statistic is None else item.statistic.model_dump(mode="json"),
+            None if item.trend is None else item.trend.model_dump(mode="json"),
+            origins,
+            item.context,
+            observed,
+        ]
+    )
 
 
 _ANALYSIS_ID = re.compile(r"(?P<pattern>.+)@v(?P<version>[1-9][0-9]*):analysis")
@@ -280,6 +297,15 @@ _ANALYSIS_ID = re.compile(r"(?P<pattern>.+)@v(?P<version>[1-9][0-9]*):analysis")
 def analysis_evidence_id(pattern_id: str, version: int) -> str:
     """Return the identifier of the analysis evidence of a pattern version."""
     return f"{pattern_id}@v{version}:analysis"
+
+
+def analysis_evidence_reference(evidence: Evidence) -> tuple[str, int] | None:
+    """Identify pattern analysis by both its provenance and versioned record identifier."""
+    if evidence.provenance.source_id == ANALYSIS_SOURCE and (
+        match := _ANALYSIS_ID.fullmatch(evidence.id)
+    ):
+        return match["pattern"], int(match["version"])
+    return None
 
 
 def withdrawn(evidence: Evidence, deletions: Deletions) -> bool:
@@ -292,10 +318,8 @@ def withdrawn(evidence: Evidence, deletions: Deletions) -> bool:
     """
     if deletions.withdraws(evidence.experience_refs, evidence.recorded_at):
         return True
-    if evidence.provenance.source_id != ANALYSIS_SOURCE:
-        return False
-    match = _ANALYSIS_ID.fullmatch(evidence.id)
-    return match is not None and deletions.depended(match["pattern"], int(match["version"]))
+    reference = analysis_evidence_reference(evidence)
+    return reference is not None and deletions.depended(*reference)
 
 
 class EvidenceGrade(StrEnum):
@@ -432,6 +456,12 @@ _SEVERE = frozenset({RiskLevel.HIGH, RiskLevel.CRITICAL})
 
 
 _SEVERITY_ORDER = (RiskLevel.LOW, RiskLevel.MEDIUM, RiskLevel.HIGH, RiskLevel.CRITICAL)
+_DECISION_ORDER = (
+    VerificationStatus.UNVERIFIED,
+    VerificationStatus.VERIFIED,
+    VerificationStatus.DISPUTED,
+    VerificationStatus.REJECTED,
+)
 
 
 def canonical_evidence(evidence: Iterable[Evidence]) -> CanonicalEvidence:
@@ -443,7 +473,8 @@ def canonical_evidence(evidence: Iterable[Evidence]) -> CanonicalEvidence:
     and content of the earliest copy and combines what the copies add:
 
     * verification: the latest copy that carries a decision (verified,
-      disputed or rejected) wins; unverified copies add no information;
+      disputed or rejected) wins; ties take the most conservative decision
+      and unverified copies add no information;
     * severity: the highest, so a later critical report is never lost;
     * source credibility: the lowest, so copies cannot raise it;
     * reproducibility: the latest known result.
@@ -453,19 +484,26 @@ def canonical_evidence(evidence: Iterable[Evidence]) -> CanonicalEvidence:
     other conditions or at another time, are never merged.
     """
     groups: dict[str, list[Evidence]] = {}
-    for record in sorted(evidence, key=lambda item: (item.recorded_at, item.id)):
-        groups.setdefault(record.content_fingerprint, []).append(record)
+    for record in sorted(evidence, key=lambda item: (item.recorded_at.astimezone(UTC), item.id)):
+        content = record.content_fingerprint
+        # Older records hashed their local timestamp; pattern analysis has a versioned identity.
+        if record.observed_at.utcoffset() and analysis_evidence_reference(record) is None:
+            content = _observation_fingerprint(record, record.origin_sources)
+        groups.setdefault(content, []).append(record)
     counted: list[Evidence] = []
     excluded: list[ExcludedEvidence] = []
-    for copies in groups.values():
+    for content, copies in groups.items():
         first, *rest = copies
-        decisions = [
-            c.verification for c in copies if c.verification is not VerificationStatus.UNVERIFIED
-        ]
+        decision = max(
+            (c for c in copies if c.verification is not VerificationStatus.UNVERIFIED),
+            key=lambda c: (c.recorded_at.astimezone(UTC), _DECISION_ORDER.index(c.verification)),
+            default=first,
+        )
         known = [c.reproducible for c in copies if c.reproducible is not None]
         merged = first.model_copy(
             update={
-                "verification": decisions[-1] if decisions else VerificationStatus.UNVERIFIED,
+                "content_fingerprint": content,
+                "verification": decision.verification,
                 "severity": max((c.severity for c in copies), key=_SEVERITY_ORDER.index),
                 "source_credibility": min(c.source_credibility for c in copies),
                 "reproducible": known[-1] if known else None,
@@ -487,7 +525,7 @@ def canonical_evidence(evidence: Iterable[Evidence]) -> CanonicalEvidence:
 
 
 def assess_evidence(
-    evidence: Iterable[Evidence], *, now: datetime, half_life: timedelta
+    evidence: Iterable[Evidence] | CanonicalEvidence, *, now: datetime, half_life: timedelta
 ) -> EvidenceAssessment:
     """Assess the evidence about one subject.
 
@@ -496,15 +534,19 @@ def assess_evidence(
     contradicting evidence is retained and reduces strength instead of being
     discarded.
     """
-    canonical = canonical_evidence(evidence)
+    canonical = (
+        evidence if isinstance(evidence, CanonicalEvidence) else canonical_evidence(evidence)
+    )
     supporting = [e for e in canonical.counted if e.relation is EvidenceRelation.SUPPORTS]
     contradicting = [e for e in canonical.counted if e.relation is EvidenceRelation.CONTRADICTS]
 
     def weight(record: Evidence) -> float:
         return _size(record) * record.source_credibility * _VERIFICATION_WEIGHT[record.verification]
 
+    assessed_at = now.astimezone(UTC)
+
     def recency(record: Evidence) -> float:
-        age = max((now - record.observed_at).total_seconds(), 0.0)
+        age = max((assessed_at - record.observed_at.astimezone(UTC)).total_seconds(), 0.0)
         return 0.5 ** (age / half_life.total_seconds())
 
     sources = {source for record in supporting for source in record.origin_sources}
@@ -543,7 +585,9 @@ def assess_evidence(
         reproducible_share=round(reproducible, 6),
         contradiction_share=round(contradiction_share, 6),
         critical_contradictions=sum(r.severity in _SEVERE for r in contradicting),
-        newest_evidence_at=max((r.observed_at for r in supporting), default=None),
+        newest_evidence_at=max(
+            (r.observed_at for r in supporting), key=lambda at: at.astimezone(UTC), default=None
+        ),
         assessed_at=now,
     )
 
@@ -578,7 +622,7 @@ def wilson_interval(successes: int, total: int, z: float = 1.96) -> tuple[float,
 
 
 def claim_confidence(
-    evidence: Iterable[Evidence], assessment: EvidenceAssessment
+    evidence: Iterable[Evidence] | CanonicalEvidence, assessment: EvidenceAssessment
 ) -> ClaimConfidence:
     """Return the confidence of a claim given its evidence.
 
@@ -610,9 +654,10 @@ def claim_confidence(
     estimate. Contradicting evidence always lowers confidence; the
     uncertainty reports the width of the plausible range of the rate.
     """
-    supporting = [
-        e for e in canonical_evidence(evidence).counted if e.relation is EvidenceRelation.SUPPORTS
-    ]
+    canonical = (
+        evidence if isinstance(evidence, CanonicalEvidence) else canonical_evidence(evidence)
+    )
+    supporting = [e for e in canonical.counted if e.relation is EvidenceRelation.SUPPORTS]
     stats = [e.statistic for e in supporting if e.statistic is not None]
     trends = [e.trend for e in supporting if e.trend is not None]
     penalty = 1 - assessment.contradiction_share

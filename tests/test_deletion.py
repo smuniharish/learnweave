@@ -10,6 +10,8 @@ from pydantic import ValidationError
 
 from learnweave import LearnWeaveConfig
 from learnweave.config import OperationLimits
+from learnweave.consumption import ExclusionReason as RetrievalExclusion
+from learnweave.consumption import RetrieveKnowledgeRequest
 from learnweave.core.runtime import EventSink
 from learnweave.errors import InvalidRequestError, StorageError
 from learnweave.evidence import AssessEvidenceRequest, ExcludedEvidence, ExclusionReason
@@ -21,6 +23,7 @@ from learnweave.experiences import (
     Experience,
     ExperienceInput,
     IngestExperiencesRequest,
+    VerifyErasureRequest,
 )
 from learnweave.experiences.models import deletion_actor
 from learnweave.governance import ReviewDecision, ReviewKnowledgeRequest
@@ -37,16 +40,19 @@ from learnweave.intelligence import (
     StabilityAssessment,
     SupportStatistics,
 )
+from learnweave.intelligence.models import MembershipRole, PatternMembership
 from learnweave.knowledge import KnowledgeStatus, KnowledgeType
 from learnweave.learning import SynthesizeKnowledgeRequest
-from learnweave.orchestration import RunLearningRequest
+from learnweave.orchestration import RunKind, RunLearningRequest, RunStatus
 from learnweave.repositories.base import Store
 from learnweave.repositories.memory import InMemoryRepository
 from learnweave.repositories.sqlite import SQLiteRepository
 from learnweave.temporal import ReassessmentHistoryRequest, ReassessmentTrigger
 from tests.support import (
+    BAD_STEPS,
     GOOD_STEPS,
     OTHER_SCOPE,
+    RECOVERY_CONTEXT,
     SCOPE,
     START,
     active_procedure,
@@ -55,6 +61,7 @@ from tests.support import (
     pending_procedure,
     recovery,
 )
+from tests.test_governance import propose, support
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -134,6 +141,49 @@ async def test_deleting_one_source_recomputes_the_pattern_from_survivors(
     )
     assert before.id in tombstone.affected_patterns
     assert "payments" not in str(tombstone.model_dump())
+
+
+async def test_deleting_a_comparison_experience_recomputes_the_baseline(
+    stored: tuple[LearnWeave, Store, InMemoryRepository],
+) -> None:
+    lw, store, _ = stored
+    await pending_procedure(lw)
+    before = await procedure_pattern(lw)
+    linked = await store.find(PatternMembership, SCOPE, field="pattern", value=before.id)
+    target = next(
+        member.experience_id for member in linked if member.role is MembershipRole.COMPARISON
+    )
+    assert target not in before.experience_ids + before.counter_experience_ids
+
+    impact = await delete(lw, target)
+
+    after = await procedure_pattern(lw)
+    assert before.id in impact.revised_patterns
+    assert after.support.baseline_size == before.support.baseline_size - 1
+    assert after.experience_ids == before.experience_ids
+    assert not await store.find(PatternMembership, SCOPE, field="experience", value=target)
+
+
+async def test_deletion_withdraws_knowledge_linked_only_through_evidence(
+    lw: LearnWeave, clock: Clock
+) -> None:
+    ingested = await lw.experiences.ingest(
+        IngestExperiencesRequest(scope=SCOPE, experiences=(recovery(0),))
+    )
+    target = ingested.items[0].experience_id
+    pending = await propose(lw, clock(), evidence=(support(clock(), experience_refs=(target,)),))
+    active = await approve(lw, pending)
+    assert active.source_experience_ids == ()
+    request = RetrieveKnowledgeRequest(scope=SCOPE, query=active.claim)
+    assert (await lw.knowledge.retrieve(request)).items
+
+    impact = await delete(lw, target)
+
+    assert impact.affected_artifacts == (active.id,)
+    reassessed = await current(lw, active.id)
+    assert reassessed.status is not KnowledgeStatus.ACTIVE
+    assert reassessed.evidence.supporting == 0
+    assert not (await lw.knowledge.retrieve(request)).items
 
 
 async def test_deleting_every_source_retires_the_pattern_and_blocks_synthesis(
@@ -219,12 +269,17 @@ async def test_linked_knowledge_is_withdrawn_and_stale_evidence_stops_counting(
     active = await active_procedure(lw, clock, evidence=False)
     analysis = active.evidence_ids[0]
     pattern_id = active.source_pattern_ids[0].split("@")[0]
+    (alternative,) = [
+        pattern.id
+        for pattern in (await patterns(lw)).values()
+        if pattern.representation.get("steps") == list(BAD_STEPS)
+    ]
     clock.advance(minutes=1)
 
     impact = await delete(lw, active.source_experience_ids[0])
 
     assert impact.affected_artifacts == (active.id,)
-    assert impact.revised_patterns == (pattern_id,)
+    assert set(impact.revised_patterns) == {pattern_id, alternative}
     withdrawn = await current(lw, active.id)
     assert withdrawn.status is KnowledgeStatus.PENDING_REVIEW
     assert withdrawn.changed_by == "learnweave-retention"
@@ -361,6 +416,78 @@ async def test_interrupted_reassessment_resumes_on_repeat(
     assert resumed.affected_patterns == tombstone.affected_patterns
     (tombstone,) = await store.find(DeletedExperience, SCOPE)
     assert tombstone.resolved
+
+
+async def test_interrupted_deletion_blocks_retrieval_until_reassessed(
+    make: Factory, tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "retention.db"
+    lw = await make(repository=SQLiteRepository(path))
+    active = await active_procedure(lw, clock, evidence=False)
+    request = RetrieveKnowledgeRequest(scope=SCOPE, query=active.claim, context=RECOVERY_CONTEXT)
+    assert any(
+        item.artifact.id == active.id for item in (await lw.knowledge.retrieve(request)).items
+    )
+    target = active.source_experience_ids[0]
+    clock.advance(seconds=1)
+
+    async def crash(*args: object) -> None:
+        raise StorageError("reassessment unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lw.experiences._experiences._impact, "reassess", crash)
+        with pytest.raises(StorageError, match="reassessment unavailable"):
+            await delete(lw, target)
+
+    await lw.close()
+    restarted = await make(repository=SQLiteRepository(path))
+    blocked = await restarted.knowledge.retrieve(request)
+    assert not blocked.items
+    assert [(item.artifact_id, item.reason) for item in blocked.excluded] == [
+        (active.id, RetrievalExclusion.REASSESSMENT_PENDING)
+    ]
+    assert (await delete(restarted, target)).already_deleted == (target,)
+    rebuilt = await current(restarted, active.id)
+    assert rebuilt.status is KnowledgeStatus.PENDING_REVIEW
+    await approve(restarted, rebuilt)
+    assert any(
+        item.artifact.id == active.id
+        for item in (await restarted.knowledge.retrieve(request)).items
+    )
+
+
+async def test_correction_withdraws_old_pattern_support_until_full_run(
+    lw: LearnWeave, clock: Clock
+) -> None:
+    active = await active_procedure(lw, clock, evidence=False)
+    pattern = await procedure_pattern(lw)
+    target = active.source_experience_ids[0]
+    read = RetrieveKnowledgeRequest(scope=SCOPE, query=active.claim, context=RECOVERY_CONTEXT)
+
+    correction = await lw.experiences.correct(
+        CorrectExperienceRequest(
+            scope=SCOPE,
+            experience_id=target,
+            replacement=recovery(200, at=START),
+            reason="correct the original incident record",
+        )
+    )
+    pending = (await patterns(lw))[pattern.id]
+    assert pending.status is PatternStatus.PENDING_REASSESSMENT
+    blocked = await lw.knowledge.retrieve(read)
+    assert not blocked.items
+    assert any(item.reason is RetrievalExclusion.REASSESSMENT_PENDING for item in blocked.excluded)
+
+    await lw.patterns.discover(DiscoverPatternsRequest(scope=SCOPE, since=START))
+    assert (await patterns(lw))[pattern.id] == pending
+
+    result = await lw.learning.run(RunLearningRequest(scope=SCOPE, kind=RunKind.HISTORICAL))
+    assert result.status is RunStatus.COMPLETED
+    revised = (await patterns(lw))[pattern.id]
+    assert revised.status is PatternStatus.ELIGIBLE_FOR_SYNTHESIS
+    assert target not in revised.experience_ids
+    assert correction.experience.id in revised.experience_ids
+    assert revised.version_id in (await current(lw, active.id)).source_pattern_ids
 
 
 async def test_synthesis_skips_patterns_relying_on_deleted_experiences(
@@ -829,3 +956,88 @@ async def test_retired_patterns_stay_retired_when_the_history_is_incomplete(
     assert pattern.id in impact.affected_patterns
     assert impact.pending_patterns == ()
     assert (await patterns(capped))[pattern.id] == retired
+
+
+async def test_deletion_erases_withdrawn_knowledge_from_the_retrieval_index(
+    lw: LearnWeave, clock: Clock
+) -> None:
+    active = await active_procedure(lw, clock, evidence=False)
+    deleted = active.source_experience_ids
+
+    impact = await delete(lw, *deleted)
+
+    assert impact.index_erasure_pending == ()
+    # A purge reports documents it still found; the deletion already erased them.
+    assert await lw._index.purge(SCOPE, [active.id]) == ()
+    report = await lw.experiences.verify_erasure(
+        VerifyErasureRequest(scope=SCOPE, experience_id=deleted[0])
+    )
+    assert report.complete
+    assert (report.source_records, report.index_residue) == (0, ())
+    assert "backups and replicas of the storage" in report.unverified
+
+
+async def test_failed_index_erasure_keeps_the_deletion_unresolved_until_repeated(
+    lw: LearnWeave, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    active = await active_procedure(lw, clock, evidence=False)
+    deleted = active.source_experience_ids
+    engine = lw._index._engine
+
+    async def unavailable(request: object) -> None:
+        raise RuntimeError("index unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, "purge", unavailable)
+        impact = await delete(lw, *deleted)
+        assert impact.index_erasure_pending == (active.id,)
+        report = await lw.experiences.verify_erasure(
+            VerifyErasureRequest(scope=SCOPE, experience_id=deleted[0])
+        )
+        assert (report.resolved, report.index_unverified, report.complete) == (False, True, False)
+
+    retried = await delete(lw, *deleted)
+
+    assert retried.already_deleted == tuple(sorted(deleted))
+    assert retried.index_erasure_pending == ()
+    report = await lw.experiences.verify_erasure(
+        VerifyErasureRequest(scope=SCOPE, experience_id=deleted[0])
+    )
+    assert report.complete
+
+
+async def test_erasure_check_reports_an_experience_that_was_never_deleted(
+    lw: LearnWeave, clock: Clock
+) -> None:
+    active = await active_procedure(lw, clock, evidence=False)
+
+    report = await lw.experiences.verify_erasure(
+        VerifyErasureRequest(scope=SCOPE, experience_id=active.source_experience_ids[0])
+    )
+
+    assert (report.tombstone, report.complete) == (False, False)
+    assert report.source_records >= 1
+
+
+async def test_deletion_rereads_survivors_when_the_history_changes_meanwhile(
+    lw: LearnWeave, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    active = await active_procedure(lw, clock, evidence=False)
+    service = lw.experiences._experiences
+    survivors = service.survivors
+    calls: list[int] = []
+
+    async def racing(*args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        found = await survivors(*args, **kwargs)
+        if len(calls) == 1:
+            await lw.experiences.ingest(
+                IngestExperiencesRequest(scope=SCOPE, experiences=[recovery(700)])
+            )
+        return found
+
+    monkeypatch.setattr(service, "survivors", racing)
+    impact = await delete(lw, active.source_experience_ids[0])
+
+    assert len(calls) == 2
+    assert impact.deleted == (active.source_experience_ids[0],)

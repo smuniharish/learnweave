@@ -46,9 +46,10 @@ The SQLite repository needs no additional dependency or server, and provides:
   its schema in place, safely even when two processes open it at once. A
   database written by a newer LearnWeave, or a file that is not a LearnWeave
   database, is refused with `StorageError` rather than risking corruption.
-- **Clean shutdown.** Closing LearnWeave waits for the running database call,
-  then closes the database. Later calls fail with `ClosedError`. If closing
-  fails, calling `close` again retries it.
+- **Startup and shutdown.** Facade operations require a successful `start`,
+  even with in-memory storage. Closing LearnWeave waits for the running
+  database call, then closes the database. Later calls fail with `ClosedError`.
+  If closing fails, calling `close` again retries it.
 
 ## Durability contract
 
@@ -72,6 +73,52 @@ semantics. **Everything is lost when the process ends.** It is the default so
 that tests and notebooks work without setup, and it is meant only for them:
 a configuration with `deployment=Deployment.PRODUCTION` refuses to start
 without durable storage.
+
+## Multi-host deployments
+
+SQLite is a local-file deployment, not a shared database for application
+instances on different hosts. Install `learnweave[postgres]` (or run
+`uv sync --extra postgres` in this repository) to use the PostgreSQL adapter.
+The base install does not import or require Psycopg.
+
+```python
+from learnweave import Components
+from learnweave.repositories.postgres import PostgreSQLRepository
+
+components = Components(
+    repository=PostgreSQLRepository(dsn, schema="learnweave", max_connections=5, timeout=10),
+    access_policy=host_access_policy,
+)
+```
+
+Use a dedicated database or a schema no untrusted role can write to. The
+configured role must be able to create the schema and run migrations at startup.
+Keep the DSN in host-managed secrets and require TLS for remote connections.
+Each instance owns its pool; multiply `max_connections` by the number of
+instances when sizing the database. `timeout` bounds pool acquisition and each
+SQL statement. Writes to one scope serialize; other scopes can make progress
+independently. On Windows, run LearnWeave on a selector loop, for example with
+`asyncio.Runner(loop_factory=asyncio.SelectorEventLoop)`, as Psycopg does not
+support the proactor loop.
+
+Use PostgreSQL backups or `pg_dump` and rehearse `pg_restore` into a separate
+database, including the schema and its migration history. Replay source
+deletions after the backup cutoff before serving restored data. Restoring
+authoritative records does not restore RetrievalLoom's derived index.
+
+Learning runs are coordinated across hosts through a per-scope lease stored in
+the repository: a second host starting a run in the same scope gets
+`ConflictError` (or the running run back, for a repeated `idempotency_key`)
+until the first run ends or its lease, `run_timeout` plus 30 seconds, expires.
+Discovery and deletion check a per-scope source revision and reread the
+history when another host ingested or deleted concurrently. RetrievalLoom
+index updates from several hosts are not ordered with each other; they
+converge on the next reconciliation, but one indexing worker per scope is the
+simplest deployment.
+
+To run the integration test, set `LEARNWEAVE_TEST_POSTGRES_DSN` to a disposable
+database with permission to create and drop a test schema and run
+`uv run --extra postgres pytest tests/test_postgres.py --no-cov`.
 
 ## Backup and recovery
 
@@ -102,16 +149,38 @@ without durable storage.
 
 ## After a restart
 
-Knowledge, history and runs are read from the database. If LearnWeave owns the
-RetrievalLoom engine (the default in-memory engine), it detects that the index is
-new and re-indexes each scope before its first retrieval. With your own
-persistent RetrievalLoom engine, the index state is checked and only differences
-are synchronized.
+Knowledge, history and runs are read from the database. Each LearnWeave
+instance starts a new index generation and reconciles a scope on its first
+retrieval. Reconciliation uses the authoritative versions and persisted
+synchronization records, then lists the ids of the active documents
+RetrievalLoom holds and compares them with the active artifacts:
+
+- an active artifact that is missing, for example deleted directly in
+  RetrievalLoom, is indexed again;
+- inactive knowledge that is still listed is removed;
+- a document LearnWeave does not know, written by something else or left
+  behind by erased knowledge, is purged and reported in
+  `ReconcileReport.foreign`.
+
+With `ReconcileIndexRequest(verify=True)` every active artifact is also
+re-indexed, which repairs content changed outside LearnWeave. The ids are
+listed again afterwards; `ReconcileReport.verified` is true only when they
+equal the active artifacts, and `missing` and `unexpected` name any
+difference that remains. Use a collection dedicated to LearnWeave: reconciliation
+treats every unknown document in it as foreign.
+
+Listing needs RetrievalLoom's `LIST_IDS` action without a row filter. If the
+engine's access policy refuses it, LearnWeave logs a warning and compares only
+the document count (`ReconcileReport.exact` is false). A different count then
+re-indexes every active artifact, but foreign documents are not removed;
+retrieval still ignores any hit that does not resolve to current active
+knowledge.
 
 ## Retention and deletion
 
 `experiences.delete` removes experiences together with their observations and
-outcomes, and keeps the learned state consistent in the same transaction.
+outcomes. Pattern changes and the deletion tombstone commit in the same
+transaction; knowledge reassessment and index updates follow it.
 Name the experiences by LearnWeave identifier (`experience_ids`), by the
 `(source_id, external_id)` pair they were ingested with (`external_refs`), or
 both:
@@ -150,7 +219,8 @@ await lw.experiences.delete(
   them once the history fits the limit (raise it, or delete older
   experiences).
 - Knowledge derived from those patterns or experiences is withdrawn for review,
-  and evidence from deleted experiences no longer counts toward it. When its
+  including knowledge linked only through evidence about a deleted experience.
+  Evidence from deleted experiences no longer counts toward it. When its
   pattern was recomputed, the knowledge gets a new version rebuilt from that
   pattern, so the claim, evidence and confidence the reviewer sees reflect only
   the surviving experiences and the reviewer can approve it straight away.
@@ -161,6 +231,42 @@ await lw.experiences.delete(
   after deletion is new data: it can support patterns again, but evidence and
   knowledge recorded before the deletion stay withdrawn and do not start
   counting again.
+- Retrieval and governance refuse to use affected knowledge while source
+  deletion reassessment is pending, even if the current stored status still
+  says `active`. Affected knowledge is then **purged** from RetrievalLoom, which
+  erases every stored generation of the document rather than only hiding it;
+  knowledge that is still active afterwards is indexed again from its new
+  version. If the purge fails, the tombstone stays unresolved,
+  `DeletionImpact.index_erasure_pending` lists the knowledge, and repeating the
+  request retries it. SQLite's schema migrations index unresolved tombstones
+  and knowledge keys on open. Custom repositories must backfill the
+  `deleted_experience` index field `unresolved_artifact` from
+  `affected_artifacts` on unresolved tombstones, the `evidence` index field
+  `experience` from `experience_refs`, and the `knowledge_artifact` index field
+  `key` from the record id before serving traffic.
+- Discovery and deletion read a per-scope source revision before loading the
+  history and commit only if no experience was ingested or deleted meanwhile;
+  otherwise they reread, and after three attempts raise `ConflictError`.
+
+Check what a deletion left behind with `experiences.verify_erasure`:
+
+```python
+from learnweave.experiences import VerifyErasureRequest
+
+report = await lw.experiences.verify_erasure(
+    VerifyErasureRequest(scope=scope, experience_id="exp_...")
+)
+assert report.complete, report
+```
+
+`ErasureReport` checks that the source records are gone, that the tombstone is
+resolved, that no evidence still refers to the experience, that its deletion
+event was delivered, and purges any affected knowledge that is no longer active
+from RetrievalLoom, listing what it found (`index_residue`) or could not reach
+(`index_unverified`). `complete` is true only when every check is clean.
+`unverified` names what no check can reach: backups and replicas, model
+provider copies, event consumers, and documents written to RetrievalLoom
+outside LearnWeave.
 
 The returned `DeletionImpact` lists the deleted, already deleted and unknown
 experiences, the affected, revised, retired and pending patterns, and the
@@ -220,6 +326,7 @@ the storage medium depends on layers LearnWeave does not control:
 | Layer | What happens |
 | --- | --- |
 | Database pages | SQLite overwrites the content of deleted rows in the pages it frees. |
+| RetrievalLoom index | Affected knowledge is purged, which erases all stored generations; a failed purge keeps the deletion unresolved. |
 | Write-ahead log and journals | Earlier page images remain until the log is cleared. Clearing waits for active readers and open transactions, so remnants can persist for a while. |
 | Backups and snapshots | Unaffected. Expire them according to your retention policy. |
 | File system | Copy-on-write and journaling file systems, and file copies made by tools, may keep old blocks. |

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
+from learnweave.evidence.models import Evidence
 from learnweave.temporal.service import ReassessmentTrigger
 
 if TYPE_CHECKING:
@@ -48,6 +49,18 @@ class DeletionPlan:
     artifacts: tuple[str, ...] = ()
 
 
+class IndexEraser(Protocol):
+    """Erases knowledge derived from deleted experiences from the retrieval index."""
+
+    async def erase(self, scope: Scope, artifact_ids: list[str]) -> tuple[str, ...]:
+        """Erase every indexed version; return artifacts whose erasure failed."""
+        ...
+
+    async def residue(self, scope: Scope, artifact_ids: list[str]) -> tuple[str, ...] | None:
+        """Erase and return inactive artifacts still stored; ``None`` when unreachable."""
+        ...
+
+
 class RetentionService:
     """Plans the pattern consequences of a deletion and reassesses affected knowledge."""
 
@@ -58,12 +71,35 @@ class RetentionService:
         temporal: TemporalService,
         writer: PatternWriter,
         learning: LearningService,
+        index: IndexEraser,
     ) -> None:
         self._runtime = runtime
         self._ledger = ledger
         self._temporal = temporal
         self._writer = writer
         self._learning = learning
+        self._index = index
+
+    async def residue(self, scope: Scope, artifact_ids: list[str]) -> tuple[str, ...] | None:
+        """Return inactive affected knowledge still in the retrieval index, erasing it."""
+        return await self._index.residue(scope, artifact_ids)
+
+    async def retained_evidence(self, scope: Scope, experience_id: str) -> tuple[str, ...]:
+        """Return evidence that still references a deleted experience by identifier."""
+        found = await self._runtime.store.find(
+            Evidence, scope, field="experience", value=experience_id
+        )
+        return tuple(sorted(item.id for item in found))
+
+    async def invalidate(
+        self, scope: Scope, experience_id: str, *, actor: str, reason: str
+    ) -> list[Operation]:
+        """Withdraw dependent patterns in the same transaction as a source revision."""
+        linked = (await self._writer.dependents(scope, (experience_id,)))[experience_id]
+        operations, _ = await self._writer.suspend(
+            scope, (pattern.id for pattern in linked), actor=actor, reason=reason
+        )
+        return operations
 
     async def plan(
         self,
@@ -92,6 +128,13 @@ class RetentionService:
         artifacts: set[str] = set()
         linked: set[str] = set()
         dependents = await self._writer.dependents(scope, deleted)
+        evidence = await self._runtime.store.find_any(
+            Evidence, scope, field="experience", values=tuple(sorted(deleted))
+        )
+        subjects = {subject for record in evidence for subject in (record.id, *record.subject_ids)}
+        artifacts.update(
+            artifact.id for artifact in await self._temporal.linked(scope, sorted(subjects))
+        )
         for experience_id in sorted(deleted):
             patterns = dependents[experience_id]
             by_experience[experience_id] = tuple(pattern.id for pattern in patterns)
@@ -144,13 +187,20 @@ class RetentionService:
             artifacts=tuple(sorted(artifacts)),
         )
 
-    async def reassess(self, scope: Scope, artifact_ids: Iterable[str], reason: str) -> None:
+    async def reassess(
+        self, scope: Scope, artifact_ids: Iterable[str], reason: str
+    ) -> tuple[str, ...]:
         """Rebuild or withdraw affected knowledge; evidence from deleted experiences no longer counts.
 
         Knowledge whose source pattern was revised from the surviving
         experiences gets a new version with the revised claim and evidence,
         so a reviewer can act on it straight away. The rest is reassessed
-        and returned to review.
+        and returned to review. Every earlier indexed version is then erased
+        from the retrieval index, so text derived from the deleted
+        experiences does not remain there.
+
+        Returns:
+            Artifacts whose retrieval index erasure failed.
         """
         requested = set(artifact_ids)
         rebuilt = await self._learning.resynthesize(scope, requested, RETENTION_ACTOR)
@@ -165,3 +215,4 @@ class RetentionService:
             actor=RETENTION_ACTOR,
             require_review=True,
         )
+        return await self._index.erase(scope, sorted(requested))

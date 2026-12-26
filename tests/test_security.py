@@ -160,7 +160,8 @@ async def test_access_checks_fail_closed(make: Factory, policy: AccessPolicy, re
     with pytest.raises(AccessDeniedError, match=reason) as raised:
         await lw.experiences.list(ListExperiencesRequest(scope=SCOPE, principal="alice"))
     if isinstance(policy, Broken) and policy.error is not None:
-        assert raised.value.__cause__ is policy.error
+        assert raised.value.__cause__ is None
+        assert raised.value.__suppress_context__
 
 
 async def test_tenants_and_permissions_are_isolated(make: Factory) -> None:

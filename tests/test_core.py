@@ -156,12 +156,26 @@ def test_payload_size_is_bounded() -> None:
         ExperienceInput.model_validate({**base, "payload": {"blob": "x" * MAX_PAYLOAD_BYTES}})
 
 
+@pytest.mark.parametrize("field", ["context", "metadata"])
+def test_scalar_experience_maps_have_a_payload_size_limit(field: str) -> None:
+    data = {
+        "type": ExperienceType.EXECUTION,
+        "description": "ran",
+        "occurred_at": datetime(2026, 1, 1, tzinfo=UTC),
+        "provenance": provenance(),
+        field: {"blob": "x" * MAX_PAYLOAD_BYTES},
+    }
+    with pytest.raises(ValidationError, match="metadata or context exceeds"):
+        ExperienceInput.model_validate(data)
+
+
 @pytest.mark.parametrize(
     ("key", "secret"),
     [
         ("password", True),
         ("PASSWD", True),
         ("x-api-key", True),
+        ("service.API key", True),
         ("Authorization", True),
         ("private_key", True),
         ("session_cookie", True),
@@ -332,28 +346,26 @@ async def test_external_call_returns_result() -> None:
     assert await ExternalCaller(fast_limits()).call("engine", operation) == 42
 
 
-async def test_external_call_retries_foreign_errors_then_succeeds() -> None:
-    attempts: list[int] = []
+@pytest.mark.parametrize("error_type", [RuntimeError, TimeoutError])
+async def test_external_call_wraps_foreign_errors_without_retry(
+    error_type: type[Exception], caplog: pytest.LogCaptureFixture
+) -> None:
+    attempts = 0
 
-    async def operation() -> str:
-        attempts.append(1)
-        if len(attempts) < 3:
-            raise RuntimeError("transient with secret details")
-        return "ok"
-
-    caller = ExternalCaller(fast_limits(max_attempts=3))
-    assert await caller.call("engine", operation) == "ok"
-    assert len(attempts) == 3
-
-
-async def test_external_call_wraps_exhausted_foreign_errors() -> None:
     async def operation() -> None:
-        raise RuntimeError("password=hunter2")
+        nonlocal attempts
+        attempts += 1
+        raise error_type("password=hunter2")
 
     caller = ExternalCaller(fast_limits(max_attempts=2))
     with pytest.raises(ModelIntegrationError) as raised:
-        await caller.call("model", operation, error_type=ModelIntegrationError)
-    assert str(raised.value) == "model: call failed (RuntimeError)"
+        await caller.call("model", operation, error_type=ModelIntegrationError, retry_safe=True)
+    assert str(raised.value) == f"model: call failed ({error_type.__name__})"
+    assert raised.value.retryable is False
+    assert raised.value.__cause__ is None
+    assert raised.value.__suppress_context__ is True
+    assert attempts == 1
+    assert not caplog.records
 
 
 async def test_external_call_does_not_retry_non_retryable_errors() -> None:
@@ -364,23 +376,33 @@ async def test_external_call_does_not_retry_non_retryable_errors() -> None:
         raise IntegrationError("engine", "bad request", retryable=False)
 
     with pytest.raises(IntegrationError, match="bad request"):
-        await ExternalCaller(fast_limits(max_attempts=5)).call("engine", operation)
+        await ExternalCaller(fast_limits(max_attempts=5)).call("engine", operation, retry_safe=True)
     assert len(attempts) == 1
 
 
-async def test_external_call_retries_retryable_integration_errors() -> None:
+@pytest.mark.parametrize(("retry_safe", "expected"), [(True, 3), (False, 1)])
+async def test_external_call_only_retries_typed_failures_when_replay_is_safe(
+    retry_safe: bool, expected: int
+) -> None:
     attempts: list[int] = []
 
     async def operation() -> None:
         attempts.append(1)
-        raise IntegrationError("engine", "busy")
+        raise IntegrationError("engine", "busy", retryable=True)
 
+    caller = ExternalCaller(fast_limits(max_attempts=3))
+    call = (
+        caller.call("engine", operation, retry_safe=True)
+        if retry_safe
+        else caller.call("engine", operation)
+    )
     with pytest.raises(IntegrationError, match="busy"):
-        await ExternalCaller(fast_limits(max_attempts=3)).call("engine", operation)
-    assert len(attempts) == 3
+        await call
+    assert len(attempts) == expected
 
 
-async def test_external_call_times_out(caplog: pytest.LogCaptureFixture) -> None:
+@pytest.mark.parametrize("retry_safe", [True, False])
+async def test_external_call_times_out(caplog: pytest.LogCaptureFixture, retry_safe: bool) -> None:
     attempts: list[int] = []
 
     async def operation() -> None:
@@ -392,11 +414,11 @@ async def test_external_call_times_out(caplog: pytest.LogCaptureFixture) -> None
         caplog.at_level(logging.WARNING, logger="learnweave"),
         pytest.raises(OperationTimeoutError, match=r"did not answer within 0\.02s"),
     ):
-        await caller.call("engine", operation)
-    assert len(attempts) == 2
+        await caller.call("engine", operation, retry_safe=retry_safe)
+    assert len(attempts) == (2 if retry_safe else 1)
     assert [r.message for r in caplog.records if r.name == "learnweave"] == [
         "external call failed; retrying"
-    ]
+    ] * retry_safe
 
 
 async def test_external_call_backoff_is_exponential_and_capped(
@@ -412,11 +434,13 @@ async def test_external_call_backoff_is_exponential_and_capped(
     monkeypatch.setattr(asyncio, "sleep", record)
 
     async def operation() -> None:
-        raise RuntimeError("down")
+        raise IntegrationError("engine", "down", retryable=True)
 
     policy = RetryPolicy(max_attempts=5, initial_delay=1.0, multiplier=3.0, max_delay=5.0)
     with pytest.raises(IntegrationError):
-        await ExternalCaller(OperationLimits(retry=policy)).call("engine", operation)
+        await ExternalCaller(OperationLimits(retry=policy)).call(
+            "engine", operation, retry_safe=True
+        )
     assert all(
         low <= delay <= high
         for delay, low, high in zip(delays, [0.8, 2.4, 4.0, 4.0], [1.0, 3.0, 5.0, 5.0], strict=True)
@@ -425,8 +449,18 @@ async def test_external_call_backoff_is_exponential_and_capped(
     delays.clear()
     steady = policy.model_copy(update={"jitter": 0.0})
     with pytest.raises(IntegrationError):
-        await ExternalCaller(OperationLimits(retry=steady)).call("engine", operation)
+        await ExternalCaller(OperationLimits(retry=steady)).call(
+            "engine", operation, retry_safe=True
+        )
     assert delays == [1.0, 3.0, 5.0, 5.0]
+
+    delays.clear()
+    capped = steady.model_copy(update={"initial_delay": 10.0})
+    with pytest.raises(IntegrationError):
+        await ExternalCaller(OperationLimits(retry=capped)).call(
+            "engine", operation, retry_safe=True
+        )
+    assert delays == [5.0] * 4
 
 
 async def test_external_call_never_swallows_cancellation() -> None:
@@ -437,8 +471,35 @@ async def test_external_call_never_swallows_cancellation() -> None:
         raise asyncio.CancelledError
 
     with pytest.raises(asyncio.CancelledError):
-        await ExternalCaller(fast_limits(max_attempts=3)).call("engine", operation)
+        await ExternalCaller(fast_limits(max_attempts=3)).call("engine", operation, retry_safe=True)
     assert len(attempts) == 1
+
+
+async def test_external_call_can_be_cancelled_during_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backing_off = asyncio.Event()
+    attempts = 0
+
+    async def pause(_: float) -> None:
+        backing_off.set()
+        await asyncio.Event().wait()
+
+    async def operation() -> None:
+        nonlocal attempts
+        attempts += 1
+        raise IntegrationError("engine", "busy", retryable=True)
+
+    monkeypatch.setattr(asyncio, "sleep", pause)
+    caller = ExternalCaller(fast_limits(max_attempts=3))
+    task = asyncio.create_task(caller.call("engine", operation, retry_safe=True))
+    try:
+        await asyncio.wait_for(backing_off.wait(), 1)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert attempts == 1
 
 
 async def test_external_calls_share_a_concurrency_limit() -> None:

@@ -6,8 +6,17 @@ from typing import TYPE_CHECKING, Annotated, Self
 
 from pydantic import Field, model_validator
 
-from learnweave.core.models import FrozenModel, Identifier, Request, Scope, Volatility, stable_id
+from learnweave.core.models import (
+    FrozenModel,
+    Identifier,
+    Request,
+    Scope,
+    Volatility,
+    fingerprint,
+    stable_id,
+)
 from learnweave.core.runtime import Action
+from learnweave.errors import ConflictError
 from learnweave.evidence.models import (
     ClaimConfidence,
     Evidence,
@@ -15,6 +24,7 @@ from learnweave.evidence.models import (
     EvidenceInput,
     ExcludedEvidence,
     ExclusionReason,
+    PendingEvidenceReview,
     assess_evidence,
     canonical_evidence,
     claim_confidence,
@@ -112,15 +122,69 @@ class EvidenceService:
         runtime = self._runtime
         await runtime.authorize(request.principal, request.scope, Action.WRITE, "evidence.record")
         now = runtime.clock()
-        records = []
+        ids: list[str] = []
+        records: dict[str, Evidence] = {}
+        pending: dict[str, Evidence] = {}
         for item in request.evidence:
             evidence_id = stable_id("evd", request.scope.key, item.model_dump(mode="json"))
+            ids.append(evidence_id)
+            if evidence_id in records:
+                continue
             existing = await runtime.store.get(Evidence, request.scope, evidence_id)
-            records.append(existing or Evidence.from_input(evidence_id, request.scope, item, now))
-        await runtime.store.commit([Store.insert(record) for record in records])
-        subjects = tuple(sorted({subject for record in records for subject in record.subject_ids}))
+            if existing is None:
+                existing = pending[evidence_id] = Evidence.from_input(
+                    evidence_id, request.scope, item, now
+                )
+            records[evidence_id] = existing
+        while pending:
+            try:
+                await runtime.store.commit(
+                    [
+                        operation
+                        for record in pending.values()
+                        for operation in (
+                            Store.insert(record),
+                            Store.insert(
+                                PendingEvidenceReview(
+                                    id=record.id, scope=record.scope, subject_ids=record.subject_ids
+                                )
+                            ),
+                        )
+                    ]
+                )
+            except ConflictError:
+                # An identical concurrent submission may have recorded its own timestamp.
+                before = len(pending)
+                for evidence_id in tuple(pending):
+                    winner = await runtime.store.get(Evidence, request.scope, evidence_id)
+                    if winner is None:
+                        continue
+                    generated = {"recorded_at", "content_fingerprint"}
+                    stored = winner.model_dump(mode="json", exclude=generated)
+                    submitted = pending[evidence_id].model_dump(mode="json", exclude=generated)
+                    if fingerprint(stored) != fingerprint(submitted):
+                        raise
+                    records[evidence_id] = winner
+                    del pending[evidence_id]
+                if len(pending) == before:
+                    raise
+            else:
+                break
+        subjects = tuple(
+            sorted({subject for record in records.values() for subject in record.subject_ids})
+        )
         reassessed = await self._on_recorded(request.scope, subjects, request.principal)
-        return RecordEvidenceResult(evidence=tuple(records), reassessed=reassessed)
+        finished = [
+            Store.delete(PendingEvidenceReview, request.scope, evidence_id)
+            for evidence_id in records
+            if await runtime.store.get(PendingEvidenceReview, request.scope, evidence_id)
+            is not None
+        ]
+        if finished:
+            await runtime.store.commit(finished)
+        return RecordEvidenceResult(
+            evidence=tuple(records[evidence_id] for evidence_id in ids), reassessed=reassessed
+        )
 
     async def assess(self, request: AssessEvidenceRequest) -> EvidenceReport:
         """Return the evidence about a subject with its assessment."""
@@ -128,22 +192,23 @@ class EvidenceService:
             request.principal, request.scope, Action.READ, "evidence.assess"
         )
         deleted = await deletions(self._runtime.store, request.scope)
-        found = await self.for_subject(request.scope, request.subject_id)
-        evidence = [e for e in found if not withdrawn(e, deleted)]
+        evidence, gone = [], []
+        for record in await self.for_subject(request.scope, request.subject_id):
+            if withdrawn(record, deleted):
+                gone.append(
+                    ExcludedEvidence(evidence_id=record.id, reason=ExclusionReason.WITHDRAWN)
+                )
+            else:
+                evidence.append(record)
         half_life = self._runtime.config.temporal.profiles[request.volatility].half_life
-        assessment = assess_evidence(evidence, now=self._runtime.clock(), half_life=half_life)
         canonical = canonical_evidence(evidence)
-        gone = tuple(
-            ExcludedEvidence(evidence_id=e.id, reason=ExclusionReason.WITHDRAWN)
-            for e in found
-            if e not in evidence
-        )
+        assessment = assess_evidence(canonical, now=self._runtime.clock(), half_life=half_life)
         return EvidenceReport(
             subject_id=request.subject_id,
             evidence=canonical.counted,
             assessment=assessment,
-            confidence=claim_confidence(evidence, assessment),
-            excluded=gone + canonical.excluded,
+            confidence=claim_confidence(canonical, assessment),
+            excluded=(*gone, *canonical.excluded),
         )
 
     async def for_subject(self, scope: Scope, subject_id: str) -> list[Evidence]:

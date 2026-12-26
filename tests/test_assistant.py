@@ -305,25 +305,37 @@ async def test_retryable_failure_is_retried_then_succeeds(provider: ScriptedProv
 
 
 @pytest.mark.parametrize(
-    ("failure", "reason"),
+    ("failure", "reason", "attempts"),
     [
-        (OperationTimeoutError("slow"), "model call failed (OperationTimeoutError)"),
-        (RuntimeError("boom"), "model call failed (IntegrationError)"),
+        (OperationTimeoutError(SECRET), "model call failed (OperationTimeoutError)", 2),
+        (RuntimeError(SECRET), "model call failed (IntegrationError)", 1),
+        (TimeoutError(SECRET), "model call failed (IntegrationError)", 1),
         (
-            ModelIntegrationError("model", "bad", retryable=True),
+            ModelIntegrationError("model", SECRET, retryable=True),
             "model call failed (ModelIntegrationError)",
+            2,
+        ),
+        (
+            ModelIntegrationError("model", SECRET, retryable=False),
+            "model call failed (ModelIntegrationError)",
+            1,
         ),
     ],
 )
 async def test_exhausted_or_unexpected_failures_fall_back(
-    provider: ScriptedProvider, failure: Exception, reason: str
+    provider: ScriptedProvider,
+    failure: Exception,
+    reason: str,
+    attempts: int,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     provider.script("interpret_experience", failure, failure)
 
     result = await make_assistant(provider).interpret_experience(interpret_request())
 
     assert result.fallback_reason == reason
-    assert len(provider.requests) == 2
+    assert len(provider.requests) == attempts
+    assert SECRET not in caplog.text
 
 
 async def test_untrusted_text_is_delimited_data_not_instructions(
@@ -772,6 +784,7 @@ async def test_claim_wording_is_rejected_when_the_entailment_check_fails(
     )
     assert drafted.rejected is not None
     assert drafted.rejected.verified_by is None
+    assert len(nli.pairs) == 2
 
 
 async def test_entailment_is_not_consulted_when_facts_already_differ(

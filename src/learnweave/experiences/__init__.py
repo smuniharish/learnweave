@@ -30,6 +30,7 @@ from learnweave.experiences.requests import (
     DeletionImpact,
     DeliverDeletionEventsRequest,
     DeliveryReport,
+    ErasureReport,
     ExperienceInterpretation,
     ExternalReference,
     GetExperienceRequest,
@@ -41,6 +42,7 @@ from learnweave.experiences.requests import (
     ListExperiencesRequest,
     RecordObservationRequest,
     RecordOutcomeRequest,
+    VerifyErasureRequest,
     VerifyObservationRequest,
 )
 
@@ -56,6 +58,7 @@ __all__ = [
     "DeliverDeletionEventsRequest",
     "DeliveryReport",
     "DeliveryState",
+    "ErasureReport",
     "EvaluationMethod",
     "Experience",
     "ExperienceCategory",
@@ -82,6 +85,7 @@ __all__ = [
     "RecordObservationRequest",
     "RecordOutcomeRequest",
     "VerificationStatus",
+    "VerifyErasureRequest",
     "VerifyObservationRequest",
     "deletion_actor",
 ]

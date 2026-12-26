@@ -23,6 +23,13 @@ if TYPE_CHECKING:
 COMPONENT = "model"
 _FENCE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL)
 _RETRYABLE_STATUS = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
+_RETRYABLE_TRANSPORT_ERRORS = (
+    httpx.ConnectError,
+    httpx.ReadError,
+    httpx.WriteError,
+    httpx.CloseError,
+    httpx.RemoteProtocolError,
+)
 
 
 class ModelRequest(FrozenModel):
@@ -67,6 +74,10 @@ class ModelProvider(ABC):
     @abstractmethod
     async def complete(self, request: ModelRequest) -> ModelResponse:
         """Return one JSON object answering ``request``.
+
+        Completion must be safe to repeat, including after a timeout. It may
+        incur another model charge, but must not perform durable application
+        writes. Use a safe error message and mark only transient failures retryable.
 
         Raises:
             ModelIntegrationError: The call failed or the output is not a JSON object.
@@ -132,10 +143,11 @@ class ChatCompletionsProvider(ModelProvider):
             "temperature": config.temperature,
             "max_tokens": config.max_output_tokens,
         }
-        response = await self._post(body)
-        if response.status_code == 400 and self._json_mode:
+        json_mode = self._json_mode
+        response = await self._post(body, json_mode=json_mode)
+        if response.status_code == 400 and json_mode:
             self._json_mode = False
-            response = await self._post(body)
+            response = await self._post(body, json_mode=False)
         if response.status_code >= 400:
             raise ModelIntegrationError(
                 COMPONENT,
@@ -155,21 +167,23 @@ class ChatCompletionsProvider(ModelProvider):
             raise ModelIntegrationError(COMPONENT, "response has no text content", retryable=False)
         return ModelResponse(model=model or config.model, data=decode_object(choice))
 
-    async def _post(self, body: dict[str, Any]) -> httpx.Response:
+    async def _post(self, body: dict[str, Any], *, json_mode: bool) -> httpx.Response:
         headers = {"Content-Type": "application/json"}
         if self._config.api_key is not None:
             headers["Authorization"] = f"Bearer {self._config.api_key.get_secret_value()}"
-        payload = {**body, "response_format": {"type": "json_object"}} if self._json_mode else body
+        payload = {**body, "response_format": {"type": "json_object"}} if json_mode else body
         url = str(self._config.base_url).rstrip("/") + "/chat/completions"
         try:
             return await self._client.post(
                 url, json=payload, headers=headers, timeout=self._config.timeout
             )
         except httpx.TimeoutException:
-            raise ModelIntegrationError(COMPONENT, "request timed out") from None
-        except httpx.HTTPError as error:
+            raise ModelIntegrationError(COMPONENT, "request timed out", retryable=True) from None
+        except (httpx.HTTPError, httpx.InvalidURL, httpx.StreamError) as error:
             raise ModelIntegrationError(
-                COMPONENT, f"request failed ({type(error).__name__})"
+                COMPONENT,
+                f"request failed ({type(error).__name__})",
+                retryable=isinstance(error, _RETRYABLE_TRANSPORT_ERRORS),
             ) from None
 
 

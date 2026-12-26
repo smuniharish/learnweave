@@ -8,6 +8,9 @@ from typing import TYPE_CHECKING
 
 from learnweave.core.models import stable_id
 from learnweave.errors import ConflictError, InvalidTransitionError, NotFoundError
+from learnweave.evidence.models import PendingEvidenceReview
+from learnweave.experiences.models import DeletedExperience, Experience
+from learnweave.intelligence.models import Pattern, PatternStatus
 from learnweave.knowledge.models import KnowledgeArtifact, KnowledgeVersion
 from learnweave.knowledge.types import ALLOWED_TRANSITIONS
 from learnweave.repositories.base import Operation, Store
@@ -71,10 +74,48 @@ class KnowledgeLedger:
         )
 
     async def find(
-        self, scope: Scope, *, field: str | None = None, value: str | None = None
+        self,
+        scope: Scope,
+        *,
+        field: str | None = None,
+        value: str | None = None,
+        limit: int | None = None,
     ) -> list[KnowledgeArtifact]:
         """Return current artifacts, optionally by index value."""
-        return await self._runtime.store.find(KnowledgeArtifact, scope, field=field, value=value)
+        return await self._runtime.store.find(
+            KnowledgeArtifact, scope, field=field, value=value, limit=limit
+        )
+
+    async def source_blocker(self, artifact: KnowledgeArtifact) -> str | None:
+        """Return why the authoritative sources no longer support using this version."""
+        scope, store = artifact.scope, self._runtime.store
+        if await store.find(
+            DeletedExperience, scope, field="unresolved_artifact", value=artifact.id, limit=1
+        ):
+            return "source deletion reassessment is pending"
+        pattern_ids = tuple(ref.split("@", 1)[0] for ref in artifact.source_pattern_ids)
+        for subject in dict.fromkeys((artifact.id, *pattern_ids, *artifact.evidence_ids)):
+            if await store.find(
+                PendingEvidenceReview, scope, field="subject", value=subject, limit=1
+            ):
+                return "new evidence reassessment is pending"
+        for ref in artifact.source_pattern_ids:
+            pattern = await store.get(Pattern, scope, ref.split("@", 1)[0])
+            if (
+                pattern is None
+                or pattern.version_id != ref
+                or pattern.status is not PatternStatus.ELIGIBLE_FOR_SYNTHESIS
+            ):
+                return "source pattern no longer supports this version; relearn and reassess"
+        if (
+            not artifact.source_pattern_ids
+            and artifact.source_experience_ids
+            and await store.find_any(
+                Experience, scope, field="corrects", values=artifact.source_experience_ids
+            )
+        ):
+            return "a source experience was corrected; reassess with its replacement"
+        return None
 
     async def write(
         self,

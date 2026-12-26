@@ -15,7 +15,13 @@ from learnweave import (
     StorageError,
 )
 from learnweave.config import OperationLimits
+from learnweave.consumption import ReconcileReport
+from learnweave.core import Provenance, SourceKind
+from learnweave.experiences import IngestExperiencesRequest
 from learnweave.governance import ReviewQueueRequest
+from learnweave.intelligence import ListPatternsRequest
+from learnweave.knowledge import KnowledgeType
+from learnweave.learning import ProposeKnowledgeRequest
 from learnweave.orchestration import (
     GetRunRequest,
     LearningRun,
@@ -25,11 +31,22 @@ from learnweave.orchestration import (
     RunStatus,
     StageStatus,
 )
-from learnweave.repositories import InMemoryRepository
-from tests.support import SCOPE, RacingRepository, active_procedure, pending_procedure
+from learnweave.orchestration.service import RunLease
+from learnweave.repositories import InMemoryRepository, SQLiteRepository
+from tests.support import (
+    SCOPE,
+    RacingRepository,
+    active_procedure,
+    pending_procedure,
+    recovery_batch,
+    verified_evidence,
+)
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from learnweave import LearnWeave
+    from learnweave.core import Scope
     from tests.conftest import Factory
     from tests.support import Clock
 
@@ -87,6 +104,34 @@ async def test_incremental_and_historical_runs_learn_from_experience(lw: LearnWe
     assert result.stages[2].counts["unchanged"] > 0
 
 
+async def test_incomplete_discovery_does_not_publish_patterns_or_synthesize(make: Factory) -> None:
+    repository = InMemoryRepository()
+    batch = recovery_batch()
+    capped = await make(
+        LearnWeaveConfig(limits=OperationLimits(max_records_per_run=len(batch) - 1)),
+        repository=repository,
+    )
+    await capped.experiences.ingest(IngestExperiencesRequest(scope=SCOPE, experiences=batch))
+
+    result = await run(capped, RunKind.HISTORICAL)
+
+    assert result.status is RunStatus.PARTIAL
+    assert statuses(result) == {
+        "discover": StageStatus.FAILED,
+        "reassess_patterns": StageStatus.SKIPPED,
+        "synthesize": StageStatus.SKIPPED,
+        "index": StageStatus.COMPLETED,
+    }
+    assert result.stages[0].counts["analysed_experiences"] == len(batch) - 1
+    assert "max_records_per_run" in (result.stages[0].detail or "")
+    assert await capped.patterns.list(ListPatternsRequest(scope=SCOPE)) == ()
+    assert await capped.governance.review_queue(ReviewQueueRequest(scope=SCOPE)) == ()
+
+    uncapped = await make(repository=repository)
+    assert (await run(uncapped, RunKind.HISTORICAL)).status is RunStatus.COMPLETED
+    assert await uncapped.governance.review_queue(ReviewQueueRequest(scope=SCOPE))
+
+
 async def test_temporal_review_reassesses_due_knowledge(lw: LearnWeave, clock: Clock) -> None:
     await active_procedure(lw, clock)
     clock.advance(days=400)
@@ -129,6 +174,98 @@ async def test_failed_index_stage_does_not_undo_stored_knowledge(
     assert statuses(result)["index"] is StageStatus.FAILED
     queue = await lw.governance.review_queue(ReviewQueueRequest(scope=SCOPE))
     assert pending.id in {artifact.id for artifact in queue}
+
+
+async def test_reported_index_failures_make_the_run_partial(
+    lw: LearnWeave, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def incomplete(*args: object) -> ReconcileReport:
+        return ReconcileReport(indexed=("first",), failed=("second",))
+
+    monkeypatch.setattr(lw.knowledge._consumption, "reconcile_scope", incomplete)
+    result = await run(lw)
+
+    assert result.status is RunStatus.PARTIAL
+    assert result.stages[-1].status is StageStatus.FAILED
+    assert result.stages[-1].counts == {"indexed": 1, "removed": 0, "failed": 1}
+
+
+async def test_running_workflow_persists_stage_progress(
+    make: Factory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "progress.db"
+    worker = await make(repository=SQLiteRepository(path))
+    observer = await make(repository=SQLiteRepository(path))
+    reached_index = asyncio.Event()
+    release_index = asyncio.Event()
+    reconcile = worker.knowledge._consumption.reconcile_scope
+
+    async def delayed(scope: Scope) -> ReconcileReport:
+        reached_index.set()
+        await release_index.wait()
+        return await reconcile(scope)
+
+    monkeypatch.setattr(worker.knowledge._consumption, "reconcile_scope", delayed)
+    async with asyncio.TaskGroup() as tasks:
+        task = tasks.create_task(run(worker, idempotency_key="progress"))
+        try:
+            await asyncio.wait_for(reached_index.wait(), timeout=30)
+            (progress,) = await observer.learning.runs(ListRunsRequest(scope=SCOPE))
+            assert progress.status is RunStatus.RUNNING
+            assert [stage.name for stage in progress.stages] == STAGES[RunKind.INCREMENTAL][:-1]
+        finally:
+            release_index.set()
+    assert task.result().status is RunStatus.COMPLETED
+
+
+@pytest.mark.parametrize("kind", [RunKind.REASSESSMENT, RunKind.TEMPORAL_REVIEW])
+async def test_scheduled_reassessment_covers_population_beyond_the_batch_bound(
+    make: Factory,
+    kind: RunKind,
+    clock: Clock,
+) -> None:
+    repository = InMemoryRepository()
+    initial = await make(repository=repository)
+    pending = await pending_procedure(initial)
+    other = await initial.learning.propose(
+        ProposeKnowledgeRequest(
+            scope=SCOPE,
+            claim="Warm the fallback cache before retrying deployment",
+            subject="fallback deployment",
+            explanation="confirmed in independent recovery trials",
+            knowledge_type=KnowledgeType.PROCEDURAL,
+            provenance=Provenance(source_id="operator", source_kind=SourceKind.HUMAN),
+            evidence=verified_evidence(pending.id, clock()).evidence,
+        )
+    )
+    assert other.id != pending.id
+    capped = await make(
+        LearnWeaveConfig(limits=OperationLimits(max_reassessment_records=1)),
+        repository=repository,
+    )
+
+    result = await run(capped, kind)
+
+    assert result.status is RunStatus.COMPLETED
+    if kind is RunKind.REASSESSMENT:
+        counts = result.stages[0].counts
+        assert (counts["reassessed"], counts["batches"]) == (2, 2)
+
+
+async def test_run_is_refused_while_another_instance_holds_the_scope_lease(
+    make: Factory,
+) -> None:
+    repository = InMemoryRepository()
+    first = await make(repository=repository)
+    second = await make(repository=repository)
+    lease = await first.learning._orchestration._acquire(SCOPE)
+    assert lease is not None
+
+    with pytest.raises(ConflictError, match="another learning run"):
+        await run(second, RunKind.RECONCILE)
+
+    await first.learning._orchestration._release(*lease)
+    assert (await run(second, RunKind.RECONCILE)).status is RunStatus.COMPLETED
 
 
 async def test_run_where_every_stage_fails_is_failed_and_resumable(
@@ -274,7 +411,9 @@ async def test_a_run_started_first_by_another_process_is_not_run_again(
 
     async def competitor() -> None:
         kind = RunKind.RECONCILE if same else RunKind.TEMPORAL_REVIEW
-        won.append(await run(other, kind, idempotency_key="race"))
+        # Bypass the scope lease to reach the idempotency race it normally prevents.
+        request = RunLearningRequest(scope=SCOPE, kind=kind, idempotency_key="race")
+        won.append(await other.learning._orchestration._execute(request))
 
     repository.race = (LearningRun.KIND, competitor)
     if same:
@@ -298,7 +437,8 @@ async def test_a_run_resumed_first_by_another_process_is_not_run_again(
     won: list[LearningRun] = []
 
     async def competitor() -> None:
-        won.append(await run(other, RunKind.RECONCILE, idempotency_key="retry"))
+        request = RunLearningRequest(scope=SCOPE, kind=RunKind.RECONCILE, idempotency_key="retry")
+        won.append(await other.learning._orchestration._execute(request))
 
     repository.race = (LearningRun.KIND, competitor)
     resumed = await run(lw, RunKind.RECONCILE, idempotency_key="retry")
@@ -385,3 +525,52 @@ async def test_runs_are_listed_newest_first_and_fetched_by_id(
     assert await lw.learning.get_run(GetRunRequest(scope=SCOPE, run_id=first.id)) == first
     with pytest.raises(NotFoundError):
         await lw.learning.get_run(GetRunRequest(scope=SCOPE, run_id="run_missing"))
+
+
+async def test_a_keyed_run_is_refused_while_an_unrelated_run_holds_the_scope(
+    make: Factory,
+) -> None:
+    repository = InMemoryRepository()
+    first, second = await make(repository=repository), await make(repository=repository)
+    assert await first.learning._orchestration._acquire(SCOPE) is not None
+
+    with pytest.raises(ConflictError, match="another learning run"):
+        await run(second, RunKind.RECONCILE, idempotency_key="nightly")
+
+
+async def test_a_run_loses_the_scope_lease_to_a_concurrent_acquirer(make: Factory) -> None:
+    repository = RacingRepository()
+    lw, other = await make(repository=repository), await make(repository=repository)
+
+    async def competitor() -> None:
+        assert await other.learning._orchestration._acquire(SCOPE) is not None
+
+    repository.race = (RunLease.KIND, competitor)
+    with pytest.raises(ConflictError, match="another learning run"):
+        await run(lw, RunKind.RECONCILE)
+
+
+async def test_an_attempt_that_outlived_its_lease_cannot_overwrite_the_resumed_run(
+    make: Factory, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repository = InMemoryRepository()
+    slow, survivor = await make(repository=repository), await make(repository=repository)
+    release, entered = asyncio.Event(), asyncio.Event()
+    reconcile = slow.knowledge._consumption.reconcile_scope
+
+    async def stalled(*args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        await release.wait()
+        return await reconcile(*args, **kwargs)
+
+    monkeypatch.setattr(slow.knowledge._consumption, "reconcile_scope", stalled)
+    stale = asyncio.create_task(run(slow, RunKind.RECONCILE, idempotency_key="late"))
+    await entered.wait()
+    clock.advance(seconds=601 + 30)
+    resumed = await run(survivor, RunKind.RECONCILE, idempotency_key="late")
+    assert (resumed.status, resumed.attempts) == (RunStatus.COMPLETED, 2)
+    stale.cancel()
+
+    with pytest.raises(ConflictError, match="no longer owned"):
+        await stale
+    assert await run(survivor, RunKind.RECONCILE, idempotency_key="late") == resumed

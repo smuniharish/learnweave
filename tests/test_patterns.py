@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 from datetime import timedelta
-from typing import TYPE_CHECKING, override
+from typing import TYPE_CHECKING, Any, override
 
 import pytest
 from pydantic import ValidationError
 
 from learnweave import Components, LearnWeave
 from learnweave.core import Condition
-from learnweave.errors import InvalidRequestError, NotFoundError
+from learnweave.errors import (
+    AccessDeniedError,
+    ConflictError,
+    InvalidRequestError,
+    NotFoundError,
+)
 from learnweave.evidence import (
     AssessEvidenceRequest,
     EffectDirection,
@@ -282,6 +287,27 @@ async def test_patterns_can_be_retired_or_superseded_explicitly(make: Factory) -
         await lw.patterns.retire(
             RetirePatternRequest(scope=SCOPE, pattern_id=old.id, reason="again", actor="analyst")
         )
+    for replacement in (new.id, obsolete.id):
+        with pytest.raises(InvalidRequestError, match="different non-terminal"):
+            await lw.patterns.retire(
+                RetirePatternRequest(
+                    scope=SCOPE,
+                    pattern_id=new.id,
+                    reason="loop",
+                    actor="analyst",
+                    superseded_by=replacement,
+                )
+            )
+    with pytest.raises(AccessDeniedError, match="authenticated principal"):
+        await lw.patterns.retire(
+            RetirePatternRequest(
+                scope=SCOPE,
+                pattern_id=new.id,
+                reason="spoofed",
+                actor="analyst",
+                principal="someone-else",
+            )
+        )
     report = await lw.evidence.assess(AssessEvidenceRequest(scope=SCOPE, subject_id=old.id))
     assert [e.id for e in report.evidence] == [f"{old.id}@v1:analysis"]
 
@@ -462,3 +488,46 @@ async def test_patterns_eligible_for_synthesis_need_a_knowledge_type(lw: LearnWe
             pattern.model_dump()
             | {"status": PatternStatus.ELIGIBLE_FOR_SYNTHESIS, "knowledge_type": None}
         )
+
+
+async def test_discovery_rereads_history_when_an_experience_arrives_while_reading(
+    lw: LearnWeave, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    batch = recovery_batch()
+    await lw.experiences.ingest(IngestExperiencesRequest(scope=SCOPE, experiences=batch))
+    service = lw.patterns._patterns._experiences
+    load = service.load
+    late = [recovery(900, at=START + timedelta(days=1))]
+
+    async def racing_load(*args: Any, **kwargs: Any) -> Any:
+        population = await load(*args, **kwargs)
+        if late:
+            await lw.experiences.ingest(IngestExperiencesRequest(scope=SCOPE, experiences=late))
+            late.clear()
+        return population
+
+    monkeypatch.setattr(service, "load", racing_load)
+    result = await lw.patterns.discover(DiscoverPatternsRequest(scope=SCOPE))
+
+    assert result.analysed_experiences == len(batch) + 1
+
+
+async def test_discovery_gives_up_when_history_keeps_changing(
+    lw: LearnWeave, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await lw.experiences.ingest(IngestExperiencesRequest(scope=SCOPE, experiences=recovery_batch()))
+    service = lw.patterns._patterns._experiences
+    load = service.load
+    arrivals = iter(range(1000, 1010))
+
+    async def racing_load(*args: Any, **kwargs: Any) -> Any:
+        population = await load(*args, **kwargs)
+        await lw.experiences.ingest(
+            IngestExperiencesRequest(scope=SCOPE, experiences=[recovery(next(arrivals))])
+        )
+        return population
+
+    monkeypatch.setattr(service, "load", racing_load)
+    with pytest.raises(ConflictError, match="kept changing"):
+        await lw.patterns.discover(DiscoverPatternsRequest(scope=SCOPE))
+    assert not await lw.patterns.list(ListPatternsRequest(scope=SCOPE))

@@ -150,6 +150,7 @@ class PatternDraft(FrozenModel):
         conditions: Applicability conditions.
         experience_ids: Every supporting experience.
         counter_experience_ids: Every experience that contradicts the pattern.
+        comparison_experience_ids: Other experiences used to compute its statistics.
         support: Support statistics.
         stability: Stability over time.
         detection: Detector details.
@@ -172,6 +173,9 @@ class PatternDraft(FrozenModel):
     conditions: tuple[Condition, ...] = ()
     experience_ids: tuple[str, ...]
     counter_experience_ids: tuple[str, ...] = ()
+    comparison_experience_ids: tuple[str, ...] = Field(
+        default=(), exclude_if=lambda values: not values
+    )
     support: SupportStatistics
     stability: StabilityAssessment
     detection: Detection
@@ -231,6 +235,7 @@ class Pattern(Record):
     updated_at: AwareDatetime
     explanation_model: str | None = None
     members_indexed: bool = False
+    comparison_indexed: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
     def _synthesizable(self) -> Self:
@@ -246,13 +251,20 @@ class Pattern(Record):
     def membership_incomplete(self) -> bool:
         """Return whether a live pattern may depend on experiences it does not record.
 
-        True only for patterns stored before membership tracking whose
-        reference lists reached `MAX_REFERENCES` and were truncated.
+        Legacy patterns can have truncated member lists or lack links to
+        the comparison population used to compute their statistics.
         """
+        if self.status in {PatternStatus.RETIRED, PatternStatus.SUPERSEDED}:
+            return False
         return (
             not self.members_indexed
-            and self.status not in {PatternStatus.RETIRED, PatternStatus.SUPERSEDED}
             and max(len(self.experience_ids), len(self.counter_experience_ids)) >= MAX_REFERENCES
+        ) or (
+            not self.comparison_indexed
+            and (
+                self.support.baseline_size > 0
+                or self.detection.method in {"median_ratio", "median_absolute_deviation"}
+            )
         )
 
     @property
@@ -266,6 +278,7 @@ class MembershipRole(StrEnum):
 
     SUPPORTING = "supporting"
     CONTRADICTING = "contradicting"
+    COMPARISON = "comparison"
 
 
 class PatternMembership(Record):
@@ -280,7 +293,7 @@ class PatternMembership(Record):
     Attributes:
         pattern_id: The pattern.
         experience_id: The experience.
-        role: Whether the experience supports or contradicts the pattern.
+        role: How the experience contributed to the pattern.
     """
 
     KIND: ClassVar[str] = "pattern_membership"

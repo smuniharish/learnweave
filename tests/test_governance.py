@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, override
 
@@ -39,7 +40,11 @@ from learnweave.evidence import (
     Statistic,
 )
 from learnweave.evidence.models import ANALYSIS_SOURCE
-from learnweave.experiences import VerificationStatus
+from learnweave.experiences import (
+    CorrectExperienceRequest,
+    IngestExperiencesRequest,
+    VerificationStatus,
+)
 from learnweave.governance import (
     AuditTrailRequest,
     ChangeLifecycleRequest,
@@ -50,7 +55,8 @@ from learnweave.governance import (
     ReviewSummaryRequest,
     SupersedeKnowledgeRequest,
 )
-from learnweave.governance.policy import Assessor
+from learnweave.governance.policy import Assessor, PolicyCheck
+from learnweave.intelligence import RetirePatternRequest
 from learnweave.knowledge import KnowledgeArtifact, KnowledgeStatus, KnowledgeType
 from learnweave.learning import ProposeKnowledgeRequest
 from learnweave.repositories.base import Store
@@ -63,6 +69,7 @@ from tests.support import (
     current,
     pending_procedure,
     provenance,
+    recovery,
 )
 
 if TYPE_CHECKING:
@@ -468,6 +475,45 @@ async def test_critical_contradiction_suspends_and_blocks_reactivation(
         await lw.governance.change(change(suspended, LifecycleAction.REACTIVATE))
 
 
+async def test_critical_contradiction_blocks_automatic_activation(
+    make: Factory, clock: Clock
+) -> None:
+    lw = await make(
+        LearnWeaveConfig(
+            governance=GovernanceConfig(
+                policies=(
+                    GovernancePolicy(
+                        name="automatic",
+                        min_evidence_strength=0,
+                        min_confidence=0,
+                        min_independent_sources=1,
+                        require_human_review=False,
+                        auto_activate=True,
+                    ),
+                )
+            )
+        )
+    )
+    counterexample = contradiction(clock(), "ticket-1").evidence[0]
+    artifact = await propose(lw, clock(), evidence=(support(clock()), counterexample))
+
+    assert artifact.status is KnowledgeStatus.ASSESSED
+    assert "critical contradicting evidence" in artifact.status_reason
+
+
+async def test_explicit_activation_rechecks_evidence_after_approval(
+    lw: LearnWeave, clock: Clock
+) -> None:
+    pending = await pending_procedure(lw)
+    validated = await lw.governance.review(review(pending, ReviewDecision.APPROVE, activate=False))
+    clock.advance(days=3650)
+
+    with pytest.raises(GovernanceError, match="cannot activate: evidence strength"):
+        await lw.governance.change(change(validated, LifecycleAction.ACTIVATE))
+
+    assert await current(lw, validated.id) == validated
+
+
 async def test_supersession_links_both_artifacts(lw: LearnWeave, clock: Clock) -> None:
     old = await active_procedure(lw, clock, evidence=False)
     replacement = await approve(lw, await propose(lw, clock()))
@@ -832,3 +878,77 @@ async def test_approval_keeps_declared_dependencies_by_default(
     approved = await lw.governance.review(review(pending, ReviewDecision.APPROVE))
 
     assert approved.dependencies == {"tool_version": "1.0"}
+
+
+async def test_approval_refuses_knowledge_whose_source_pattern_was_retired(
+    lw: LearnWeave,
+) -> None:
+    pending = await pending_procedure(lw)
+    await lw.patterns.retire(
+        RetirePatternRequest(
+            scope=SCOPE,
+            pattern_id=pending.source_pattern_ids[0].split("@")[0],
+            reason="obsolete",
+            actor="sre",
+        )
+    )
+
+    with pytest.raises(GovernanceError, match="source pattern no longer supports"):
+        await lw.governance.review(review(pending, ReviewDecision.APPROVE))
+
+
+async def test_activation_refuses_knowledge_whose_source_pattern_was_retired(
+    lw: LearnWeave,
+) -> None:
+    pending = await pending_procedure(lw)
+    validated = await lw.governance.review(review(pending, ReviewDecision.APPROVE, activate=False))
+    await lw.patterns.retire(
+        RetirePatternRequest(
+            scope=SCOPE,
+            pattern_id=pending.source_pattern_ids[0].split("@")[0],
+            reason="obsolete",
+            actor="sre",
+        )
+    )
+
+    with pytest.raises(GovernanceError, match="source pattern no longer supports"):
+        await lw.governance.change(change(validated, LifecycleAction.ACTIVATE))
+
+
+async def test_approval_refuses_a_contradiction_found_by_the_final_check(
+    lw: LearnWeave, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pending = await pending_procedure(lw)
+    check_artifact = Assessor.check_artifact
+
+    async def contradicted(self: Assessor, artifact: KnowledgeArtifact) -> PolicyCheck:
+        check = await check_artifact(self, artifact)
+        critical = check.assessment.model_copy(update={"critical_contradictions": 1})
+        return dataclasses.replace(check, assessment=critical)
+
+    monkeypatch.setattr(Assessor, "check_artifact", contradicted)
+
+    with pytest.raises(GovernanceError, match="critical contradicting evidence"):
+        await lw.governance.review(review(pending, ReviewDecision.APPROVE))
+
+
+async def test_approval_refuses_knowledge_whose_source_experience_was_corrected(
+    lw: LearnWeave, clock: Clock
+) -> None:
+    ingested = await lw.experiences.ingest(
+        IngestExperiencesRequest(scope=SCOPE, experiences=(recovery(1),))
+    )
+    (source,) = ingested.items
+    pending = await propose(lw, clock(), experience_ids=(source.experience_id,))
+    replacement = recovery(1).evolve(steps=("retry",))
+    await lw.experiences.correct(
+        CorrectExperienceRequest(
+            scope=SCOPE,
+            experience_id=source.experience_id,
+            replacement=replacement,
+            reason="wrong wait",
+        )
+    )
+
+    with pytest.raises(GovernanceError, match="source experience was corrected"):
+        await lw.governance.review(review(await current(lw, pending.id), ReviewDecision.APPROVE))

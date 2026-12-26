@@ -20,9 +20,9 @@ logger = logging.getLogger("learnweave")
 class ExternalCaller:
     """Run external calls under a shared concurrency limit, timeout and retry policy.
 
-    Timeouts, foreign exceptions and `IntegrationError` with ``retryable=True``
-    are retried with jittered exponential backoff, so every operation passed
-    here must be safe to repeat. Cancellation is never swallowed.
+    Only operations explicitly safe to replay can retry, and only after a
+    deadline expires or an adapter reports a classified transient failure.
+    Unclassified exceptions are terminal. Cancellation is never swallowed.
 
     Args:
         limits: Concurrency, timeout and retry settings.
@@ -39,34 +39,50 @@ class ExternalCaller:
         operation: Callable[[], Awaitable[T]],
         *,
         error_type: type[IntegrationError] = IntegrationError,
+        retry_safe: bool = False,
     ) -> T:
-        """Run ``operation`` and return its result, retrying transient failures.
+        """Run ``operation`` and return its result, with a timeout per attempt.
+
+        Args:
+            component: Safe, static component name for diagnostics.
+            operation: The external operation to call.
+            error_type: Integration error used to wrap unclassified failures.
+            retry_safe: Allow replay even if an earlier attempt completed but its
+                result was lost. Only timeouts from LearnWeave or a sanitized
+                `IntegrationError` marked retryable can trigger backoff.
 
         Raises:
-            IntegrationError: The last failure, sanitized, once attempts run out
-                or the failure is not retryable.
+            IntegrationError: The classified error from the adapter or a
+                sanitized wrapper for an unclassified exception.
             OperationTimeoutError: If the final attempt timed out.
         """
         retry = self._limits.retry
-        delay = retry.initial_delay
+        delay = min(retry.initial_delay, retry.max_delay)
         attempt = 0
         while True:
             attempt += 1
             failure: IntegrationError | OperationTimeoutError
-            try:
-                async with self._semaphore, asyncio.timeout(self._limits.operation_timeout):
-                    return await operation()
-            except TimeoutError:
-                failure = OperationTimeoutError(
-                    f"{component} did not answer within {self._limits.operation_timeout}s"
-                )
-                retryable = True
-            except IntegrationError as error:
-                failure, retryable = error, error.retryable
-            except Exception as error:
-                failure, retryable = error_type.wrap(component, error), True
-            if not retryable or attempt >= retry.max_attempts:
-                raise failure
+            async with self._semaphore:
+                timeout = asyncio.timeout(self._limits.operation_timeout)
+                try:
+                    async with timeout:
+                        return await operation()
+                except OperationTimeoutError:
+                    failure = OperationTimeoutError(f"{component} reported an operation timeout")
+                    retryable = True
+                except IntegrationError as error:
+                    failure, retryable = error, error.retryable
+                except Exception as error:
+                    if isinstance(error, TimeoutError) and timeout.expired():
+                        failure = OperationTimeoutError(
+                            f"{component} did not answer within {self._limits.operation_timeout}s"
+                        )
+                        retryable = True
+                    else:
+                        failure = error_type.wrap(component, error, retryable=False)
+                        retryable = False
+            if not (retry_safe and retryable) or attempt >= retry.max_attempts:
+                raise failure from None
             logger.warning(
                 "external call failed; retrying",
                 extra={"component": component, "attempt": attempt, "error": type(failure).__name__},

@@ -197,6 +197,7 @@ async def test_memberships_record_every_experience_while_references_stay_bounded
     assert await members(store, a) == {
         MembershipRole.SUPPORTING: {*data.support, *data.shared},
         MembershipRole.CONTRADICTING: set(data.counter),
+        MembershipRole.COMPARISON: set(),
     }
 
 
@@ -470,6 +471,7 @@ async def test_rediscovery_brings_memberships_in_line_with_the_pattern(make: Fac
     assert await members(store, a) == {
         MembershipRole.SUPPORTING: {*ids, more[1]},
         MembershipRole.CONTRADICTING: {more[0]},
+        MembershipRole.COMPARISON: set(),
     }
 
 

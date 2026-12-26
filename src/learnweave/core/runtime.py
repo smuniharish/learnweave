@@ -289,7 +289,7 @@ class Runtime:
                 "access policy failed; denying",
                 extra={"operation": operation, "error": type(error).__name__},
             )
-            raise AccessDeniedError(f"{operation} is not permitted: access check failed") from error
+            raise AccessDeniedError(f"{operation} is not permitted: access check failed") from None
         if allowed is not True:
             raise AccessDeniedError(f"{operation} is not permitted in this scope")
 

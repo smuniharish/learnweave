@@ -20,7 +20,12 @@ from learnweave.core.models import (
     stable_id,
 )
 from learnweave.core.runtime import Action
-from learnweave.errors import InvalidRequestError, NotFoundError
+from learnweave.errors import (
+    AccessDeniedError,
+    ConflictError,
+    InvalidRequestError,
+    NotFoundError,
+)
 from learnweave.evidence.models import (
     ANALYSIS_SOURCE,
     Evidence,
@@ -55,6 +60,8 @@ if TYPE_CHECKING:
 _TERMINAL = frozenset({PatternStatus.RETIRED, PatternStatus.SUPERSEDED})
 _PENDING = PatternStatus.PENDING_REASSESSMENT
 _WITHOUT_EVIDENCE = _TERMINAL | {_PENDING}
+# Reads of the source history retried when a concurrent change invalidates one.
+_SNAPSHOT_ATTEMPTS = 3
 """Statuses whose version records no analysis evidence: their support is not current."""
 
 
@@ -84,10 +91,10 @@ class DiscoveryResult(FrozenModel):
     """Outcome of a discovery pass.
 
     Attributes:
-        analysed_experiences: Experiences analysed.
+        analysed_experiences: Experiences loaded for analysis.
         complete: Whether every experience in range was analysed; ``False``
-            when ``max_records_per_run`` limited the analysis to the newest
-            ones, in which case no pattern was retired for being absent.
+            when ``max_records_per_run`` limited the population. No patterns
+            are published or changed from an incomplete range.
         created: Newly detected patterns.
         updated: Patterns that received a new version.
         unchanged: Patterns detected again without change.
@@ -230,7 +237,11 @@ class PatternWriter:
         status, reason = self._analyse(draft)
         version = 1 if current is None else current.version + 1
         evidence_id = analysis_evidence_id(pattern_id, version)
-        content = {key: value for key, value in dict(draft).items() if key != "signature"}
+        content = {
+            key: value
+            for key, value in dict(draft).items()
+            if key not in {"signature", "comparison_experience_ids"}
+        }
         # Patterns present a bounded window; `PatternMembership` records hold every reference.
         content["experience_ids"] = draft.experience_ids[:MAX_REFERENCES]
         content["counter_experience_ids"] = draft.counter_experience_ids[:MAX_REFERENCES]
@@ -246,6 +257,7 @@ class PatternWriter:
             detected_at=now if current is None else current.detected_at,
             updated_at=now,
             members_indexed=True,
+            comparison_indexed=bool(draft.comparison_experience_ids),
         )
 
     async def revise(
@@ -278,6 +290,7 @@ class PatternWriter:
             for role, refs in (
                 (MembershipRole.SUPPORTING, draft.experience_ids),
                 (MembershipRole.CONTRADICTING, draft.counter_experience_ids),
+                (MembershipRole.COMPARISON, draft.comparison_experience_ids),
             )
             for record in (PatternMembership.of(scope, pattern_id, ref, role) for ref in refs)
         }
@@ -546,25 +559,40 @@ class PatternService:
     async def discover(self, request: DiscoverPatternsRequest) -> DiscoveryResult:
         """Detect patterns, version changed ones and retire unsupported ones.
 
-        Discovery analyses at most ``max_records_per_run`` experiences, the
-        newest in range. When the range holds more, the result reports an
-        incomplete analysis, and absence from it is not treated as evidence:
-        no pattern is retired and no pattern pending reassessment changes.
+        When the range exceeds ``max_records_per_run``, discovery reports an
+        incomplete result without making changes. A complete time window
+        cannot settle a pattern awaiting reassessment of the full history.
+
+        Results are written only if no experience, observation or outcome of
+        the scope changed while the history was read, so every pattern version
+        reflects one consistent state of the source history. Discovery reads
+        again when a concurrent source change intervened, and raises
+        `ConflictError` when changes keep arriving.
         """
         await self._runtime.authorize(
             request.principal, request.scope, Action.LEARN, "patterns.discover"
         )
-        population = await self._experiences.load(
-            request.scope, since=request.since, until=request.until
-        )
-        full = request.since is None and request.until is None and request.retire_missing
-        return await self.analyse(
-            request.scope,
-            population.views,
-            retire_missing=full and population.complete,
-            complete=population.complete,
-            actor=request.principal,
-        )
+        store = self._runtime.store
+        for _ in range(_SNAPSHOT_ATTEMPTS):
+            source = await store.source_revision(request.scope)
+            population = await self._experiences.load(
+                request.scope, since=request.since, until=request.until
+            )
+            if not population.complete:
+                return DiscoveryResult(analysed_experiences=len(population.views), complete=False)
+            full_history = request.since is None and request.until is None
+            try:
+                return await self.analyse(
+                    request.scope,
+                    population.views,
+                    retire_missing=full_history and request.retire_missing,
+                    full_history=full_history,
+                    actor=request.principal,
+                    source=source,
+                )
+            except ConflictError:
+                continue
+        raise ConflictError("experiences kept changing during discovery; retry later")
 
     async def analyse(
         self,
@@ -572,10 +600,15 @@ class PatternService:
         views: Sequence[ExperienceView],
         *,
         retire_missing: bool,
-        complete: bool,
+        full_history: bool,
         actor: str | None,
+        source: int,
     ) -> DiscoveryResult:
-        """Run every detector over ``views`` and persist the resulting pattern versions."""
+        """Run every detector over ``views`` and persist the resulting pattern versions.
+
+        ``source`` is the source clock read before ``views``; nothing is written
+        if it moved since.
+        """
         runtime = self._runtime
         writer = self._writer
         drafts, _ = writer.detect(scope, views)
@@ -587,7 +620,9 @@ class PatternService:
             digest = _digest(draft)
             if current is not None and current.status not in _TERMINAL:
                 pending = current.status is _PENDING
-                if (current.content_digest == digest and not pending) or (pending and not complete):
+                if (current.content_digest == digest and not pending) or (
+                    pending and not full_history
+                ):
                     unchanged.append(pattern_id)
                     continue
             _, revision = await writer.revise(scope, pattern_id, draft, current, actor)
@@ -607,10 +642,9 @@ class PatternService:
                 )
                 operations.extend(writer.write(pattern, current, actor, "pattern.retired"))
                 retired.append(pattern_id)
-        await runtime.store.commit(operations)
+        await runtime.store.commit(operations, source_guard=(scope, source))
         return DiscoveryResult(
             analysed_experiences=len(views),
-            complete=complete,
             created=tuple(created),
             updated=tuple(updated),
             unchanged=tuple(unchanged),
@@ -676,11 +710,17 @@ class PatternService:
         await self._runtime.authorize(
             request.principal, request.scope, Action.GOVERN, "patterns.retire"
         )
+        if request.principal is not None and request.actor != request.principal:
+            raise AccessDeniedError(
+                "patterns.retire: the actor must be the authenticated principal"
+            )
         current = await self.require(request.scope, request.pattern_id)
         if current.status in _TERMINAL:
             raise InvalidRequestError("the pattern is already retired or superseded")
         if request.superseded_by is not None:
-            await self.require(request.scope, request.superseded_by)
+            replacement = await self.require(request.scope, request.superseded_by)
+            if replacement.id == current.id or replacement.status in _TERMINAL:
+                raise InvalidRequestError("a replacement must be a different non-terminal pattern")
         status = (
             PatternStatus.RETIRED if request.superseded_by is None else PatternStatus.SUPERSEDED
         )

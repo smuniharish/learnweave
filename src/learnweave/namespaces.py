@@ -48,6 +48,7 @@ if TYPE_CHECKING:
         DeletionImpact,
         DeliverDeletionEventsRequest,
         DeliveryReport,
+        ErasureReport,
         ExperienceInterpretation,
         GetExperienceRequest,
         IngestExperiencesRequest,
@@ -56,6 +57,7 @@ if TYPE_CHECKING:
         ListExperiencesRequest,
         RecordObservationRequest,
         RecordOutcomeRequest,
+        VerifyErasureRequest,
         VerifyObservationRequest,
     )
     from learnweave.experiences.service import (
@@ -211,6 +213,15 @@ class ExperienceNamespace:
         acknowledges it.
         """
         return await self._experiences.delete(request)
+
+    async def verify_erasure(self, request: VerifyErasureRequest) -> ErasureReport:
+        """Check every copy of a deleted experience that LearnWeave stores or indexed.
+
+        Inactive derived knowledge still found in RetrievalLoom is erased by
+        the check and reported. Copies outside LearnWeave, such as backups,
+        are listed as unverified.
+        """
+        return await self._experiences.verify_erasure(request)
 
     async def deletion_events(self, request: DeletionEventsRequest) -> tuple[DeletionEvent, ...]:
         """Return durable ``experience.deleted`` events, by default the pending ones."""

@@ -260,10 +260,13 @@ class GovernanceService:
                 reason=request.reason,
             )
         check = await self._assessor.check_artifact(current)
-        if not check.met:
-            raise GovernanceError(
-                "the evidence no longer meets policy: " + "; ".join(check.failures)
-            )
+        if not check.met or check.critical_contradiction:
+            problems = [*check.failures]
+            if check.critical_contradiction:
+                problems.append("critical contradicting evidence")
+            raise GovernanceError("the evidence no longer meets policy: " + "; ".join(problems))
+        if blocker := await self._ledger.source_blocker(current):
+            raise GovernanceError(blocker)
         from learnweave.temporal.assessment import schedule
 
         validated = current.evolve(
@@ -295,12 +298,12 @@ class GovernanceService:
     async def change(self, request: ChangeLifecycleRequest) -> KnowledgeArtifact:
         """Apply a lifecycle action.
 
-        Reactivation re-checks the evidence and refuses knowledge with
-        critical contradictions.
+        Activation and reactivation re-check the evidence and refuse
+        knowledge with critical contradictions.
 
         Raises:
             GovernanceError: The action is not permitted from the current
-                status, or reactivation is not supported by the evidence.
+                status, or moving to active is not supported by the evidence.
         """
         await self._runtime.authorize(
             request.principal, request.scope, Action.GOVERN, "governance.change"
@@ -313,13 +316,15 @@ class GovernanceService:
                 f"cannot {request.action.value} knowledge that is {current.status.value}"
             )
         changes: dict[str, object] = {"status": target, "status_reason": request.reason}
-        if request.action is LifecycleAction.REACTIVATE:
+        if target is KnowledgeStatus.ACTIVE:
             check = await self._assessor.check_artifact(current)
             if not check.met or check.critical_contradiction:
                 problems = [*check.failures]
                 if check.critical_contradiction:
                     problems.append("critical contradicting evidence")
-                raise GovernanceError("cannot reactivate: " + "; ".join(problems))
+                raise GovernanceError(f"cannot {request.action.value}: " + "; ".join(problems))
+            if blocker := await self._ledger.source_blocker(current):
+                raise GovernanceError(blocker)
             from learnweave.temporal.assessment import schedule
 
             changes |= {

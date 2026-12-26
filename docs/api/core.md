@@ -67,3 +67,5 @@ repository boundary with its in-memory and SQLite implementations. Import from
 ::: learnweave.repositories.SQLiteRepository
 
 ::: learnweave.repositories.StoredRecord
+
+::: learnweave.repositories.postgres.PostgreSQLRepository

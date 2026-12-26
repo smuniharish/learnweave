@@ -6,7 +6,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from retrievalloom import EngineSetup, RetrievalEngine
+from retrievalloom import DocumentIdPage, EngineSetup, ListDocumentIdsRequest, RetrievalEngine
 
 from learnweave import LearnWeaveConfig
 from learnweave.config import OperationLimits, RetryPolicy, StorageConfig
@@ -19,6 +19,7 @@ from learnweave.consumption import (
 )
 from learnweave.consumption.service import IndexEntry, IndexState
 from learnweave.core import Condition, Provenance, RiskLevel, SourceKind
+from learnweave.errors import StorageError
 from learnweave.evidence import (
     EvidenceInput,
     EvidenceRelation,
@@ -34,12 +35,13 @@ from learnweave.governance import (
 )
 from learnweave.knowledge import Applicability, FreshnessState, KnowledgeStatus, KnowledgeType
 from learnweave.learning import ProposeKnowledgeRequest
-from learnweave.repositories import InMemoryRepository
+from learnweave.repositories import InMemoryRepository, SQLiteRepository
 from learnweave.repositories.base import Store
 from tests.support import OTHER_SCOPE, SCOPE, approve, current
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+    from pathlib import Path
 
     from learnweave import LearnWeave, Scope
     from learnweave.consumption import RetrievedKnowledge
@@ -573,6 +575,48 @@ async def test_contradictions_are_reported_as_warnings(lw: LearnWeave, clock: Cl
     )
 
 
+async def test_interrupted_evidence_reassessment_blocks_retrieval_after_restart(
+    make: Factory, tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "evidence.db"
+    lw = await make(repository=SQLiteRepository(path))
+    active = await propose_active(lw, clock)
+    request = RecordEvidenceRequest(
+        scope=SCOPE,
+        evidence=(
+            EvidenceInput(
+                type=EvidenceType.OBSERVATION,
+                relation=EvidenceRelation.CONTRADICTS,
+                subject_ids=(active.id,),
+                summary="warming the cache caused a production outage",
+                provenance=Provenance(source_id="oncall", source_kind=SourceKind.HUMAN),
+                observed_at=clock(),
+                severity=RiskLevel.CRITICAL,
+            ),
+        ),
+    )
+
+    async def interrupted(*args: object) -> None:
+        raise StorageError("reassessment unavailable")
+
+    monkeypatch.setattr(lw.evidence._evidence, "_on_recorded", interrupted)
+    with pytest.raises(StorageError, match="reassessment unavailable"):
+        await lw.evidence.record(request)
+    await lw.close()
+
+    restarted = await make(repository=SQLiteRepository(path))
+    assert (await current(restarted, active.id)).status is KnowledgeStatus.ACTIVE
+    blocked = await retrieve(restarted)
+    assert not blocked.items
+    assert reasons(blocked) == {active.id: ExclusionReason.REASSESSMENT_PENDING}
+
+    assert (await restarted.evidence.record(request)).reassessed == (active.id,)
+    suspended = await current(restarted, active.id)
+    assert suspended.status is KnowledgeStatus.SUSPENDED
+    assert suspended.evidence.critical_contradictions == 1
+    assert not (await retrieve(restarted)).items
+
+
 async def test_records_from_another_scope_are_never_returned(
     lw: LearnWeave, clock: Clock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -589,3 +633,143 @@ async def test_records_from_another_scope_are_never_returned(
 
     assert found.items == ()
     assert reasons(found) == {active.id: ExclusionReason.SCOPE_MISMATCH}
+
+
+async def test_reconcile_restores_a_document_deleted_directly_in_retrievalloom(
+    make: Factory, engine: RetrievalEngine, clock: Clock
+) -> None:
+    lw = await make(FAST, retrieval_engine=engine)
+    active = await propose_active(lw, clock)
+    await lw.knowledge.reconcile_index(ReconcileIndexRequest(scope=SCOPE))
+    await lw._index.remove(SCOPE, [active.id])
+    assert (await retrieve(lw)).items == ()
+
+    report = await lw.knowledge.reconcile_index(ReconcileIndexRequest(scope=SCOPE))
+
+    assert report.indexed == (active.id,)
+    assert (report.expected_documents, report.index_documents, report.verified) == (1, 1, True)
+    assert [item.artifact.id for item in (await retrieve(lw)).items] == [active.id]
+
+
+async def test_reconcile_purges_documents_written_outside_learnweave(
+    lw: LearnWeave, clock: Clock
+) -> None:
+    active = await propose_active(lw, clock)
+    await lw._index.upsert(SCOPE, [active.evolve(id="kn_foreign")])
+
+    report = await lw.knowledge.reconcile_index(ReconcileIndexRequest(scope=SCOPE, verify=True))
+
+    assert report.status is ReconciliationStatus.RECONCILED
+    assert (report.foreign, report.indexed) == (("kn_foreign",), (active.id,))
+    assert (report.exact, report.index_documents, report.verified) == (True, 1, True)
+    assert await lw._index.purge(SCOPE, ["kn_foreign"]) == ()
+
+
+async def test_reconcile_removes_inactive_knowledge_left_in_the_index(
+    lw: LearnWeave, clock: Clock
+) -> None:
+    active = await propose_active(lw, clock)
+    stale = await propose_active(lw, clock, claim="Pin the build cache before deploying.")
+    await lw.knowledge.reconcile_index(ReconcileIndexRequest(scope=SCOPE))
+    await lw.governance.change(
+        ChangeLifecycleRequest(
+            scope=SCOPE,
+            artifact_id=stale.id,
+            action=LifecycleAction.SUSPEND,
+            actor="governor",
+            reason="suspend requested",
+        )
+    )
+    await lw._index.upsert(SCOPE, [stale])
+
+    report = await lw.knowledge.reconcile_index(ReconcileIndexRequest(scope=SCOPE))
+
+    assert (report.removed, report.foreign, report.verified) == ((stale.id,), (), True)
+    assert await lw._index.active_ids(SCOPE) == {active.id}
+
+
+async def test_reconcile_retries_foreign_documents_that_cannot_be_purged(
+    make: Factory, engine: RetrievalEngine, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lw = await make(FAST, retrieval_engine=engine)
+    active = await propose_active(lw, clock)
+    await lw.knowledge.reconcile_index(ReconcileIndexRequest(scope=SCOPE))
+    await lw._index.upsert(SCOPE, [active.evolve(id="kn_foreign")])
+    break_engine(monkeypatch, engine, "purge")
+
+    report = await lw.knowledge.reconcile_index(ReconcileIndexRequest(scope=SCOPE))
+
+    assert report.status is ReconciliationStatus.FAILED
+    assert (report.failed, report.foreign, report.unexpected) == (
+        ("kn_foreign",),
+        (),
+        ("kn_foreign",),
+    )
+    assert report.verified is False
+    assert SCOPE.key not in lw.knowledge._consumption._reconciled
+
+
+async def test_reconcile_falls_back_to_counts_when_listing_is_unavailable(
+    make: Factory, engine: RetrievalEngine, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lw = await make(FAST, retrieval_engine=engine)
+    active = await propose_active(lw, clock)
+    await lw._index.upsert(SCOPE, [active.evolve(id="kn_foreign")])
+    break_engine(monkeypatch, engine, "list_ids")
+
+    report = await lw.knowledge.reconcile_index(ReconcileIndexRequest(scope=SCOPE))
+
+    assert report.status is ReconciliationStatus.RECONCILED
+    assert (report.exact, report.foreign, report.index_documents, report.verified) == (
+        False,
+        (),
+        2,
+        False,
+    )
+
+
+async def test_reconcile_is_unverified_when_the_index_cannot_be_read_after_repair(
+    make: Factory, engine: RetrievalEngine, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lw = await make(FAST, retrieval_engine=engine)
+    active = await propose_active(lw, clock)
+    await lw.knowledge.reconcile_index(ReconcileIndexRequest(scope=SCOPE))
+    list_ids = engine.list_ids
+    calls = 0
+
+    async def once(request: ListDocumentIdsRequest) -> DocumentIdPage:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise RuntimeError("index unavailable")
+        return await list_ids(request)
+
+    monkeypatch.setattr(engine, "list_ids", once)
+
+    report = await lw.knowledge.reconcile_index(ReconcileIndexRequest(scope=SCOPE, verify=True))
+
+    assert report.status is ReconciliationStatus.RECONCILED
+    assert report.indexed == (active.id,)
+    assert (report.exact, report.index_documents, report.verified) == (False, None, False)
+
+
+async def test_reconcile_without_index_status_is_unverified(
+    make: Factory, engine: RetrievalEngine, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lw = await make(FAST, retrieval_engine=engine)
+    await propose_active(lw, clock)
+    break_engine(monkeypatch, engine, "list_ids")
+    break_engine(monkeypatch, engine, "status")
+
+    report = await lw.knowledge.reconcile_index(ReconcileIndexRequest(scope=SCOPE))
+
+    assert report.status is ReconciliationStatus.RECONCILED
+    assert (report.index_documents, report.verified) == (None, False)
+
+
+async def test_erasure_probe_skips_knowledge_that_is_still_active(
+    lw: LearnWeave, clock: Clock
+) -> None:
+    active = await propose_active(lw, clock)
+
+    assert await lw.knowledge._consumption.residue(SCOPE, [active.id]) == ()

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from heapq import nlargest
+from operator import itemgetter
 from typing import TYPE_CHECKING, override
 
 from learnweave.errors import ClosedError, ConflictError
@@ -56,7 +58,8 @@ class InMemoryRepository(Repository):
     @override
     async def get(self, kind: str, scope: str, record_id: str) -> StoredRecord | None:
         self._require_open()
-        return self._records.get((kind, scope, record_id))
+        record = self._records.get((kind, scope, record_id))
+        return None if record is None else record.model_copy(deep=True)
 
     @override
     async def find(
@@ -69,6 +72,8 @@ class InMemoryRepository(Repository):
         limit: int | None = None,
     ) -> list[StoredRecord]:
         self._require_open()
+        if limit is not None and limit <= 0:
+            return []
         matches = [
             record
             for key, record in self._records.items()
@@ -77,7 +82,7 @@ class InMemoryRepository(Repository):
             and (field is None or value in self._index[key].get(field, ()))
         ]
         matches.sort(key=lambda record: record.id)
-        return matches if limit is None else matches[:limit]
+        return [record.model_copy(deep=True) for record in matches[:limit]]
 
     @override
     async def find_any(
@@ -91,7 +96,7 @@ class InMemoryRepository(Repository):
             if key[0] == kind and key[1] == scope and wanted & set(self._index[key].get(field, ()))
         ]
         matches.sort(key=lambda record: record.id)
-        return matches
+        return [record.model_copy(deep=True) for record in matches]
 
     @override
     async def page(
@@ -105,15 +110,18 @@ class InMemoryRepository(Repository):
         below: tuple[str, str] | None = None,
     ) -> list[StoredRecord]:
         self._require_open()
-        entries = [
+        if limit <= 0:
+            return []
+        entries = (
             ((value, key[2]), record)
             for key, record in self._records.items()
             if key[0] == kind and key[1] == scope
             for value in self._index[key].get(field, ())
             if (lower is None or value >= lower) and (below is None or (value, key[2]) < below)
+        )
+        return [
+            record.model_copy(deep=True) for _, record in nlargest(limit, entries, itemgetter(0))
         ]
-        entries.sort(key=lambda entry: entry[0], reverse=True)
-        return [record for _, record in entries[:limit]]
 
     @override
     async def scopes(self, kind: str) -> list[str]:
@@ -152,5 +160,7 @@ class InMemoryRepository(Repository):
                     digest=digest,
                     data=operation.data,
                 )
-                index[key] = operation.index
+                index[key] = {
+                    field: tuple(dict.fromkeys(values)) for field, values in operation.index.items()
+                }
             self._records, self._index = records, index

@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 REQUIRED = {
     "httpx": ((0, 29, 0), (1,)),
     "pydantic": ((2, 14, 4), (3,)),
-    "retrievalloom": ((1, 1, 0), (2,)),
+    "retrievalloom": ((1, 1, 1), (2,)),
 }
 SKILL_RELEASE = (0, 2)
 MODEL_VARIABLES = ("LEARNWEAVE_LLM_BASE_URL", "LEARNWEAVE_LLM_MODEL")

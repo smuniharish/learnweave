@@ -18,7 +18,8 @@ model explanation or a retrieval score.
 | `severity` | For contradictions: how serious the conflict is. `high` and `critical` contradictions can suspend knowledge. |
 | `experience_refs` | Experiences the evidence was drawn from. |
 
-Recording is idempotent: submitting the same input twice stores one record.
+Recording is idempotent: submitting the same input twice, including in
+overlapping requests, stores one record with the first committed timestamp.
 
 ## Assessment
 
@@ -29,20 +30,23 @@ Recording is idempotent: submitting the same input twice stores one record.
 
 - **Strength** (0 to 1, graded `insufficient`, `weak`, `moderate`, `strong`).
   It grows with sample size and with the number of independent sources, and is
-  scaled by credibility, verification and recency. It shrinks in proportion to
+  scaled by credibility, verification and recency. Recency uses elapsed time,
+  including across timezone offset changes. Strength shrinks in proportion to
   the weight of contradicting evidence.
 - The components are reported individually: supporting and contradicting
   counts, independent sources, verified share, mean credibility, recency,
   reproducible share, contradiction share and critical contradictions.
 - **Copies count once.** Records with the same relation, summary, statistic,
-  origin sources, context and observation time are copies of one piece of
-  evidence, whoever forwarded them and whichever subjects they were recorded
-  under. Copies are merged rather than dropped: the latest verification
-  decision applies (a later rejection removes the evidence), the highest
-  contradiction severity is kept, and the lowest credibility applies, so a
-  later critical report is never lost and repeating a record cannot raise
-  confidence. Distinct observations, for example the same summary from another
-  origin, under other conditions or at another time, are never merged.
+  trend, origin sources, context and observation instant are copies of one
+  piece of evidence, even when the timestamps use different timezone offsets.
+  Copies are merged rather than dropped, whoever forwarded them and whichever
+  subjects they were recorded under. The latest verification decision applies;
+  when decisions have the same recorded time, rejection takes precedence over
+  dispute, and dispute over verification. The highest contradiction severity
+  and the lowest credibility are kept. Distinct observations, for example the
+  same summary from another origin, under other conditions or at another time,
+  are never merged. Pattern analysis is identified by its system source and
+  versioned record identifier, so it retains a separate identity for each version.
 - **One canonical set.** Strength, independent sources, contradictions and
   claim confidence are all computed from the same merged records. The report
   from `evidence.assess` lists exactly those records in `evidence` and every
@@ -99,5 +103,10 @@ They are never combined into one score, because each answers a different
 question and each fails differently. Knowledge can be well supported but stale,
 fresh but not applicable here, or validated but failing in use.
 
-Recording new evidence triggers reassessment of the knowledge it concerns; see
-[Temporal intelligence](temporal.md).
+Recording new evidence triggers reassessment of the knowledge it concerns after
+the evidence is stored. A pending marker commits with the evidence and prevents
+affected knowledge from being retrieved, approved or activated until
+reassessment succeeds. If reassessment fails or is interrupted, retry the same
+request to finish it without storing a duplicate. If the affected population
+exceeds `limits.max_reassessment_records`, raise the limit before retrying.
+See [Temporal intelligence](temporal.md).

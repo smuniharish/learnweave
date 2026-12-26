@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sqlite3
 import stat
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from typing import TYPE_CHECKING, Any, override
 
 import pytest
 
 from learnweave.errors import ClosedError, ConflictError, StorageError
+from learnweave.evidence.models import Evidence, EvidenceInput, EvidenceType
+from learnweave.experiences.models import DeletedExperience, DeletionReason
 from learnweave.repositories import (
     Delete,
     Durability,
@@ -23,13 +27,22 @@ from learnweave.repositories import (
     SQLiteRepository,
 )
 from learnweave.repositories import sqlite as sqlite_module
-from learnweave.repositories.base import Record, Store, StoredRecord, digest_of, index_of
+from learnweave.repositories.base import (
+    SOURCE_CLOCK_KIND,
+    Record,
+    Store,
+    StoredRecord,
+    digest_of,
+    index_of,
+)
 from learnweave.repositories.sqlite import SCHEMA_VERSION
-from tests.support import OTHER_SCOPE, SCOPE
+from tests.support import OTHER_SCOPE, SCOPE, Clock, provenance
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
     from pathlib import Path
+
+    from pydantic import JsonValue
 
     from learnweave.repositories.base import IndexValues, Operation
 
@@ -139,6 +152,7 @@ async def test_find_by_index_orders_and_limits(repository: Repository) -> None:
     found = await repository.find("note", "t/n", field="tag", value="y", limit=1)
     assert [record.id for record in found] == ["a"]
     assert [r.id for r in await repository.find("note", "t/n", limit=2)] == ["a", "b"]
+    assert await repository.find("note", "t/n", limit=-1) == []
 
 
 async def test_find_any_returns_each_matching_record_once_by_id(repository: Repository) -> None:
@@ -189,6 +203,26 @@ async def test_page_walks_values_newest_first_with_a_cursor(repository: Reposito
     assert await ids(limit=10, lower="2024-02") == ["e", "b", "d", "c"]
     assert await ids(limit=10, lower="2024-02", below=("2024-04", "")) == ["b", "d", "c"]
     assert await ids(limit=10, lower="2025") == []
+    assert await ids(limit=0) == []
+    assert await ids(limit=-1) == []
+
+
+async def test_repository_detaches_data_and_indexes_from_callers(
+    repository: Repository,
+) -> None:
+    operation = Insert(
+        kind="note", scope="t/n", id="a", data={"items": ["one"]}, index={"tag": ("x", "x")}
+    )
+    await repository.commit([operation])
+    operation.index["tag"] = ("changed",)
+    stored = await repository.get("note", "t/n", "a")
+    assert stored is not None
+    items = stored.data["items"]
+    assert isinstance(items, list)
+    items.append("changed")
+    matches = await repository.page("note", "t/n", field="tag", limit=5)
+    assert [(record.id, record.data) for record in matches] == [("a", {"items": ["one"]})]
+    assert await repository.find("note", "t/n", field="tag", value="changed") == []
 
 
 async def test_store_reads_typed_records_by_page_and_by_values(repository: Repository) -> None:
@@ -373,7 +407,7 @@ async def test_sqlite_persists_across_reopen(tmp_path: Path) -> None:
         assert stored.revision == 1
     with closing(sqlite3.connect(path)) as connection:
         versions = connection.execute("SELECT version FROM schema_migrations").fetchall()
-    assert versions == [(SCHEMA_VERSION,)]
+    assert sorted(version for (version,) in versions) == list(range(1, SCHEMA_VERSION + 1))
 
 
 async def test_sqlite_requires_initialization(tmp_path: Path) -> None:
@@ -404,6 +438,125 @@ async def test_sqlite_refuses_newer_schema(tmp_path: Path) -> None:
         await repository.get("note", "t/n", "a")
 
 
+async def test_sqlite_upgrades_retention_indexes(tmp_path: Path, clock: Clock) -> None:
+    path = tmp_path / "lw.db"
+    pending = DeletedExperience(
+        id="exp_pending",
+        scope=SCOPE,
+        actor="system",
+        deleted_at=clock(),
+        reason=DeletionReason.DATA_SUBJECT_REQUEST,
+        affected_artifacts=("kn_affected",),
+    )
+    resolved = pending.evolve(id="exp_resolved", resolved=True)
+    evidence = Evidence.from_input(
+        "evd_legacy",
+        SCOPE,
+        EvidenceInput(
+            type=EvidenceType.OBSERVATION,
+            summary="Observed a successful recovery",
+            observed_at=clock(),
+            provenance=provenance(),
+            experience_refs=(pending.id,),
+        ),
+        clock(),
+    )
+    async with SQLiteRepository(path) as repository:
+        await repository.commit(
+            [
+                Store.insert(record).model_copy(update={"index": {}})
+                for record in (pending, resolved, evidence)
+            ]
+            + [Insert(kind="knowledge_artifact", scope=SCOPE.key, id="kn_legacy", data={})]
+        )
+        with closing(sqlite3.connect(path, isolation_level=None)) as connection:
+            connection.execute("DELETE FROM schema_migrations WHERE version >= 2")
+    async with SQLiteRepository(path) as repository:
+        assert await Store(repository).find(
+            DeletedExperience, SCOPE, field="unresolved_artifact", value="kn_affected"
+        ) == [pending]
+        assert await Store(repository).find(
+            Evidence, SCOPE, field="experience", value=pending.id
+        ) == [evidence]
+        keyed = await repository.page("knowledge_artifact", SCOPE.key, field="key", limit=5)
+        assert [record.id for record in keyed] == ["kn_legacy"]
+
+
+async def test_sqlite_does_not_migrate_an_unrelated_database(tmp_path: Path) -> None:
+    path = tmp_path / "other.db"
+    with closing(sqlite3.connect(path)) as connection:
+        connection.execute("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)")
+        connection.execute("INSERT INTO unrelated VALUES (1)")
+        connection.commit()
+        with pytest.raises(StorageError, match="not a LearnWeave database"):
+            await SQLiteRepository(path).initialize()
+        assert connection.execute("SELECT name FROM sqlite_schema").fetchall() == [("unrelated",)]
+        assert connection.execute("SELECT id FROM unrelated").fetchall() == [(1,)]
+        assert connection.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+
+
+@pytest.mark.parametrize(
+    ("replacement", "error"),
+    [
+        ("not valid JSON", "invalid stored data"),
+        ("[]", "invalid stored data"),
+        ('{"text":"does not match"}', "digest does not match"),
+    ],
+)
+async def test_sqlite_rejects_corrupt_record_data(
+    tmp_path: Path, replacement: str, error: str
+) -> None:
+    path = tmp_path / "lw.db"
+    async with SQLiteRepository(path) as repository:
+        await repository.commit([insert("a", tag=("one",)), insert("b", tag=("two",))])
+        with closing(sqlite3.connect(path, isolation_level=None)) as connection:
+            connection.execute("UPDATE records SET data = ? WHERE id = ?", (replacement, "a"))
+        with pytest.raises(StorageError, match=error):
+            await repository.get("note", "t/n", "a")
+        with pytest.raises(StorageError, match=error):
+            await repository.find("note", "t/n")
+        with pytest.raises(StorageError, match=error):
+            await repository.commit([insert("c"), insert("a")])
+        assert await repository.get("note", "t/n", "b") is not None
+        assert await repository.get("note", "t/n", "c") is None
+
+
+async def test_typed_store_rejects_invalid_or_mismatched_persisted_data(tmp_path: Path) -> None:
+    path = tmp_path / "lw.db"
+    async with SQLiteRepository(path) as repository:
+        store = Store(repository)
+        note = Note(id="n1", scope=SCOPE, text="one", tags=("a",))
+        await store.commit([Store.insert(note)])
+        with closing(sqlite3.connect(path, isolation_level=None)) as connection:
+            for changes, error in [
+                ({"text": 42}, "invalid domain data"),
+                ({"scope": OTHER_SCOPE.model_dump(mode="json")}, "identity does not match"),
+            ]:
+                data = {**note.model_dump(mode="json"), **changes}
+                connection.execute(
+                    "UPDATE records SET data = ?, digest = ?",
+                    (json.dumps(data), digest_of(data)),
+                )
+                with pytest.raises(StorageError, match=error):
+                    await store.page(Note, SCOPE, field="tag", limit=1)
+
+
+async def test_typed_store_rejects_a_foreign_record_returned_by_an_adapter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = InMemoryRepository()
+    store = Store(repository)
+    await store.commit([Store.insert(Note(id="n1", scope=OTHER_SCOPE, text="one"))])
+    get = repository.get
+
+    async def wrong_partition(kind: str, scope: str, record_id: str) -> StoredRecord | None:
+        return await get(kind, OTHER_SCOPE.key, record_id)
+
+    monkeypatch.setattr(repository, "get", wrong_partition)
+    with pytest.raises(StorageError, match="outside the requested identity"):
+        await store.get(Note, SCOPE, "n1")
+
+
 async def test_sqlite_errors_are_wrapped(tmp_path: Path) -> None:
     path = tmp_path / "lw.db"
     async with SQLiteRepository(path) as repository:
@@ -416,6 +569,82 @@ async def test_sqlite_errors_are_wrapped(tmp_path: Path) -> None:
         # The failed batch was rolled back and the connection remains usable.
         assert await repository.get("note", "t/n", "b") is None
         assert await repository.get("note", "t/n", "a") is not None
+
+
+async def test_sqlite_rolls_back_when_commit_itself_fails(tmp_path: Path) -> None:
+    path = tmp_path / "lw.db"
+    async with SQLiteRepository(path) as repository:
+        await repository.commit([insert("a", tag=("old",))])
+        with closing(sqlite3.connect(path, isolation_level=None)) as connection:
+            connection.executescript(
+                """
+                CREATE TABLE dependent (
+                    kind TEXT, scope TEXT, id TEXT,
+                    FOREIGN KEY (kind, scope, id) REFERENCES records (kind, scope, id)
+                        DEFERRABLE INITIALLY DEFERRED
+                );
+                CREATE TRIGGER record_dependency AFTER INSERT ON records
+                WHEN NEW.id = 'rejected' BEGIN
+                    INSERT INTO dependent VALUES (NEW.kind, NEW.scope, 'missing');
+                END;
+                """
+            )
+        with pytest.raises(StorageError, match="IntegrityError"):
+            await repository.commit([put("a", "changed", 1, tag=("new",)), insert("rejected")])
+        assert await texts(repository, field="tag", value="old") == ["a"]
+        assert await texts(repository, field="tag", value="new") == []
+        assert await repository.get("note", "t/n", "rejected") is None
+        await repository.commit([put("a", "recovered", 1, tag=("new",))])
+        assert await texts(repository) == ["recovered"]
+
+
+async def test_sqlite_contends_safely_with_an_independent_writer(tmp_path: Path) -> None:
+    path = tmp_path / "lw.db"
+    first, second = SQLiteRepository(path), SQLiteRepository(path)
+    async with first, second:
+        await first.commit([put("a", "initial", 0)])
+        assert second._connection is not None
+        second._connection.execute("PRAGMA busy_timeout=0")
+        with closing(sqlite3.connect(path, isolation_level=None)) as blocker:
+            blocker.execute("BEGIN IMMEDIATE")
+            with pytest.raises(StorageError, match="OperationalError") as raised:
+                await second.commit([insert("b"), put("a", "second", 1)])
+            assert getattr(raised.value.__cause__, "sqlite_errorcode", None) == sqlite3.SQLITE_BUSY
+            assert await texts(first) == ["initial"]
+            blocker.execute("ROLLBACK")
+        await second.commit([insert("b"), put("a", "second", 1)])
+        with pytest.raises(ConflictError):
+            await first.commit([insert("c"), put("a", "stale", 1)])
+        assert await texts(first) == ["second", "a"]
+
+
+async def test_sqlite_batched_index_lookup_reads_one_snapshot(tmp_path: Path) -> None:
+    path = tmp_path / "lw.db"
+    repository = SQLiteRepository(path)
+    async with repository:
+        await repository.commit([insert("a", "old", tag=("a",)), insert("z", "old", tag=("z",))])
+        assert repository._connection is not None
+        selects = 0
+
+        def interleave(action: int, *_: object) -> int:
+            nonlocal selects
+            if action == sqlite3.SQLITE_SELECT:
+                selects += 1
+                if selects == 2:
+                    with closing(sqlite3.connect(path, isolation_level=None)) as writer:
+                        data: dict[str, JsonValue] = {"text": "new"}
+                        writer.execute(
+                            "UPDATE records SET data = ?, digest = ?",
+                            (json.dumps(data), digest_of(data)),
+                        )
+            return sqlite3.SQLITE_OK
+
+        repository._connection.set_authorizer(interleave)
+        values = ["a", *(f"v{i:03}" for i in range(499)), "z"]
+        result = await repository.find_any("note", "t/n", field="tag", values=values)
+        repository._connection.set_authorizer(None)
+        assert [record.data["text"] for record in result] == ["old", "old"]
+        assert await texts(repository) == ["new", "new"]
 
 
 async def test_sqlite_reports_unreadable_files_as_storage_errors(tmp_path: Path) -> None:
@@ -538,6 +767,29 @@ async def test_sqlite_retries_clearing_the_log_until_it_succeeds(
     assert calls == [False, True, False, True]
 
 
+async def test_sqlite_checkpoint_failure_does_not_report_a_committed_delete_as_failed(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    def refuse_checkpoint(action: int, name: str | None, *_: object) -> int:
+        if action == sqlite3.SQLITE_PRAGMA and name == "wal_checkpoint":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    path = tmp_path / "lw.db"
+    repository = SQLiteRepository(path)
+    async with repository:
+        assert repository._connection is not None
+        repository._connection.set_authorizer(refuse_checkpoint)
+        await repository.commit([insert("a", "dummy-deletion")])
+        await repository.commit([Delete(kind="note", scope="t/n", id="a")])
+        assert await repository.get("note", "t/n", "a") is None
+        assert "SQLite could not clear deleted rows; will retry" in caplog.text
+    with pytest.raises(ClosedError):
+        await repository.get("note", "t/n", "a")
+    async with SQLiteRepository(path) as reopened:
+        assert await reopened.get("note", "t/n", "a") is None
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX permissions")
 async def test_sqlite_creates_private_files(tmp_path: Path) -> None:
     path = tmp_path / "private" / "lw.db"
@@ -558,27 +810,15 @@ async def test_sqlite_keeps_existing_file_permissions(tmp_path: Path) -> None:
     assert path.stat().st_mode == before
 
 
-async def test_a_migration_applied_concurrently_by_another_process_is_skipped(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_concurrent_connections_initialize_the_same_database(tmp_path: Path) -> None:
     path = tmp_path / "lw.db"
-    applied = sqlite_module._applied
-    raced: list[bool] = []
-
-    def racing(connection: sqlite3.Connection) -> set[int]:
-        versions = applied(connection)
-        if not raced:
-            raced.append(True)
-            # Another process migrates between this check and the write lock.
-            other = SQLiteRepository(path)
-            other._open()
-            other._close()
-        return versions
-
-    monkeypatch.setattr(sqlite_module, "_applied", racing)
-    async with SQLiteRepository(path) as repository:
-        await repository.commit([insert("a")])
-        assert await texts(repository) == ["a"]
+    repositories = [SQLiteRepository(path) for _ in range(8)]
+    try:
+        await asyncio.gather(*(repository.initialize() for repository in repositories))
+        await repositories[0].commit([insert("a")])
+        assert await texts(repositories[-1]) == ["a"]
+    finally:
+        await asyncio.gather(*(repository.close() for repository in repositories))
     with closing(sqlite3.connect(path)) as connection:
         rows = connection.execute("SELECT version FROM schema_migrations").fetchall()
     assert sorted(version for (version,) in rows) == list(range(1, SCHEMA_VERSION + 1))
@@ -619,20 +859,50 @@ async def test_cancelled_commit_finishes_before_the_next_call(
         apply(connection, operation)
 
     monkeypatch.setattr(sqlite_module, "_apply", blocking)
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=2))
     async with SQLiteRepository(tmp_path / "lw.db") as repository:
         slow = asyncio.create_task(repository.commit([insert("slow"), insert("after")]))
-        await asyncio.to_thread(entered.wait, 10)
+        assert await asyncio.to_thread(entered.wait, 10)
         slow.cancel()
         with pytest.raises(asyncio.CancelledError):
             await slow
         following = asyncio.create_task(repository.commit([insert("next")]))
-        await asyncio.sleep(0.01)
-        assert not following.done()
-        release.set()
+        try:
+            # Waiting for the cancelled transaction must not occupy a second worker.
+            assert await asyncio.wait_for(asyncio.to_thread(release.is_set), 2) is False
+            assert not following.done()
+        finally:
+            release.set()
         await following
 
         found = await repository.find("note", "t/n")
         assert [record.id for record in found] == ["after", "next", "slow"]
+
+
+async def test_lookup_queued_during_initialization_uses_the_open_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered, release = threading.Event(), threading.Event()
+    connect = SQLiteRepository._connect
+
+    def blocking(repository: SQLiteRepository) -> sqlite3.Connection:
+        entered.set()
+        release.wait(timeout=10)
+        return connect(repository)
+
+    monkeypatch.setattr(SQLiteRepository, "_connect", blocking)
+    repository = SQLiteRepository(tmp_path / "lw.db")
+    opening = asyncio.create_task(repository.initialize())
+    try:
+        assert await asyncio.to_thread(entered.wait, 10)
+        lookup = asyncio.create_task(repository.get("note", "t/n", "a"))
+        await asyncio.sleep(0)
+        release.set()
+        await opening
+        assert await lookup is None
+    finally:
+        release.set()
+        await repository.close()
 
 
 async def test_close_waits_for_a_running_operation(
@@ -690,3 +960,138 @@ async def test_a_call_queued_behind_close_is_refused(
     await closing
     with pytest.raises(ClosedError, match="closed"):
         await late
+
+
+async def test_source_writes_give_up_when_the_source_clock_never_settles() -> None:
+    class Churning(InMemoryRepository):
+        """Another writer advances the source clock before every commit."""
+
+        @override
+        async def commit(self, operations: Sequence[Operation]) -> None:
+            if any(op.kind == SOURCE_CLOCK_KIND for op in operations):
+                current = await self.get(SOURCE_CLOCK_KIND, "t/n", "source")
+                revision = 0 if current is None else current.revision
+                await super().commit(
+                    [
+                        Put(
+                            kind=SOURCE_CLOCK_KIND,
+                            scope="t/n",
+                            id="source",
+                            data={"scope": "t/n"},
+                            expected_revision=revision,
+                        )
+                    ]
+                )
+            await super().commit(operations)
+
+    repository = Churning()
+    store = Store(repository)
+
+    with pytest.raises(ConflictError, match="kept changing"):
+        await store.commit([Insert(kind="experience", scope="t/n", id="e", data={})])
+    assert await repository.get("experience", "t/n", "e") is None
+
+
+async def test_sqlite_refuses_a_schema_with_missing_migrations_or_tables(tmp_path: Path) -> None:
+    path = tmp_path / "lw.db"
+    async with SQLiteRepository(path):
+        pass
+    with closing(sqlite3.connect(path, isolation_level=None)) as connection:
+        connection.execute("DELETE FROM schema_migrations WHERE version = 1")
+    with pytest.raises(StorageError, match="inconsistent schema"):
+        await SQLiteRepository(path).initialize()
+
+
+async def test_sqlite_reports_a_failure_to_close(tmp_path: Path) -> None:
+    class Unclosable:
+        def close(self) -> None:
+            raise sqlite3.OperationalError("disk I/O error")
+
+    repository = SQLiteRepository(tmp_path / "lw.db")
+    await repository.initialize()
+    connection = repository._connection
+    assert connection is not None
+    repository._connection = Unclosable()  # type: ignore[assignment]
+    try:
+        with pytest.raises(StorageError, match="cannot close"):
+            await repository.close()
+    finally:
+        repository._connection = connection
+        await repository.close()
+
+
+async def test_sqlite_frees_the_next_call_when_a_worker_is_refused_or_cancelled(
+    tmp_path: Path,
+) -> None:
+    class Refusing(ThreadPoolExecutor):
+        @override
+        def submit(self, fn: Any, /, *args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("cannot schedule new futures after shutdown")
+
+    class Cancelling(ThreadPoolExecutor):
+        @override
+        def submit(self, fn: Any, /, *args: Any, **kwargs: Any) -> Any:
+            future: Any = super().submit(lambda: None)
+            future.result()
+            cancelled: Any = type(future)()
+            cancelled.cancel()
+            return cancelled
+
+    repository = SQLiteRepository(tmp_path / "lw.db")
+    await repository.initialize()
+    loop = asyncio.get_running_loop()
+    try:
+        with Refusing() as refusing:
+            loop.set_default_executor(refusing)
+            with pytest.raises(RuntimeError, match="cannot schedule"):
+                await repository.get("note", "t/n", "a")
+        with Cancelling() as cancelling:
+            loop.set_default_executor(cancelling)
+            with pytest.raises(asyncio.CancelledError):
+                await repository.get("note", "t/n", "a")
+    finally:
+        loop.set_default_executor(ThreadPoolExecutor())
+    assert await repository.get("note", "t/n", "a") is None
+    await repository.close()
+
+
+def test_a_failed_transaction_already_rolled_back_is_not_rolled_back_again(
+    tmp_path: Path,
+) -> None:
+    def abandon(connection: sqlite3.Connection) -> None:
+        with sqlite_module._transaction(connection, "BEGIN"):
+            connection.execute("CREATE TABLE t (x)")
+            connection.execute("ROLLBACK")
+            raise ValueError("after rollback")
+
+    with closing(sqlite3.connect(tmp_path / "lw.db", isolation_level=None)) as connection:
+        with pytest.raises(ValueError, match="after rollback"):
+            abandon(connection)
+        assert not connection.in_transaction
+        assert connection.execute("SELECT name FROM sqlite_schema").fetchall() == []
+
+
+@pytest.mark.parametrize("released", [True, False], ids=["retried", "timed-out"])
+def test_enabling_wal_waits_for_a_competing_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, released: bool
+) -> None:
+    path = tmp_path / "lw.db"
+    monkeypatch.setattr(sqlite_module, "_BUSY_TIMEOUT", 5.0 if released else 0.05)
+    with (
+        closing(
+            sqlite3.connect(path, isolation_level=None, timeout=0, check_same_thread=False)
+        ) as blocker,
+        closing(sqlite3.connect(path, isolation_level=None, timeout=0)) as connection,
+    ):
+        blocker.execute("CREATE TABLE t (x)")
+        blocker.execute("BEGIN EXCLUSIVE")
+        timer = threading.Timer(0.1, blocker.execute, ("COMMIT",))
+        if released:
+            timer.start()
+            sqlite_module._enable_wal(connection)
+            timer.join()
+            assert connection.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        else:
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                sqlite_module._enable_wal(connection)
+            blocker.execute("COMMIT")

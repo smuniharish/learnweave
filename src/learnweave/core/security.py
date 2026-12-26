@@ -48,11 +48,11 @@ def redact_value(value: Any) -> Any:
 
 
 def untrusted_block(label: str, value: Any, *, max_chars: int) -> str:
-    """Render untrusted content as an inert, delimited JSON data block for a model prompt.
+    """Render untrusted content as a delimited JSON data block for a model prompt.
 
     The content is redacted, stripped of control characters and truncated.
-    It is serialized as JSON so that it cannot close the block or pose as
-    instructions; the surrounding prompt tells the model to treat it as data.
+    Escaping angle brackets prevents the data from closing the delimiter.
+    This is not an instruction-following guarantee: model output remains untrusted.
     """
     rendered = json.dumps(redact_value(value), ensure_ascii=False, default=str, sort_keys=True)
     rendered = _CONTROL.sub(" ", rendered).replace("<", "\\u003c").replace(">", "\\u003e")

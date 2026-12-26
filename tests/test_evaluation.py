@@ -158,6 +158,19 @@ async def test_frequently_failing_knowledge_is_sent_for_review(
     assert record.actor == "agent-7"
 
 
+async def test_usage_review_triggers_exactly_at_the_failure_rate_threshold(
+    make: Factory, clock: Clock
+) -> None:
+    lw = await make(AUTO.evolve(temporal=AUTO.temporal.evolve(usage_failure_threshold=0.2)))
+    active = await propose(lw, clock())
+
+    *successful, failure = await use(lw, active, OK, OK, OK, OK, FAIL)
+
+    assert not any(record.review_triggered for record in successful)
+    assert failure.review_triggered
+    assert (await current(lw, active.id)).status is KnowledgeStatus.PENDING_REVIEW
+
+
 async def test_usage_review_is_attributed_to_the_principal(auto: LearnWeave, clock: Clock) -> None:
     active = await propose(auto, clock())
 

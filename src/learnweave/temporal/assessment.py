@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC
 from typing import TYPE_CHECKING
 
 from learnweave.knowledge.models import FreshnessAssessment, FreshnessState, TemporalValidity
@@ -26,7 +27,7 @@ def schedule(
     """
     current = artifact.temporal
     interval = config.profiles[artifact.volatility].review_interval
-    return current.evolve(last_validated_at=now, review_after=now + interval)
+    return current.evolve(last_validated_at=now, review_after=now.astimezone(UTC) + interval)
 
 
 def assess_freshness(
@@ -41,19 +42,26 @@ def assess_freshness(
     temporal = artifact.temporal
     profile = config.profiles[artifact.volatility]
     # Recording a new version is not a confirmation, so it never refreshes knowledge.
-    anchor = temporal.last_validated_at or artifact.created_at
-    decay = 0.5 ** (max((at - anchor).total_seconds(), 0.0) / profile.half_life.total_seconds())
+    instant = at.astimezone(UTC)
+    anchor = (temporal.last_validated_at or artifact.created_at).astimezone(UTC)
+    decay = 0.5 ** (
+        max((instant - anchor).total_seconds(), 0.0) / profile.half_life.total_seconds()
+    )
     newest = artifact.evidence.newest_evidence_at
-    evidence_age = None if newest is None else max((at - newest).total_seconds(), 0.0) / 86_400
-    review_due = temporal.review_after is not None and at >= temporal.review_after
+    evidence_age = (
+        None
+        if newest is None
+        else max((instant - newest.astimezone(UTC)).total_seconds(), 0.0) / 86_400
+    )
+    review_due = temporal.review_after is not None and instant >= temporal.review_after
     reasons: list[str] = []
-    if temporal.expires_at is not None and at >= temporal.expires_at:
+    if temporal.expires_at is not None and instant >= temporal.expires_at:
         state = FreshnessState.EXPIRED
         reasons.append("past its explicit expiry")
-    elif temporal.valid_from is not None and at < temporal.valid_from:
+    elif temporal.valid_from is not None and instant < temporal.valid_from:
         state = FreshnessState.NOT_YET_VALID
         reasons.append("before its validity period")
-    elif temporal.valid_until is not None and at >= temporal.valid_until:
+    elif temporal.valid_until is not None and instant >= temporal.valid_until:
         state = FreshnessState.NO_LONGER_VALID
         reasons.append("after its validity period")
     elif decay < 0.5:

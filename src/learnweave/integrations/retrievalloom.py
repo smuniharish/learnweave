@@ -13,28 +13,37 @@ from urllib.parse import parse_qs, urlsplit
 
 from retrievalloom import (
     AccessDeniedError,
+    BackendTimeoutError,
+    BackendUnavailableError,
     ConfigurationError,
     DeleteRequest,
     DocumentInput,
+    DocumentState,
     EngineConfig,
     EngineSetup,
     IdentityError,
     In,
     IngestionRequest,
+    ListDocumentIdsRequest,
+    PurgeRequest,
     RerankingConfig,
+    ResourceAdmissionError,
     RetrievalConfig,
     RetrievalEngine,
     RetrievalExecutionConfig,
     RetrievalRequest,
     SourceDescriptor,
+    StatusRequest,
     TenantIsolationError,
     TextRepresentation,
     ValidationError,
 )
+from retrievalloom import OperationTimeoutError as RetrievalLoomTimeoutError
 from retrievalloom import Scope as IndexScope
+from retrievalloom.errors import VersionConflictError
 
 from learnweave.core.models import new_id
-from learnweave.errors import RetrievalIntegrationError
+from learnweave.errors import IntegrationError, RetrievalIntegrationError
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -45,7 +54,15 @@ if TYPE_CHECKING:
     from learnweave.knowledge.types import KnowledgeType
 
 COMPONENT = "retrievalloom"
+_LIST_PAGE = 1000
 _URI_PREFIX = "learnweave://knowledge/"
+_TRANSIENT = (
+    BackendTimeoutError,
+    BackendUnavailableError,
+    ResourceAdmissionError,
+    RetrievalLoomTimeoutError,
+    VersionConflictError,
+)
 _PERMANENT = (
     AccessDeniedError,
     ConfigurationError,
@@ -161,7 +178,14 @@ class RetrievalLoomIndex:
         )
 
     async def upsert(self, scope: Scope, artifacts: list[KnowledgeArtifact]) -> None:
-        """Index or re-index artifact versions."""
+        """Index or re-index artifact versions.
+
+        Every call sends one new appearance id with its documents and reuses
+        it on retries, so RetrievalLoom reports documents a timed-out attempt
+        already committed as replayed instead of writing them twice. A later
+        call, such as a repair, uses a new id and is written again.
+        """
+        appearance = new_id("ingest")
         documents = tuple(
             DocumentInput(
                 id=artifact.id,
@@ -176,19 +200,66 @@ class RetrievalLoomIndex:
                     external_version=str(artifact.version),
                 ),
                 representations=[TextRepresentation(text=document_text(artifact))],
+                appearance_id=appearance,
             )
             for artifact in artifacts
         )
         request = IngestionRequest(documents=documents, scope=self._scope(scope))
-        report = await self._call("ingest", lambda: self._engine.ingest(request))
+        report = await self._call("ingest", lambda: self._engine.ingest(request), retry_safe=True)
         failed = [result.document_id for result in report.documents if result.error is not None]
         if failed:
-            raise RetrievalIntegrationError(COMPONENT, f"{len(failed)} documents were not indexed")
+            raise RetrievalIntegrationError(
+                COMPONENT, f"{len(failed)} documents were not indexed", retryable=False
+            )
 
     async def remove(self, scope: Scope, artifact_ids: list[str]) -> None:
         """Remove artifacts from the index; already-absent artifacts are fine."""
         request = DeleteRequest(document_ids=tuple(artifact_ids), scope=self._scope(scope))
-        await self._call("delete", lambda: self._engine.delete(request))
+        await self._call("delete", lambda: self._engine.delete(request), retry_safe=True)
+
+    async def purge(self, scope: Scope, artifact_ids: list[str]) -> tuple[str, ...]:
+        """Erase artifacts and all their stored text, versions and metadata from the index.
+
+        Unlike `remove`, which RetrievalLoom records as a deletion and keeps
+        the content until its retention expires, a purge hard-erases every
+        index generation. Repeating it is safe.
+
+        Returns:
+            The artifacts that were still stored and were erased by this call;
+            the others were already absent.
+        """
+        request = PurgeRequest(document_ids=tuple(artifact_ids), scope=self._scope(scope))
+        report = await self._call("purge", lambda: self._engine.purge(request), retry_safe=True)
+        return tuple(report.purged)
+
+    async def active_ids(self, scope: Scope) -> frozenset[str]:
+        """Return the ids of every active document RetrievalLoom holds for the scope.
+
+        Pages through RetrievalLoom's id listing. Each page reads the store
+        independently, so writes made while listing may or may not appear.
+        """
+        ids: set[str] = set()
+        after: str | None = None
+        while True:
+            request = ListDocumentIdsRequest(
+                scope=self._scope(scope),
+                state=DocumentState.ACTIVE,
+                after_id=after,
+                limit=_LIST_PAGE,
+            )
+            page = await self._call(
+                "list_ids", lambda request=request: self._engine.list_ids(request), retry_safe=True
+            )
+            ids.update(page.document_ids)
+            if page.next_after_id is None:
+                return frozenset(ids)
+            after = page.next_after_id
+
+    async def active_count(self, scope: Scope) -> int:
+        """Return the number of active documents RetrievalLoom holds for the scope."""
+        request = StatusRequest(scope=self._scope(scope))
+        status = await self._call("status", lambda: self._engine.status(request), retry_safe=True)
+        return status.documents_active
 
     async def search(
         self, scope: Scope, query: str, *, top_k: int, knowledge_types: frozenset[KnowledgeType]
@@ -206,7 +277,9 @@ class RetrievalLoomIndex:
             filters=filters,
             execution=self._execution,
         )
-        result = await self._call("retrieve", lambda: self._engine.retrieve(request))
+        result = await self._call(
+            "retrieve", lambda: self._engine.retrieve(request), retry_safe=True
+        )
         hits: dict[str, IndexHit] = {}
         for evidence in result.evidence:
             for source in evidence.sources:
@@ -230,16 +303,30 @@ class RetrievalLoomIndex:
             hits=tuple(hits.values()), status=result.status.value, warnings=warnings
         )
 
-    async def _call[T](self, operation: str, factory: Callable[[], Awaitable[T]]) -> T:
+    async def _call[T](
+        self, operation: str, factory: Callable[[], Awaitable[T]], *, retry_safe: bool = False
+    ) -> T:
         async def attempt() -> T:
             try:
                 return await factory()
+            except _TRANSIENT as error:
+                raise RetrievalIntegrationError.wrap(
+                    COMPONENT, error, retryable=retry_safe and error.retryable
+                ) from None
+            except ConnectionError as error:
+                raise RetrievalIntegrationError.wrap(
+                    COMPONENT, error, retryable=retry_safe
+                ) from None
             except _PERMANENT as error:
                 raise RetrievalIntegrationError(
                     COMPONENT, f"{operation} was rejected ({type(error).__name__})", retryable=False
                 ) from None
+            except IntegrationError as error:
+                raise RetrievalIntegrationError.wrap(COMPONENT, error, retryable=False) from None
 
-        return await self._caller.call(COMPONENT, attempt, error_type=RetrievalIntegrationError)
+        return await self._caller.call(
+            COMPONENT, attempt, error_type=RetrievalIntegrationError, retry_safe=retry_safe
+        )
 
 
 def _owned_engine() -> RetrievalEngine:

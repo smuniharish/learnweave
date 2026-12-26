@@ -8,6 +8,7 @@ import re
 import secrets
 import threading
 import time
+import unicodedata
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Annotated, Any, Self
@@ -23,10 +24,7 @@ from pydantic import (
     model_validator,
 )
 
-_SECRET_KEY = re.compile(
-    r"(pass(word|wd)?|secret|token|api[-_]?key|authorization|credential|private[-_]?key|cookie)",
-    re.IGNORECASE,
-)
+_SECRET_KEY = re.compile(r"pass|secret|token|apikey|authorization|credential|privatekey|cookie")
 MAX_PAYLOAD_BYTES = 256_000
 """Hard ceiling on the serialized size of one structured payload."""
 
@@ -106,7 +104,8 @@ def compared(value: float, threshold: float, *, percent: bool = False) -> tuple[
 
 def is_secret_key(key: str) -> bool:
     """Return whether a mapping key looks like it names a credential."""
-    return bool(_SECRET_KEY.search(key))
+    normalized = unicodedata.normalize("NFKC", key).casefold()
+    return bool(_SECRET_KEY.search("".join(filter(str.isalnum, normalized))))
 
 
 def _safe_keys[T: dict[str, Any]](value: T) -> T:
@@ -115,6 +114,8 @@ def _safe_keys[T: dict[str, Any]](value: T) -> T:
             raise ValueError("keys must be non-empty and may not start with '_'")
         if is_secret_key(key):
             raise ValueError("credential-like keys are not allowed in metadata or context")
+    if len(json.dumps(value)) > MAX_PAYLOAD_BYTES:
+        raise ValueError(f"metadata or context exceeds {MAX_PAYLOAD_BYTES} bytes")
     return value
 
 
@@ -129,14 +130,14 @@ Context = Annotated[
     Field(max_length=64),
     AfterValidator(_safe_keys),
 ]
-"""Up to 64 scalar attributes describing the conditions of an experience."""
+"""Up to 64 scalar attributes, bounded by the structured payload size ceiling."""
 
 SafeMetadata = Annotated[
     dict[Annotated[str, StringConstraints(max_length=128)], str | int | float | bool | None],
     Field(max_length=64),
     AfterValidator(_safe_keys),
 ]
-"""Up to 64 scalar metadata entries without credential-like keys."""
+"""Up to 64 scalar metadata entries, bounded by the structured payload size ceiling."""
 
 Payload = Annotated[dict[str, JsonValue], AfterValidator(_bounded_payload)]
 """A bounded structured JSON payload."""

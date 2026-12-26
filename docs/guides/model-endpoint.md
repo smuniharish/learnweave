@@ -87,10 +87,36 @@ class MyProvider(ModelProvider):
 ```
 
 Pass it with `Components(model_provider=MyProvider())`; `config.model` must still
-be set, because its limits apply. Raise
-`ModelIntegrationError("my-provider", "...")` for failures; pass
-`retryable=False` for failures that a retry cannot fix. LearnWeave validates `data` against the
-task's schema either way.
+be set, because its limits apply. Raise `ModelIntegrationError` with a safe
+message and an explicit `retryable=True` only for known transient failures.
+Use `retryable=False` for invalid input, bad configuration, or unusable
+output. Unclassified exceptions produce a deterministic fallback without a
+retry. LearnWeave validates `data` against the task's schema either way; it
+does not retry a response that fails validation.
+
+## Timeouts and retries
+
+LearnWeave bounds each running attempt with `limits.operation_timeout`.
+The built-in provider also applies `model.timeout` to the HTTP transport.
+For model completion and claim entailment, `limits.retry.max_attempts`
+includes the first attempt; a LearnWeave deadline or an explicitly
+classified transient failure can trigger backoff. Cancellation is not
+retried. Implement providers as inference-only operations: if a response is
+lost, LearnWeave may repeat the request, which can incur another model charge.
+
+The chat-completions provider classifies HTTP 408, 409, 425, 429, 500, 502,
+503, and 504, plus HTTPX timeouts, connection/read/write/close errors, and
+remote protocol errors as transient. It can make one compatibility request
+without JSON mode after an HTTP 400 on a JSON-mode request. That is separate
+from transient retries. Endpoint error bodies and raw transport messages
+aren't included in LearnWeave diagnostics.
+
+RetrievalLoom search, ingestion, deletion and purges can retry classified
+transient failures. Each ingestion call sends one appearance id with its
+documents and reuses it on retries, so RetrievalLoom reports documents an
+earlier attempt already committed as replayed instead of writing them twice.
+LearnWeave does not repeat engine lifecycle calls. Index reconciliation can
+retry failed synchronization later.
 
 ## Live tests
 

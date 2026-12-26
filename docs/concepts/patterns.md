@@ -52,7 +52,9 @@ A pattern has a stable identity derived from what it is about, for example the
 detector, context and steps. Each time discovery finds different statistics, a
 new immutable version is written. Each version keeps:
 
-- Source experience references, never copies of the experiences.
+- A bounded set of supporting and contradicting experience references, never
+  copies of the experiences. The full dependency index belongs to the
+  current version.
 - The detection method and its parameters.
 - Support statistics: sample size, independent sources, success rate and lift,
   plus how much of the support came from a model and how much was
@@ -68,15 +70,31 @@ When a newer version replaces a pattern version, the older one becomes
 
 A historical run that reads the complete history retires patterns whose
 support has disappeared; their history stays queryable. When the history is
-larger than `limits.max_records_per_run`, discovery reads only the most recent
-part, reports `DiscoveryResult.complete=False`, and retires nothing, because
-absence from part of the history is not evidence.
+larger than `limits.max_records_per_run`, discovery detects the overflow using
+bounded pages and returns `DiscoveryResult.complete=False` without creating,
+revising or retiring patterns. Raise the limit for full-history analysis. A
+complete explicit time window can be analysed on its own, but it cannot settle
+a pattern awaiting reassessment of the full history.
 
-A pattern whose supporting experiences were deleted is recomputed from the
-complete surviving history. If that history is too large to reassess, the
-pattern is `pending_reassessment`: it keeps its content but cannot be used for
-synthesis until a complete reassessment settles it. See
+The paging cursor has deterministic time and identifier ordering, but a
+multi-page analysis is not a database snapshot. Quiesce changes to source
+records during a historical run when a reproducible population is required.
+
+A pattern whose supporting, contradicting or comparison experience was
+deleted is recomputed from the complete surviving history. Comparison
+experiences affect the statistics without necessarily supporting or
+contradicting the claim. For older patterns missing those links, correction
+and deletion conservatively reassess possible dependencies. If the history is
+too large to reassess, the pattern is `pending_reassessment`: it keeps its
+content but cannot be used for synthesis until a complete reassessment settles it. See
 [Retention and deletion](../guides/storage.md#retention-and-deletion).
+
+Correcting an experience or its canonical outcome, or superseding an
+observation's verification, marks the dependent patterns pending in the same
+transaction. Run full-history discovery and synthesis (for example, a
+historical learning run) to rebuild them from the current sources. Retrieval
+and approval reject artifacts whose source pattern is no longer eligible or
+whose source version has since changed.
 
 ## Derived evidence and verification
 

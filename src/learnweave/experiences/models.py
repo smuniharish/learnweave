@@ -152,6 +152,7 @@ class ObservationInput(FrozenModel):
         values: Structured observed values.
         verification: Initial verification state.
         provenance: Source; defaults to the experience provenance.
+        observed_at: When the source made the observation, if known.
     """
 
     category: ObservationCategory
@@ -160,6 +161,7 @@ class ObservationInput(FrozenModel):
     values: Payload = {}
     verification: VerificationStatus = VerificationStatus.UNVERIFIED
     provenance: Provenance | None = None
+    observed_at: AwareDatetime | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def _no_self_verified_inference(self) -> Self:
@@ -170,7 +172,7 @@ class ObservationInput(FrozenModel):
 
 def occurred_key(moment: datetime) -> str:
     """Return the fixed-width UTC form of ``moment``, whose text order is time order."""
-    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return moment.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 def self_verification_problem(
@@ -342,7 +344,8 @@ class Observation(Record):
     """An immutable observation belonging to exactly one experience.
 
     A verification change creates a new observation that supersedes the
-    previous one.
+    previous one. It preserves source ``observed_at`` separately from the
+    time LearnWeave recorded the version.
     """
 
     KIND: ClassVar[str] = "observation"
@@ -354,6 +357,7 @@ class Observation(Record):
     verification: VerificationStatus
     provenance: Provenance
     recorded_at: AwareDatetime
+    observed_at: AwareDatetime | None = None
     supersedes: str | None = None
     reason: str | None = None
 
@@ -450,6 +454,10 @@ class DeletedExperience(Record):
     affected_artifacts: tuple[str, ...] = ()
     pending_patterns: tuple[str, ...] = ()
     resolved: bool = False
+
+    @override
+    def index_values(self) -> IndexValues:
+        return index_of(unresolved_artifact=() if self.resolved else self.affected_artifacts)
 
 
 class DeliveryState(StrEnum):

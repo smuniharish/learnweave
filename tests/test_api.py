@@ -254,7 +254,13 @@ async def test_event_sink_receives_committed_changes(make: Factory) -> None:
 
     (event,) = [item for item in sink.events if item.type == "learning.run_finished"]
     assert (event.subject_id, event.scope) == (finished.id, SCOPE)
-    assert event.data == {"status": "completed", "kind": "reconcile"}
+    assert finished.finished_at is not None
+    assert event.data == {
+        "status": "completed",
+        "kind": "reconcile",
+        "attempts": 1,
+        "duration_seconds": (finished.finished_at - finished.started_at).total_seconds(),
+    }
 
 
 async def test_start_and_close_are_idempotent_and_closed_instances_stay_closed() -> None:
@@ -265,6 +271,15 @@ async def test_start_and_close_are_idempotent_and_closed_instances_stay_closed()
     assert repository.closed == 1
     with pytest.raises(ClosedError):
         await lw.start()
+
+
+async def test_operations_require_successful_start_even_with_memory_storage() -> None:
+    lw = LearnWeave()
+    request = ListKnowledgeRequest(scope=SCOPE)
+    with pytest.raises(ClosedError, match="has not started"):
+        await lw.knowledge.list(request)
+    async with lw:
+        assert await lw.knowledge.list(request) == ()
 
 
 async def test_closing_an_unstarted_instance_releases_only_what_it_created(
